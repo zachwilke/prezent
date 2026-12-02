@@ -65,7 +65,7 @@ void fill_import(const prezent::importers::MigrationImportReport& src, PrezentMi
 extern "C" {
 
 uint32_t prezent_abi_version(void) { return PREZENT_ABI_VERSION; }
-const char* prezent_version_string(void) { return "1.0.0-phase5"; }
+const char* prezent_version_string(void) { return "1.1.0-songselect-dropin"; }
 
 PrezentEngine* prezent_engine_create(const char* db_path) {
     auto engine = std::make_unique<PrezentEngine>();
@@ -837,6 +837,72 @@ int32_t prezent_list_plugins(const PrezentEngine* engine, PrezentPluginSummary* 
 PrezentStatus prezent_get_production_status(const PrezentEngine* engine, PrezentProductionStatus* out_status) {
     if (!engine || !engine->impl || !out_status) return PREZENT_ERR_INVALID_ARG;
     *out_status = engine->impl->production_status();
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_inspect_smart_paste(
+    const char* raw_text, size_t raw_len, PrezentSmartPastePreview* out_preview) {
+    if (!raw_text || !out_preview) return PREZENT_ERR_INVALID_ARG;
+    *out_preview = PrezentSmartPastePreview{};
+    auto parsed = prezent::ecosystem::parse_smart_song_paste(std::string_view(raw_text, raw_len));
+    out_preview->detected = parsed.detected ? 1 : 0;
+    if (parsed.detected) {
+        write_cstr(out_preview->format_kind, sizeof(out_preview->format_kind), parsed.format_kind);
+        write_cstr(out_preview->title, sizeof(out_preview->title), parsed.item.title);
+        write_cstr(out_preview->author, sizeof(out_preview->author), parsed.item.author);
+        write_cstr(out_preview->ccli_number, sizeof(out_preview->ccli_number), parsed.item.ccli_number);
+        out_preview->estimated_slides = static_cast<int32_t>(parsed.item.slides.size());
+    }
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_import_smart_paste(
+    PrezentEngine* engine, const char* raw_text, size_t raw_len, bool add_to_schedule, PrezentFormatImportResult* out_result) {
+    if (!engine || !engine->impl || !raw_text || !out_result) return PREZENT_ERR_INVALID_ARG;
+    auto rep = engine->impl->import_smart_paste(std::string_view(raw_text, raw_len), add_to_schedule);
+    *out_result = PrezentFormatImportResult{};
+    out_result->ok = rep.ok ? 1 : 0;
+    out_result->items_imported = rep.items_imported;
+    out_result->slides_imported = rep.slides_imported;
+    write_cstr(out_result->format_detected, sizeof(out_result->format_detected), rep.format_detected);
+    write_cstr(out_result->first_item_id, sizeof(out_result->first_item_id), rep.first_item_id);
+    write_cstr(out_result->message, sizeof(out_result->message), rep.message);
+    return rep.ok ? PREZENT_OK : PREZENT_ERR_PARSE;
+}
+
+PrezentStatus prezent_build_online_song_search_url(
+    const char* provider, const char* query, char* out_url, size_t url_cap) {
+    if (!provider || !query || !out_url || url_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    const std::string url = prezent::ecosystem::build_online_song_search_url(provider, query);
+    if (url.empty()) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_url, url_cap, url);
+    return PREZENT_OK;
+}
+
+int32_t prezent_parse_online_song_search_json(
+    const char* provider, const char* json, size_t json_len, PrezentOnlineSongHit* out_hits, int32_t max_hits) {
+    if (!provider || !json || !out_hits || max_hits <= 0) return 0;
+    auto hits = prezent::ecosystem::parse_online_song_search_json(provider, std::string_view(json, json_len));
+    const int32_t n = std::min(static_cast<int32_t>(hits.size()), max_hits);
+    for (int32_t i = 0; i < n; ++i) {
+        out_hits[i] = hits[static_cast<size_t>(i)];
+    }
+    return n;
+}
+
+PrezentStatus prezent_import_online_song_hit(
+    PrezentEngine* engine, const PrezentOnlineSongHit* hit, bool add_to_schedule, char* out_item_id, size_t out_id_cap) {
+    if (!engine || !engine->impl || !hit) return PREZENT_ERR_INVALID_ARG;
+    auto id = engine->impl->import_online_song_hit(*hit, add_to_schedule);
+    if (!id) return PREZENT_ERR_PARSE;
+    write_cstr(out_item_id, out_id_cap, *id);
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_seed_public_domain_hymnal(PrezentEngine* engine, int32_t* out_hymns_added) {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    const int32_t added = engine->impl->seed_public_domain_hymnal();
+    if (out_hymns_added) *out_hymns_added = added;
     return PREZENT_OK;
 }
 

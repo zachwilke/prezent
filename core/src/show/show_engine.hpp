@@ -6,6 +6,8 @@
 #include "ecosystem/byok_bible.hpp"
 #include "ecosystem/ccli_reporter.hpp"
 #include "ecosystem/pco_sync.hpp"
+#include "ecosystem/public_domain_hymnal.hpp"
+#include "ecosystem/song_providers.hpp"
 #include "importers/formats/ecosystem_importers.hpp"
 #include "importers/propresenter/propresenter_importer.hpp"
 #include "layout/text_layout.hpp"
@@ -157,6 +159,11 @@ public:
     PrezentStatus load_plugin(const std::string& library_path);
     std::vector<plugins::LoadedPluginInfo> list_plugins() const;
     PrezentProductionStatus production_status() const;
+
+    // SongSelect Drop-In: Smart Paste, Online Song Hits & Offline Public-Domain Hymnal
+    importers::FormatImportReport import_smart_paste(std::string_view raw_text, bool add_to_schedule);
+    std::optional<std::string> import_online_song_hit(const PrezentOnlineSongHit& hit, bool add_to_schedule);
+    int32_t seed_public_domain_hymnal();
 
     bool has_deterministic_text_engine() const;
     layout::RenderedBitmap render_slide_bitmap(std::string_view main_text, std::string_view reference_footer, uint32_t width, uint32_t height);

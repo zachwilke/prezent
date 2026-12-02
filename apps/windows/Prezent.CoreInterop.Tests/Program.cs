@@ -9,8 +9,8 @@ static void AssertTrue(bool condition, string message)
     }
 }
 
-AssertTrue(PrezentNative.AbiVersion() == 6, "ABI version must equal 6");
-AssertTrue(PrezentNative.VersionString().StartsWith("1.0.0"), "Version string must start with 1.0.0");
+AssertTrue(PrezentNative.AbiVersion() == 7, "ABI version must equal 7");
+AssertTrue(PrezentNative.VersionString().StartsWith("1.1.0"), "Version string must start with 1.1.0");
 
 var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
 AssertTrue(plain.Contains("Be Thou my Vision\nO Lord of my heart"), $"Unexpected RTF output: {plain}");
@@ -169,4 +169,23 @@ AssertTrue(prodStatus.IsRecording == 1 && prodStatus.IsStreamingRtmp == 1 && pro
 AssertTrue(prodStatus.GetActiveCaptionText().Contains("Grace and peace"), "Active caption text must propagate");
 vm.StopProgramRecording();
 
-Console.WriteLine("All Phase 5 (v1.0) C# Prezent.CoreInterop P/Invoke tests passed!");
+// SongSelect Drop-In: Smart Clipboard Parser, LRCLIB/Hymnary Online Search & Offline Public-Domain Hymnal via C# P/Invoke!
+var ssPaste = "Goodness of God\n\nVerse 1\nI love You Lord\nOh Your mercy never fails me\n\nChorus\nAll my life You have been faithful\n\nCCLI Song # 7117726\nJenn Johnson\n© 2018 Bethel Music Publishing\n";
+var ssPrev = vm.InspectSmartPaste(ssPaste);
+AssertTrue(ssPrev.Detected == 1 && ssPrev.GetFormatKind() == "SongSelect" && ssPrev.GetCcliNumber() == "7117726",
+    $"SongSelect smart clipboard detection failed: {ssPrev.GetFormatKind()} {ssPrev.GetCcliNumber()}");
+var ssImp = vm.ImportSmartPaste(ssPaste, addToSchedule: true);
+AssertTrue(ssImp.Ok == 1 && ssImp.SlidesImported == 2, "SongSelect smart paste import must succeed");
+
+var lrcUrl = vm.BuildOnlineSongSearchUrl("lrclib", "Living Hope");
+AssertTrue(lrcUrl.Contains("lrclib.net/api/search?q=Living+Hope"), $"Unexpected LRCLIB URL: {lrcUrl}");
+var lrcHits = vm.ParseOnlineSongSearchJson("lrclib", """[{"id":1,"trackName":"Living Hope","artistName":"Phil Wickham","plainLyrics":"How great the chasm\n\nHallelujah praise the One"}]""");
+AssertTrue(lrcHits.Count == 1 && lrcHits[0].GetTitle() == "Living Hope", "LRCLIB JSON parsing must succeed");
+var lrcId = vm.ImportOnlineSongHit(lrcHits[0], addToSchedule: true);
+AssertTrue(!string.IsNullOrEmpty(lrcId), "Importing LRCLIB hit must succeed");
+
+var pdAdded = vm.SeedPublicDomainHymnal();
+AssertTrue(pdAdded == 25, $"Expected 25 offline public-domain hymns seeded, got {pdAdded}");
+AssertTrue(vm.SeedPublicDomainHymnal() == 0, "Re-seeding public-domain hymnal must be idempotent");
+
+Console.WriteLine("All Prezent v1.1 (ABI v7 + SongSelect Drop-In) C# Prezent.CoreInterop P/Invoke tests passed!");

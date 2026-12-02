@@ -737,7 +737,7 @@ network::HttpResponse ShowEngine::dispatch_http_request(std::string_view method,
     if (path == "/v1/status") {
         const PrezentRenderSnapshot snap = render_snapshot();
         std::string json = "{";
-        json += "\"version\":\"1.0.0-phase5\",";
+        json += "\"version\":\"1.1.0-songselect-dropin\",";
         json += "\"active_look_id\":\"" + StageServer::json_escape(snap.active_look_id) + "\",";
         json += "\"screen_id\":\"" + StageServer::json_escape(snap.screen_id) + "\",";
         json += "\"live_item_id\":\"" + StageServer::json_escape(snap.live_item_id) + "\",";
@@ -1071,6 +1071,23 @@ PrezentProductionStatus ShowEngine::production_status() const {
     copy_str(st.rtmp_url, sizeof(st.rtmp_url), rtmp_url_);
     copy_str(st.active_caption_text, sizeof(st.active_caption_text), caption_buffer_.formatted_two_line_window());
     return st;
+}
+
+importers::FormatImportReport ShowEngine::import_smart_paste(std::string_view raw_text, bool add_to_schedule) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
+    return ecosystem::import_smart_song_paste(db_, state_.active_schedule_id, raw_text, add_to_schedule);
+}
+
+std::optional<std::string> ShowEngine::import_online_song_hit(const PrezentOnlineSongHit& hit, bool add_to_schedule) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
+    return ecosystem::import_online_song_hit(db_, state_.active_schedule_id, hit, add_to_schedule);
+}
+
+int32_t ShowEngine::seed_public_domain_hymnal() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ecosystem::seed_public_domain_hymnal(db_);
 }
 
 bool ShowEngine::has_deterministic_text_engine() const {

@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define PREZENT_ABI_VERSION 6
+#define PREZENT_ABI_VERSION 7
 
 typedef struct PrezentEngine PrezentEngine;
 
@@ -299,6 +299,26 @@ typedef struct PrezentPluginSummary {
     char path[512];
     uint32_t events_received;
 } PrezentPluginSummary;
+
+typedef struct PrezentOnlineSongHit {
+    char provider[24];
+    char external_id[64];
+    char title[256];
+    char author[128];
+    char ccli_number[32];
+    char copyright[256];
+    uint8_t is_public_domain;
+    char preview_lyrics[4096];
+} PrezentOnlineSongHit;
+
+typedef struct PrezentSmartPastePreview {
+    uint8_t detected;
+    char format_kind[32];
+    char title[256];
+    char author[128];
+    char ccli_number[32];
+    int32_t estimated_slides;
+} PrezentSmartPastePreview;
 
 typedef struct PrezentRenderSnapshot {
     uint64_t frame_revision;
@@ -650,6 +670,43 @@ PREZENT_API int32_t prezent_list_plugins(
 PREZENT_API PrezentStatus prezent_get_production_status(
     const PrezentEngine* engine,
     PrezentProductionStatus* out_status);
+
+/* SongSelect Drop-In: Smart Clipboard/Paste, Online Lyric Search (LRCLIB / Hymnary) & Offline Public-Domain Hymnal */
+PREZENT_API PrezentStatus prezent_inspect_smart_paste(
+    const char* raw_text,
+    size_t raw_len,
+    PrezentSmartPastePreview* out_preview);
+
+PREZENT_API PrezentStatus prezent_import_smart_paste(
+    PrezentEngine* engine,
+    const char* raw_text,
+    size_t raw_len,
+    bool add_to_schedule,
+    PrezentFormatImportResult* out_result);
+
+PREZENT_API PrezentStatus prezent_build_online_song_search_url(
+    const char* provider,
+    const char* query,
+    char* out_url,
+    size_t url_cap);
+
+PREZENT_API int32_t prezent_parse_online_song_search_json(
+    const char* provider,
+    const char* json,
+    size_t json_len,
+    PrezentOnlineSongHit* out_hits,
+    int32_t max_hits);
+
+PREZENT_API PrezentStatus prezent_import_online_song_hit(
+    PrezentEngine* engine,
+    const PrezentOnlineSongHit* hit,
+    bool add_to_schedule,
+    char* out_item_id,
+    size_t out_id_cap);
+
+PREZENT_API PrezentStatus prezent_seed_public_domain_hymnal(
+    PrezentEngine* engine,
+    int32_t* out_hymns_added);
 
 #ifdef __cplusplus
 }

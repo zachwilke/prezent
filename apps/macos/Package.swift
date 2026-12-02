@@ -44,7 +44,8 @@ let package = Package(
                 .linkedLibrary("prezent_engine"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("Metal"),
-                .linkedFramework("QuartzCore")
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("WebKit")
             ]
         )
     ]

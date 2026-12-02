@@ -566,6 +566,83 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         return st;
     }
 
+    // SongSelect Drop-In: Smart Paste, Online Lyric Search (LRCLIB / Hymnary) & Offline Public-Domain Hymnal
+    public unsafe PrezentSmartPastePreview InspectSmartPaste(string rawText)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(rawText);
+        fixed (byte* p = bytes)
+        {
+            PrezentNative.InspectSmartPaste(p, (nuint)bytes.Length, out var preview);
+            return preview;
+        }
+    }
+
+    public unsafe PrezentFormatImportResult ImportSmartPaste(string rawText, bool addToSchedule = true)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(rawText);
+        fixed (byte* p = bytes)
+        {
+            PrezentNative.ImportSmartPaste(_core, p, (nuint)bytes.Length, addToSchedule, out var res);
+            if (res.Ok != 0)
+            {
+                SearchLibrary("");
+                if (addToSchedule) RefreshSchedule();
+            }
+            return res;
+        }
+    }
+
+    public unsafe string BuildOnlineSongSearchUrl(string provider, string query)
+    {
+        var buf = new byte[1024];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.BuildOnlineSongSearchUrl(provider, query, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? "";
+        }
+        return "";
+    }
+
+    public unsafe List<PrezentOnlineSongHit> ParseOnlineSongSearchJson(string provider, string json, int maxHits = 24)
+    {
+        var list = new List<PrezentOnlineSongHit>();
+        var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+        var buf = new PrezentOnlineSongHit[Math.Max(1, maxHits)];
+        fixed (byte* jp = bytes)
+        fixed (PrezentOnlineSongHit* hp = buf)
+        {
+            int n = PrezentNative.ParseOnlineSongSearchJson(provider, jp, (nuint)bytes.Length, hp, buf.Length);
+            for (int i = 0; i < n; ++i) list.Add(buf[i]);
+        }
+        return list;
+    }
+
+    public unsafe string? ImportOnlineSongHit(PrezentOnlineSongHit hit, bool addToSchedule = true)
+    {
+        Span<byte> idBuf = stackalloc byte[64];
+        fixed (byte* p = idBuf)
+        {
+            if (PrezentNative.ImportOnlineSongHit(_core, in hit, addToSchedule, p, (nuint)idBuf.Length) == PrezentStatus.Ok)
+            {
+                var id = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                SearchLibrary("");
+                if (addToSchedule) RefreshSchedule();
+                return id;
+            }
+        }
+        return null;
+    }
+
+    public int SeedPublicDomainHymnal()
+    {
+        if (PrezentNative.SeedPublicDomainHymnal(_core, out int added) == PrezentStatus.Ok)
+        {
+            if (added > 0) SearchLibrary("");
+            return added;
+        }
+        return 0;
+    }
+
     public void ToggleAudienceOutput()
     {
         if (_renderer == 0) return;

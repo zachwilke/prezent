@@ -164,6 +164,27 @@ public struct ProductionStatusModel {
     public let activeCaptionText: String
 }
 
+public struct OnlineSongHitModel: Identifiable, Hashable {
+    public let id: String
+    public let provider: String
+    public let externalId: String
+    public let title: String
+    public let author: String
+    public let ccliNumber: String
+    public let copyright: String
+    public let isPublicDomain: Bool
+    public let previewLyrics: String
+}
+
+public struct SmartPastePreviewModel: Equatable {
+    public let detected: Bool
+    public let formatKind: String
+    public let title: String
+    public let author: String
+    public let ccliNumber: String
+    public let estimatedSlides: Int
+}
+
 @MainActor
 public final class EngineStore: ObservableObject {
     private var core: OpaquePointer?
@@ -202,8 +223,16 @@ public final class EngineStore: ObservableObject {
     @Published public var statusBanner: String = ""
 
     @Published public var showOnboarding: Bool = false
+    @Published public var showSongSelect: Bool = false
     @Published public var migrationScan: MigrationScanModel?
     @Published public var migrationStatusMessage: String = ""
+
+    // SongSelect Drop-In & Online Lyrics state
+    @Published public var onlineSongHits: [OnlineSongHitModel] = []
+    @Published public var onlineSearchLoading: Bool = false
+    @Published public var detectedClipboardSong: SmartPastePreviewModel?
+    @Published public var detectedClipboardRaw: String = ""
+    private var lastClipboardChangeCount: Int = -1
 
     // Phase 2 Show Control state
     @Published public var screens: [ScreenModel] = []
@@ -784,6 +813,143 @@ public final class EngineStore: ObservableObject {
                 author: cTupleToString(pBuf[i].author, capacity: 128),
                 eventsReceived: pBuf[i].events_received
             )
+        }
+    }
+
+    // SongSelect Drop-In: Smart Clipboard/Paste, LRCLIB/Hymnary Live Search & Offline Public-Domain Hymnal
+    public func inspectSmartPaste(_ rawText: String) -> SmartPastePreviewModel {
+        var preview = PrezentSmartPastePreview()
+        _ = rawText.withCString { cstr in
+            prezent_inspect_smart_paste(cstr, rawText.utf8.count, &preview)
+        }
+        return SmartPastePreviewModel(
+            detected: preview.detected != 0,
+            formatKind: cTupleToString(preview.format_kind, capacity: 32),
+            title: cTupleToString(preview.title, capacity: 256),
+            author: cTupleToString(preview.author, capacity: 128),
+            ccliNumber: cTupleToString(preview.ccli_number, capacity: 32),
+            estimatedSlides: Int(preview.estimated_slides)
+        )
+    }
+
+    public func pollClipboardForSongSelect() {
+        let pb = NSPasteboard.general
+        guard pb.changeCount != lastClipboardChangeCount else { return }
+        lastClipboardChangeCount = pb.changeCount
+        guard let text = pb.string(forType: .string), text.count >= 20 else { return }
+        let preview = inspectSmartPaste(text)
+        if preview.detected && (preview.formatKind.contains("SongSelect") || preview.formatKind == "ChordPro" || preview.estimatedSlides >= 2) {
+            detectedClipboardSong = preview
+            detectedClipboardRaw = text
+        }
+    }
+
+    public func dismissDetectedClipboardSong() {
+        detectedClipboardSong = nil
+        detectedClipboardRaw = ""
+    }
+
+    public func importSmartPaste(_ rawText: String, addToSchedule: Bool) {
+        guard let core else { return }
+        var res = PrezentFormatImportResult()
+        _ = rawText.withCString { cstr in
+            prezent_import_smart_paste(core, cstr, rawText.utf8.count, addToSchedule, &res)
+        }
+        statusBanner = cTupleToString(res.message, capacity: 256)
+        if res.ok != 0 {
+            refreshLibrary()
+            if addToSchedule { refreshSchedule() }
+            let newId = cTupleToString(res.first_item_id, capacity: 64)
+            if !newId.isEmpty { selectScheduleItem(newId) }
+            dismissDetectedClipboardSong()
+        }
+    }
+
+    public func searchOnlineSongs(provider: String, query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var urlBuf = [CChar](repeating: 0, count: 1024)
+        guard prezent_build_online_song_search_url(provider, trimmed, &urlBuf, urlBuf.count) == PREZENT_OK,
+              let url = URL(string: String(cString: urlBuf)) else {
+            statusBanner = "Invalid online song query."
+            return
+        }
+        onlineSearchLoading = true
+        var req = URLRequest(url: url)
+        req.setValue("Prezent/1.1.0 (https://github.com/zachwilke/prezent)", forHTTPHeaderField: "User-Agent")
+        Task {
+            defer { onlineSearchLoading = false }
+            do {
+                let (data, _) = try await URLSession.shared.data(for: req)
+                let body = String(data: data, encoding: .utf8) ?? ""
+                var buf = [PrezentOnlineSongHit](repeating: PrezentOnlineSongHit(), count: 24)
+                let count = body.withCString { cstr in
+                    prezent_parse_online_song_search_json(provider, cstr, body.utf8.count, &buf, Int32(buf.count))
+                }
+                onlineSongHits = (0..<Int(count)).map { i in
+                    let h = buf[i]
+                    let extId = cTupleToString(h.external_id, capacity: 64)
+                    let title = cTupleToString(h.title, capacity: 256)
+                    return OnlineSongHitModel(
+                        id: "\(provider)_\(extId)_\(i)_\(title)",
+                        provider: cTupleToString(h.provider, capacity: 24),
+                        externalId: extId,
+                        title: title,
+                        author: cTupleToString(h.author, capacity: 128),
+                        ccliNumber: cTupleToString(h.ccli_number, capacity: 32),
+                        copyright: cTupleToString(h.copyright, capacity: 256),
+                        isPublicDomain: h.is_public_domain != 0,
+                        previewLyrics: cTupleToString(h.preview_lyrics, capacity: 4096)
+                    )
+                }
+                statusBanner = onlineSongHits.isEmpty ? "No online matches found for '\(trimmed)'." : "Found \(onlineSongHits.count) online song(s)."
+            } catch {
+                statusBanner = "Online search error: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func importOnlineSongHit(_ hit: OnlineSongHitModel, ccliOverride: String = "", addToSchedule: Bool = true) {
+        guard let core else { return }
+        var cHit = PrezentOnlineSongHit()
+        copyStringToTuple(hit.provider, into: &cHit.provider, capacity: 24)
+        copyStringToTuple(hit.externalId, into: &cHit.external_id, capacity: 64)
+        copyStringToTuple(hit.title, into: &cHit.title, capacity: 256)
+        copyStringToTuple(hit.author, into: &cHit.author, capacity: 128)
+        copyStringToTuple(ccliOverride.isEmpty ? hit.ccliNumber : ccliOverride, into: &cHit.ccli_number, capacity: 32)
+        copyStringToTuple(hit.copyright, into: &cHit.copyright, capacity: 256)
+        cHit.is_public_domain = hit.isPublicDomain ? 1 : 0
+        copyStringToTuple(hit.previewLyrics, into: &cHit.preview_lyrics, capacity: 4096)
+
+        var idBuf = [CChar](repeating: 0, count: 64)
+        if prezent_import_online_song_hit(core, &cHit, addToSchedule, &idBuf, idBuf.count) == PREZENT_OK {
+            let newId = String(cString: idBuf)
+            refreshLibrary()
+            if addToSchedule { refreshSchedule() }
+            selectScheduleItem(newId)
+            statusBanner = "Imported '\(hit.title)' into library\(addToSchedule ? " & schedule" : "")."
+        }
+    }
+
+    public func seedPublicDomainHymnal() {
+        guard let core else { return }
+        var added: Int32 = 0
+        if prezent_seed_public_domain_hymnal(core, &added) == PREZENT_OK {
+            refreshLibrary()
+            statusBanner = added > 0
+                ? "Loaded \(added) Public Domain hymns into offline FTS5 library."
+                : "Offline Public Domain Hymnal is already loaded."
+        }
+    }
+
+    private func copyStringToTuple<T>(_ value: String, into tuple: inout T, capacity: Int) {
+        withUnsafeMutablePointer(to: &tuple) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: capacity) { cPtr in
+                let utf8 = Array(value.utf8)
+                let n = min(capacity - 1, utf8.count)
+                for i in 0..<n { cPtr[i] = CChar(bitPattern: utf8[i]) }
+                cPtr[n] = 0
+            }
         }
     }
 

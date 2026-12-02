@@ -38,6 +38,12 @@ struct PrezentMacApp: App {
 
                     Spacer()
 
+                    Button("SongSelect / Online Songs") {
+                        store.showSongSelect = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+
                     Button("Import / Onboarding") {
                         store.showOnboarding = true
                     }
@@ -63,6 +69,9 @@ struct PrezentMacApp: App {
             .frame(minWidth: 1120, minHeight: 700)
             .sheet(isPresented: $store.showOnboarding) {
                 OnboardingView(store: store)
+            }
+            .sheet(isPresented: $store.showSongSelect) {
+                SongSelectPanel(store: store)
             }
         }
         .windowStyle(.titleBar)

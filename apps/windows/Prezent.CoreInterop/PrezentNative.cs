@@ -387,6 +387,41 @@ public unsafe struct PrezentPluginSummary
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentOnlineSongHit
+{
+    public fixed byte Provider[24];
+    public fixed byte ExternalId[64];
+    public fixed byte Title[256];
+    public fixed byte Author[128];
+    public fixed byte CcliNumber[32];
+    public fixed byte Copyright[256];
+    public byte IsPublicDomain;
+    public fixed byte PreviewLyrics[4096];
+
+    public string GetProvider() { fixed (byte* p = Provider) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetTitle() { fixed (byte* p = Title) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetAuthor() { fixed (byte* p = Author) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCcliNumber() { fixed (byte* p = CcliNumber) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetPreviewLyrics() { fixed (byte* p = PreviewLyrics) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentSmartPastePreview
+{
+    public byte Detected;
+    public fixed byte FormatKind[32];
+    public fixed byte Title[256];
+    public fixed byte Author[128];
+    public fixed byte CcliNumber[32];
+    public int EstimatedSlides;
+
+    public string GetFormatKind() { fixed (byte* p = FormatKind) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetTitle() { fixed (byte* p = Title) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetAuthor() { fixed (byte* p = Author) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCcliNumber() { fixed (byte* p = CcliNumber) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct PrezentRenderSnapshot
 {
     public ulong FrameRevision;
@@ -718,6 +753,28 @@ public static partial class PrezentNative
 
     [LibraryImport(CoreLib, EntryPoint = "prezent_get_production_status")]
     public static partial PrezentStatus GetProductionStatus(nint engine, out PrezentProductionStatus outStatus);
+
+    // SongSelect Drop-In: Smart Clipboard/Paste, Online Lyric Search (LRCLIB / Hymnary) & Offline Public-Domain Hymnal
+    [LibraryImport(CoreLib, EntryPoint = "prezent_inspect_smart_paste")]
+    public static unsafe partial PrezentStatus InspectSmartPaste(byte* rawText, nuint rawLen, out PrezentSmartPastePreview outPreview);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_smart_paste")]
+    public static unsafe partial PrezentStatus ImportSmartPaste(
+        nint engine, byte* rawText, nuint rawLen, [MarshalAs(UnmanagedType.I1)] bool addToSchedule, out PrezentFormatImportResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_build_online_song_search_url", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus BuildOnlineSongSearchUrl(string provider, string query, byte* outUrl, nuint urlCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_parse_online_song_search_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial int ParseOnlineSongSearchJson(
+        string provider, byte* json, nuint jsonLen, PrezentOnlineSongHit* outHits, int maxHits);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_online_song_hit")]
+    public static unsafe partial PrezentStatus ImportOnlineSongHit(
+        nint engine, in PrezentOnlineSongHit hit, [MarshalAs(UnmanagedType.I1)] bool addToSchedule, byte* outItemId, nuint outIdCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_seed_public_domain_hymnal")]
+    public static partial PrezentStatus SeedPublicDomainHymnal(nint engine, out int outHymnsAdded);
 
     // Direct3D 11 / Win32 Decoupled Output Engine
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_create")]

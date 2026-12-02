@@ -21,7 +21,7 @@
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B_Swift_%2B_Metal-0B0D12.svg?style=flat&logo=apple&logoColor=white" alt="macOS 14+ Swift + Metal" />
   <img src="https://img.shields.io/badge/Windows-11_C%23_%2B_D3D11-0078D4.svg?style=flat&logo=windows&logoColor=white" alt="Windows 11 C# + Direct3D 11" />
-  <img src="https://img.shields.io/badge/Core-C%2B%2B20_%7C_C_ABI_v6-FB923C.svg?style=flat&logo=cplusplus&logoColor=white" alt="Core: C++20 | C ABI v6" />
+  <img src="https://img.shields.io/badge/Core-C%2B%2B20_%7C_C_ABI_v7-FB923C.svg?style=flat&logo=cplusplus&logoColor=white" alt="Core: C++20 | C ABI v7" />
   <a href="CONTRIBUTING.md">
     <img src="https://img.shields.io/badge/PRs-Welcome-10B981.svg?style=flat" alt="PRs Welcome" />
   </a>
@@ -81,7 +81,10 @@ Switch workspaces anytime in **Settings** or the top toolbar. Both modes share t
 - **Offline Open-License Bibles:** Built-in importers for **USFM**, **OSIS XML**, and **Zefania XML**, plus build tooling for public-domain/CC0 packs (**BSB CC0**, **WEB**, **KJV**).
 - **BYOK Bible API Connectors:** Connect your own API keys for **Crossway ESV API** and **API.Bible** with incremental local SQLite/FTS5 caching.
 
-### Migration, Formats &amp; Worship Ecosystem
+### SongSelect Drop-In, Online Lyrics &amp; Worship Ecosystem
+- **Built-In SongSelect Browser + 1-Click Auto-Capture:** Native `WKWebView` / `WebView2` tab signed into your church's own `songselect.ccli.com` account — clicking **Copy Lyrics** or **Download (`.txt`/`.usr`/`.cho`)** automatically captures Title, Verses/Chorus (auto-paginated to 4 lines/slide), Authors, Copyright, and `CCLI Song #` in 1 click.
+- **Instant Online Search (`LRCLIB` + `Hymnary.org`):** Free, zero-API-key lyric search across contemporary songs (`lrclib.net`) and scripture-indexed hymns (`hymnary.org`) with 1-click import &amp; schedule insertion.
+- **Built-In Offline Public-Domain Hymnal:** 25 beloved classic sanctuary hymns pre-packaged offline in SQLite FTS5 (`< 1 ms` search, 100% Public Domain) + bulk `open-hymnal-json` converter ([`assets/hymns/build_public_domain_hymnal.py`](assets/hymns/build_public_domain_hymnal.py)).
 - **ProPresenter (6 / 7 / 17–20+):** Schema-tolerant Protobuf &amp; XML reader importing `.pro`, `.pro6`, `.proTheme`, `.proProps`, and `.proStage` files.
 - **EasyWorship (6 / 7):** Strictly read-only SQLite importer for `Songs.db`, `SongWords.db`, and `Themes.db` with a shared fuzz-tested RTF-to-RichText parser.
 - **6 Additional Ecosystem Importers:** **OpenLyrics XML** (`.xml`), **ChordPro** (`.cho`/`.chopro`/`.crd` with automatic chord stripping), **CCLI SongSelect** (`.usr` &amp; `.txt`), **FreeShow** (`.show`/`.json`), **OpenLP** (`songs.sqlite` read-only), and **PowerPoint** (`.pptx`).

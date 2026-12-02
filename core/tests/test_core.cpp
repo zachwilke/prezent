@@ -535,7 +535,7 @@ void test_phase3_macros_slide_actions_audio_broadcast_rest_hap_osc_dmx() {
     char body[8192]{};
     EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/v1/status", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
-    EXPECT_EQ(std::string(body).find("1.0.0-phase5") != std::string::npos, true);
+    EXPECT_EQ(std::string(body).find("1.1.0-songselect-dropin") != std::string::npos, true);
 
     EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/macro/macro_sermon_mode/trigger", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
@@ -1014,6 +1014,101 @@ void test_phase5_edge_blend_recording_captions_rtl_i18n_and_plugin_sdk() {
     prezent_engine_destroy(engine);
 }
 
+void test_songselect_dropin_lrclib_hymnary_and_offline_hymnal() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Smart SongSelect Clipboard Paste (real SongSelect copy format with 7-line verse auto-pagination & footer stripping!)
+    const std::string ss_clipboard =
+        "Goodness of God\n\n"
+        "Verse 1\n"
+        "I love You Lord\n"
+        "Oh Your mercy never fails me\n"
+        "All my days\n"
+        "I've been held in Your hands\n"
+        "From the moment that I wake up\n"
+        "Until I lay my head\n"
+        "I will sing of the goodness of God\n\n"
+        "Chorus\n"
+        "All my life You have been faithful\n"
+        "All my life You have been so so good\n"
+        "With every breath that I am able\n"
+        "I will sing of the goodness of God\n\n"
+        "CCLI Song # 7117726\n"
+        "Ben Fielding | Brian Johnson | Ed Cash | Jason Ingram | Jenn Johnson\n"
+        "© 2018 Bethel Music Publishing\n"
+        "For use solely with the SongSelect Terms of Use. All rights reserved. www.ccli.com\n"
+        "CCLI License # 999999\n";
+
+    PrezentSmartPastePreview prev{};
+    EXPECT_EQ(prezent_inspect_smart_paste(ss_clipboard.data(), ss_clipboard.size(), &prev), PREZENT_OK);
+    EXPECT_EQ(prev.detected, 1);
+    EXPECT_EQ(std::string(prev.format_kind), "SongSelect");
+    EXPECT_EQ(std::string(prev.title), "Goodness of God");
+    EXPECT_EQ(std::string(prev.ccli_number), "7117726");
+    EXPECT_TRUE(std::string(prev.author).find("Jenn Johnson") != std::string::npos);
+    EXPECT_EQ(prev.estimated_slides, 3); // 7-line Verse 1 paginated to 2 slides + 1 Chorus slide!
+
+    PrezentFormatImportResult imp_res{};
+    EXPECT_EQ(prezent_import_smart_paste(engine, ss_clipboard.data(), ss_clipboard.size(), true, &imp_res), PREZENT_OK);
+    EXPECT_EQ(imp_res.ok, 1);
+    EXPECT_EQ(imp_res.slides_imported, 3);
+    EXPECT_EQ(prezent_get_schedule_item_count(engine), 4);
+
+    // Fire imported SongSelect song -> verify CCLI #7117726 auto-logs in CCLI Usage Reporter!
+    EXPECT_EQ(prezent_fire_slide_live(engine, imp_res.first_item_id, 0), PREZENT_OK);
+    PrezentCcliEntry ccli[4]{};
+    EXPECT_EQ(prezent_list_ccli_usage(engine, ccli, 4), 1);
+    EXPECT_EQ(std::string(ccli[0].ccli_number), "7117726");
+
+    // 2. LRCLIB Free Online Search URL + JSON Parser + Slide Import
+    char url_buf[512]{};
+    EXPECT_EQ(prezent_build_online_song_search_url("lrclib", "Way Maker Sinach", url_buf, sizeof(url_buf)), PREZENT_OK);
+    EXPECT_EQ(std::string(url_buf), "https://lrclib.net/api/search?q=Way+Maker+Sinach");
+
+    const std::string lrclib_json = R"JSON([
+      {"id": 9012, "trackName": "Way Maker", "artistName": "Sinach",
+       "plainLyrics": "You are here moving in our midst\nI worship You\n\nWay maker miracle worker\nPromise keeper light in the darkness"}
+    ])JSON";
+    PrezentOnlineSongHit hits[8]{};
+    const int32_t hn = prezent_parse_online_song_search_json("lrclib", lrclib_json.data(), lrclib_json.size(), hits, 8);
+    EXPECT_EQ(hn, 1);
+    EXPECT_EQ(std::string(hits[0].title), "Way Maker");
+    EXPECT_EQ(std::string(hits[0].author), "Sinach");
+
+    char imported_id[64]{};
+    EXPECT_EQ(prezent_import_online_song_hit(engine, &hits[0], true, imported_id, sizeof(imported_id)), PREZENT_OK);
+    EXPECT_EQ(prezent_get_item_slide_count(engine, imported_id), 2);
+    EXPECT_EQ(prezent_get_schedule_item_count(engine), 5);
+
+    // 3. Hymnary.org Scripture-Linked Hymn Search URL + JSON Parser
+    EXPECT_EQ(prezent_build_online_song_search_url("hymnary", "John 3:16", url_buf, sizeof(url_buf)), PREZENT_OK);
+    EXPECT_TRUE(std::string(url_buf).find("hymnary.org/api/scripture?reference=John+3%3A16") != std::string::npos);
+
+    const std::string hymnary_json = R"JSON({
+      "To God Be the Glory": {"author": "Fanny J. Crosby", "text link": "https://hymnary.org/text/to_god_be_the_glory", "number of hymnals": "412"}
+    })JSON";
+    const int32_t hym_n = prezent_parse_online_song_search_json("hymnary", hymnary_json.data(), hymnary_json.size(), hits, 8);
+    EXPECT_EQ(hym_n, 1);
+    EXPECT_EQ(std::string(hits[0].title), "To God Be the Glory");
+    EXPECT_EQ(hits[0].is_public_domain, 1);
+
+    // 4. Built-In Offline Public-Domain Hymnal Pack (25 Classic Hymns, Idempotent FTS5 Seed)
+    int32_t added1 = 0, added2 = 0;
+    EXPECT_EQ(prezent_seed_public_domain_hymnal(engine, &added1), PREZENT_OK);
+    EXPECT_EQ(added1, 25);
+    EXPECT_EQ(prezent_seed_public_domain_hymnal(engine, &added2), PREZENT_OK);
+    EXPECT_EQ(added2, 0); // Strictly idempotent!
+
+    PrezentLibraryItemSummary lib[8]{};
+    EXPECT_TRUE(prezent_search_library_items(engine, "Ebenezer", lib, 8) >= 1);
+    EXPECT_EQ(std::string(lib[0].title), "Come Thou Fount of Every Blessing");
+    EXPECT_EQ(std::string(lib[0].source_origin), "public_domain");
+
+    prezent_engine_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -1028,11 +1123,12 @@ int main() {
     test_phase4_ecosystem_formats_bundles_ccli_pco_byok();
     test_phase4_fuzz_and_soak_chaos_hardening();
     test_phase5_edge_blend_recording_captions_rtl_i18n_and_plugin_sdk();
+    test_songselect_dropin_lrclib_hymnary_and_offline_hymnal();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";
         return 1;
     }
-    std::cout << "All Phase 5 (v1.0) prezent-core tests passed!\n";
+    std::cout << "All Prezent v1.1 (including SongSelect drop-in, LRCLIB, Hymnary & Offline Hymnal) tests passed!\n";
     return 0;
 }
