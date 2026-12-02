@@ -172,6 +172,7 @@ public struct KeyMappingEntry: Identifiable, Hashable {
         KeyMappingEntry(id: "view_timers",  menu: "View",         command: "Timers",                              defaultShortcut: "⌃ C",   customShortcut: "⌃ C"),
         KeyMappingEntry(id: "view_msgs",    menu: "View",         command: "Messages",                            defaultShortcut: "⌃ M",   customShortcut: "⌃ M"),
         KeyMappingEntry(id: "view_props",   menu: "View",         command: "Props",                               defaultShortcut: "⌃ P",   customShortcut: "⌃ P"),
-        KeyMappingEntry(id: "view_stage",   menu: "View",         command: "Stage Controls",                      defaultShortcut: "⇧ ⌘ S", customShortcut: "⇧ ⌘ S")
+        KeyMappingEntry(id: "view_stage",   menu: "View",         command: "Stage Controls",                      defaultShortcut: "⇧ ⌘ S", customShortcut: "⇧ ⌘ S"),
+        KeyMappingEntry(id: "view_lowlight", menu: "View",        command: "Toggle Low Light Mode (Crowd)",       defaultShortcut: "⇧ ⌘ L", customShortcut: "⇧ ⌘ L")
     ]
 }

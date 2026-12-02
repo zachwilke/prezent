@@ -33,6 +33,7 @@ public final class MetalContainerNSView: NSView {
         wantsLayer = true
         let layer = CAMetalLayer()
         layer.pixelFormat = .bgra8Unorm
+        layer.isOpaque = false
         layer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
         self.layer = layer
         self.metalLayer = layer
@@ -65,17 +66,17 @@ public struct SchedulePlaylistPanel: View {
             HStack {
                 Text(title.uppercased())
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 Spacer()
                 Text("\(store.scheduleItems.count)")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -119,7 +120,7 @@ public struct SchedulePlaylistPanel: View {
                             }
                             .foregroundColor(dragCoordinator.hoveredScheduleSlot == store.scheduleItems.count
                                              ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
-                                             : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                             : BrandTokens.Surface.textMuted.swiftUIColor)
                             .padding(.top, 12)
                         }
                         Spacer(minLength: 100)
@@ -133,7 +134,7 @@ public struct SchedulePlaylistPanel: View {
                 }
                 .padding(.vertical, 4)
             }
-            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(
@@ -146,7 +147,7 @@ public struct SchedulePlaylistPanel: View {
                     .allowsHitTesting(false)
             )
         }
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 
     private func scheduleRow(_ item: ScheduleItemModel) -> some View {
@@ -157,7 +158,7 @@ public struct SchedulePlaylistPanel: View {
         return HStack(spacing: 7) {
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(isHovered ? BrandTokens.BoothDark.textSecondary.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor.opacity(0.45))
+                .foregroundColor(isHovered ? BrandTokens.Surface.textSecondary.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor.opacity(0.45))
                 .frame(width: 12)
 
             Circle()
@@ -168,7 +169,7 @@ public struct SchedulePlaylistPanel: View {
 
             Text(item.title)
                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                 .lineLimit(1)
 
             Spacer(minLength: 4)
@@ -189,8 +190,8 @@ public struct SchedulePlaylistPanel: View {
             RoundedRectangle(cornerRadius: 5)
                 .fill(
                     isSelected
-                        ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor
-                        : (isHovered ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor.opacity(0.45) : Color.clear)
+                        ? BrandTokens.Surface.surfaceElevated.swiftUIColor
+                        : (isHovered ? BrandTokens.Surface.surfaceElevated.swiftUIColor.opacity(0.45) : Color.clear)
                 )
                 .padding(.horizontal, 4)
         )
@@ -233,7 +234,7 @@ public struct SlideDeckPanel: View {
             HStack(spacing: 8) {
                 Text(headerTitle.uppercased())
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
 
                 if store.slideDestinationStageOnly {
                     Button(action: { store.slideDestinationStageOnly = false }) {
@@ -259,8 +260,8 @@ public struct SlideDeckPanel: View {
                             Image(systemName: mode.icon)
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .frame(width: 24, height: 20)
-                                .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor)
-                                .background(active ? BrandTokens.BoothDark.surfaceCanvas.swiftUIColor : Color.clear)
+                                .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
+                                .background(active ? BrandTokens.Surface.surfaceCanvas.swiftUIColor : Color.clear)
                                 .cornerRadius(4)
                         }
                         .buttonStyle(.plain)
@@ -268,7 +269,7 @@ public struct SlideDeckPanel: View {
                     }
                 }
                 .padding(2)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                 .cornerRadius(5)
 
                 Image(systemName: directFireLive ? "bolt.fill" : "eye.fill")
@@ -280,9 +281,9 @@ public struct SlideDeckPanel: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
             ScrollView {
                 switch store.slideViewMode {
@@ -310,20 +311,20 @@ public struct SlideDeckPanel: View {
                                     .frame(width: 78, alignment: .leading)
                                 Text(slide.text.replacingOccurrences(of: "\n", with: " / "))
                                     .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                     .lineLimit(2)
                                 Spacer()
                                 Text("#\(slide.index + 1)")
                                     .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
-                            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                             .cornerRadius(6)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6)
-                                    .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.BoothDark.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2 : 1)
+                                    .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2 : 1)
                             )
                             .onTapGesture { triggerSlideTap(slide) }
                             .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
@@ -348,19 +349,19 @@ public struct SlideDeckPanel: View {
                                     Spacer()
                                     Text("#\(slide.index + 1)")
                                         .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                                 }
                                 Text(slide.text)
                                     .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .padding(12)
-                            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                             .cornerRadius(8)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
-                                    .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.BoothDark.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2.5 : 1)
+                                    .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2.5 : 1)
                             )
                             .onTapGesture { triggerSlideTap(slide) }
                             .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
@@ -370,7 +371,7 @@ public struct SlideDeckPanel: View {
                 }
             }
         }
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 
     private func triggerSlideTap(_ slide: SlideModel) {
@@ -397,24 +398,24 @@ public struct SlideDeckPanel: View {
                 Spacer()
                 Text("#\(slide.index + 1)")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             }
             Text(slide.text)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, minHeight: 74, alignment: .center)
                 .padding(.horizontal, 6)
         }
         .padding(8)
-        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
         .cornerRadius(8)
         .overlay(
             RoundedRectangle(cornerRadius: 8)
                 .stroke(
                     isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor :
                     (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor :
-                     BrandTokens.BoothDark.borderSubtle.swiftUIColor),
+                     BrandTokens.Surface.borderSubtle.swiftUIColor),
                     lineWidth: (isLive || isPreview) ? 2.5 : 1
                 )
         )
@@ -617,7 +618,7 @@ public struct ScriptureDockPanel: View {
 
                         Text("Official BYOK API keys are stored locally and cache every fetched passage in SQLite for instant offline Sundays.")
                             .font(.system(size: 11))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
 
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -659,7 +660,7 @@ public struct ScriptureDockPanel: View {
                         TextEditor(text: $pasteRawText)
                             .font(.system(size: 11))
                             .frame(height: 82)
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
 
                         HStack {
                             Button("Paste Clipboard") {
@@ -703,14 +704,14 @@ public struct ScriptureDockPanel: View {
                                     .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                                 Text(hit.text)
                                     .font(.system(size: 11))
-                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                     .lineLimit(2)
                             }
                             .frame(width: 240, alignment: .leading)
                             .padding(7)
-                            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                             .cornerRadius(6)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                             .onTapGesture { store.addScriptureToSchedule(query: hit.reference) }
                             .onDrag {
                                 PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: hit.bibleAbbrev, query: hit.reference))
@@ -727,26 +728,26 @@ public struct ScriptureDockPanel: View {
                                 .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                             Text("• Drag onto \(store.workspaceMode.scheduleLabel)")
                                 .font(.system(size: 11))
-                                .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         }
                     }
                     Text(store.scripturePreviewText)
                         .font(.system(size: 12))
-                        .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                         .lineLimit(3)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                 .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                 .onDrag {
                     PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: store.scriptureTranslation, query: store.scriptureQuery))
                 }
             }
         }
         .padding(10)
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 }
 
@@ -758,7 +759,7 @@ public struct SongsResourcePanel: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 TextField("Search songs, lyrics, authors…", text: $store.librarySearchQuery)
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: store.librarySearchQuery) { _, _ in store.refreshLibrary() }
@@ -785,7 +786,7 @@ public struct SongsResourcePanel: View {
                             HStack {
                                 Text(item.title)
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                 Spacer()
                                 Text(item.sourceOrigin.uppercased())
                                     .font(.system(size: 9, weight: .bold))
@@ -793,13 +794,13 @@ public struct SongsResourcePanel: View {
                             }
                             Text(item.author.isEmpty ? item.libraryName : item.author)
                                 .font(.system(size: 11))
-                                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         }
                         .frame(width: 210, alignment: .leading)
                         .padding(8)
-                        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                         .cornerRadius(6)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                         .onTapGesture { store.addLibraryItemToSchedule(item.id) }
                         .onDrag { PrezentDragCoordinator.shared.beginDrag(.libraryItem(itemId: item.id)) }
                         .contextMenu {
@@ -815,7 +816,7 @@ public struct SongsResourcePanel: View {
             }
         }
         .padding(10)
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 }
 
@@ -843,7 +844,7 @@ public struct MediaResourcePanel: View {
             if !store.activeMediaPath.isEmpty {
                 Text("Active: \(URL(fileURLWithPath: store.activeMediaPath).lastPathComponent)")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                     .lineLimit(1)
                 BoothIconButton(systemImage: "xmark.circle", label: "Clear", tooltip: "Clear Media Layer (F3)") {
                     store.clearMediaLayer()
@@ -853,7 +854,7 @@ public struct MediaResourcePanel: View {
                     .font(.system(size: 12))
                     .foregroundColor(dragCoordinator.isMediaTargetHovered
                                      ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
-                                     : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                     : BrandTokens.Surface.textSecondary.swiftUIColor)
             }
             Spacer()
         }
@@ -862,7 +863,7 @@ public struct MediaResourcePanel: View {
         .background(
             dragCoordinator.isMediaTargetHovered
                 ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.12)
-                : BrandTokens.BoothDark.surfacePanel.swiftUIColor
+                : BrandTokens.Surface.surfacePanel.swiftUIColor
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6)

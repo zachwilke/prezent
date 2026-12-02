@@ -30,7 +30,7 @@ public struct LyricEditorView: View {
                 PrezentPrismMark(size: 24)
                 Text("Lyric Editor")
                     .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                 Spacer()
                 HStack(spacing: 10) {
                     Label("\(previewSlides.count)", systemImage: "rectangle.stack")
@@ -39,12 +39,12 @@ public struct LyricEditorView: View {
                         .help("\(wordCount) words")
                 }
                 .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
 
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -88,7 +88,7 @@ public struct LyricEditorView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
 
             // Status / CAPTCHA Guidance Strip
             if !store.editorStatusMessage.isEmpty {
@@ -101,7 +101,7 @@ public struct LyricEditorView: View {
                         )
                     Text(store.editorStatusMessage)
                         .font(.system(size: 11.5))
-                        .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                         .lineLimit(2)
                     Spacer()
                     if store.editorBlockedByCaptcha {
@@ -126,7 +126,7 @@ public struct LyricEditorView: View {
                 )
             }
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
             // Song Metadata Row
             HStack(spacing: 8) {
@@ -152,7 +152,7 @@ public struct LyricEditorView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
 
             // Icon-First Lyric Improvement Toolbar (clean tooltips, zero word wall)
             HStack(spacing: 6) {
@@ -209,9 +209,9 @@ public struct LyricEditorView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 30, height: 26)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                 .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                 .help("Insert Section Tag (Verse, Chorus, Bridge…)")
 
                 Spacer()
@@ -224,9 +224,9 @@ public struct LyricEditorView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
             // Split Workspace: Left Lyric Editor | Right Live Projection Slide Preview
             HSplitView {
@@ -234,14 +234,14 @@ public struct LyricEditorView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "text.alignleft")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         Text("LYRICS")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         Spacer()
                         Text(store.editorSourceOrigin)
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 8)
@@ -249,11 +249,11 @@ public struct LyricEditorView: View {
                     TextEditor(text: $store.editorLyrics)
                         .font(.system(size: 13, design: .monospaced))
                         .padding(6)
-                        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                         .cornerRadius(6)
                         .overlay(
                             RoundedRectangle(cornerRadius: 6)
-                                .stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1)
+                                .stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1)
                         )
                         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
                             for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -289,7 +289,7 @@ public struct LyricEditorView: View {
                         Spacer()
                         Text("\(store.editorMaxLinesPerSlide) lines max")
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 8)
@@ -299,7 +299,7 @@ public struct LyricEditorView: View {
                             if previewSlides.isEmpty {
                                 Text("Grab lyrics from a public URL above or type lyrics on the left to preview projection slides in real time.")
                                     .font(.system(size: 12))
-                                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                                     .multilineTextAlignment(.center)
                                     .padding(28)
                             } else {
@@ -316,21 +316,21 @@ public struct LyricEditorView: View {
                                             Spacer()
                                             Text("Slide #\(slide.id + 1) • \(slide.lineCount)L")
                                                 .font(.system(size: 10, design: .monospaced))
-                                                .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                                         }
                                         Text(slide.text)
                                             .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                             .multilineTextAlignment(.center)
                                             .frame(maxWidth: .infinity, minHeight: 54, alignment: .center)
                                             .padding(.horizontal, 6)
                                     }
                                     .padding(8)
-                                    .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                                    .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                                     .cornerRadius(8)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 8)
-                                            .stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1)
+                                            .stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1)
                                     )
                                 }
                             }
@@ -341,7 +341,7 @@ public struct LyricEditorView: View {
                 .frame(minWidth: 320, idealWidth: 380)
             }
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
             // Footer Save Bar
             HStack(spacing: 10) {
@@ -374,10 +374,10 @@ public struct LyricEditorView: View {
                 }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
         }
         .frame(minWidth: 960, minHeight: 680)
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 
     private func parsePreviewSlides(from text: String, maxLines: Int) -> [EditorSlidePreviewItem] {

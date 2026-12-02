@@ -98,7 +98,7 @@ public struct SongSelectPanel: View {
                 PrezentPrismMark(size: 24)
                 Text("Songs")
                     .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
 
                 Spacer()
 
@@ -109,16 +109,16 @@ public struct SongSelectPanel: View {
                     songTabPill(id: "SmartPaste", title: "Paste", icon: "doc.on.clipboard")
                 }
                 .padding(3)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                 .cornerRadius(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
 
                 Spacer()
 
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -130,10 +130,10 @@ public struct SongSelectPanel: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("\(detected.formatKind): \"\(detected.title)\"")
                             .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                         Text("\(detected.estimatedSlides) slides\(detected.ccliNumber.isEmpty ? "" : " • CCLI #\(detected.ccliNumber)")\(detected.author.isEmpty ? "" : " • \(detected.author)")")
                             .font(.system(size: 10.5))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     }
                     Spacer()
                     BoothIconButton(
@@ -159,7 +159,7 @@ public struct SongSelectPanel: View {
                 .background(BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.14))
             }
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
             Group {
                 switch activeTab {
@@ -176,7 +176,7 @@ public struct SongSelectPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if !store.statusBanner.isEmpty {
-                Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
                 HStack {
                     Text(store.statusBanner)
                         .font(.system(size: 11, design: .monospaced))
@@ -185,11 +185,11 @@ public struct SongSelectPanel: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
             }
         }
         .frame(minWidth: 940, minHeight: 660)
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
         .onReceive(clipboardTimer) { _ in
             store.pollClipboardForSongSelect()
         }
@@ -200,7 +200,7 @@ public struct SongSelectPanel: View {
             HStack(spacing: 8) {
                 Text("Sign in with your church's SongSelect account. Click Copy Lyrics or Download (.txt / .usr / .cho) — Prezent auto-imports title, verses, authors & CCLI # in 1 click.")
                     .font(.system(size: 11))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 Spacer()
                 Button("Reload") { reloadWeb = true }
                     .buttonStyle(.bordered)
@@ -208,7 +208,7 @@ public struct SongSelectPanel: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
 
             SongSelectWebView(
                 url: URL(string: "https://songselect.ccli.com")!,
@@ -242,17 +242,17 @@ public struct SongSelectPanel: View {
                 .disabled(store.onlineSearchLoading)
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
 
             HSplitView {
                 List(store.onlineSongHits, selection: $selectedHit) { hit in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(hit.title)
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                         Text("\(hit.author.isEmpty ? "Unknown Artist" : hit.author) • \(hit.provider.uppercased())")
                             .font(.system(size: 10.5))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     }
                     .padding(.vertical, 3)
                     .tag(hit)
@@ -267,7 +267,7 @@ public struct SongSelectPanel: View {
                                     .font(.system(size: 16, weight: .bold))
                                 Text(hit.author)
                                     .font(.system(size: 12))
-                                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                             }
                             Spacer()
                             TextField("Optional CCLI #", text: $ccliManualInput)
@@ -281,7 +281,7 @@ public struct SongSelectPanel: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(10)
                         }
-                        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                         .cornerRadius(6)
 
                         HStack {
@@ -315,7 +315,7 @@ public struct SongSelectPanel: View {
                         }
                     } else {
                         Text("Search LRCLIB or Hymnary.org above and select a song to preview lyrics and import cleanly formatted slides.")
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -335,7 +335,7 @@ public struct SongSelectPanel: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 TextField("Filter Public-Domain Hymnal…", text: $hymnalFilter)
                     .textFieldStyle(.roundedBorder)
                 if hymns.isEmpty {
@@ -366,7 +366,7 @@ public struct SongSelectPanel: View {
                             .font(.system(size: 13, weight: .semibold))
                         Text(item.author)
                             .font(.system(size: 10.5))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     }
                     Spacer()
                     BoothIconButton(
@@ -399,10 +399,10 @@ public struct SongSelectPanel: View {
                 Text(title)
                     .font(.system(size: 11.5, weight: active ? .bold : .medium))
             }
-            .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+            .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textSecondary.swiftUIColor)
             .padding(.horizontal, 11)
             .padding(.vertical, 4)
-            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+            .background(active ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
             .cornerRadius(6)
         }
         .buttonStyle(.plain)
@@ -417,9 +417,9 @@ public struct SongSelectPanel: View {
             TextEditor(text: $smartPasteText)
                 .font(.system(size: 12, design: .monospaced))
                 .padding(6)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                 .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
 
             HStack {
                 if preview.detected {
@@ -429,7 +429,7 @@ public struct SongSelectPanel: View {
                 } else {
                     Text("Waiting for lyrics…")
                         .font(.system(size: 11))
-                        .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 }
                 Spacer()
                 Button("Paste from Clipboard") {

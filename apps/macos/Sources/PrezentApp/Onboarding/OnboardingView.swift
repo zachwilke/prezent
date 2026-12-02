@@ -19,10 +19,10 @@ public struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Welcome to Prezent")
                         .font(.system(size: 20, weight: .bold))
-                        .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                     Text("Choose the booth layout your team already knows. You can switch anytime in Settings → General.")
                         .font(.system(size: 12))
-                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 }
                 Spacer()
                 if store.hasCompletedOnboarding {
@@ -30,7 +30,7 @@ public struct OnboardingView: View {
                 }
             }
             .padding(18)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -74,13 +74,13 @@ public struct OnboardingView: View {
                                 .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                             Text("Migrate Existing ProPresenter or EasyWorship Library (Optional, Read-Only)")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                             Spacer()
                         }
                         .padding(10)
-                        .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                         .cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
 
@@ -128,7 +128,7 @@ public struct OnboardingView: View {
                                         .foregroundColor(scan.found ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                                     Text(scan.summary)
                                         .font(.system(size: 11.5))
-                                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                                 }
                             }
 
@@ -139,9 +139,9 @@ public struct OnboardingView: View {
                             }
                         }
                         .padding(12)
-                        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                         .cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                     }
                 }
 
@@ -150,10 +150,10 @@ public struct OnboardingView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "gearshape")
                             .font(.system(size: 11))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         Text("Change workspace anytime in Settings (⌘,) → General")
                             .font(.system(size: 11))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                     }
 
                     Spacer()
@@ -173,9 +173,9 @@ public struct OnboardingView: View {
                 }
             }
             .padding(18)
-            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 720)
         .onAppear {
             chosenMode = store.workspaceMode
@@ -200,7 +200,7 @@ public struct OnboardingView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
                             .font(.system(size: 16, weight: .bold))
-                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                         Text(subtitle)
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(accent)
@@ -208,16 +208,16 @@ public struct OnboardingView: View {
                     Spacer()
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 18))
-                        .foregroundColor(selected ? accent : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        .foregroundColor(selected ? accent : BrandTokens.Surface.textMuted.swiftUIColor)
                 }
 
                 // Clean Visual Wireframe Preview
                 wireframePreview(isStudio: mode == .studio, accent: accent)
                     .frame(height: 82)
                     .padding(6)
-                    .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                    .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                     .cornerRadius(6)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
 
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(bullets, id: \.self) { b in
@@ -225,7 +225,7 @@ public struct OnboardingView: View {
                             Circle().fill(accent).frame(width: 5, height: 5)
                             Text(b)
                                 .font(.system(size: 11))
-                                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                                 .lineLimit(1)
                         }
                     }
@@ -233,11 +233,11 @@ public struct OnboardingView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? accent.opacity(0.08) : BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .background(selected ? accent.opacity(0.08) : BrandTokens.Surface.surfaceElevated.swiftUIColor)
             .cornerRadius(10)
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .stroke(selected ? accent : BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: selected ? 2 : 1)
+                    .stroke(selected ? accent : BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: selected ? 2 : 1)
             )
         }
         .buttonStyle(.plain)
@@ -247,7 +247,7 @@ public struct OnboardingView: View {
         VStack(spacing: 4) {
             if isStudio {
                 HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 3).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor).frame(width: 44)
+                    RoundedRectangle(cornerRadius: 3).fill(BrandTokens.Surface.surfaceElevated.swiftUIColor).frame(width: 44)
                     VStack(spacing: 3) {
                         HStack(spacing: 3) {
                             RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyLive.swiftUIColor.opacity(0.6))
@@ -262,21 +262,21 @@ public struct OnboardingView: View {
                     }
                     VStack(spacing: 3) {
                         RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyLive.swiftUIColor.opacity(0.45)).frame(height: 28)
-                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                     }
                     .frame(width: 68)
                 }
-                RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor).frame(height: 14)
+                RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Surface.surfaceElevated.swiftUIColor).frame(height: 14)
             } else {
                 HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 3).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor).frame(width: 44)
+                    RoundedRectangle(cornerRadius: 3).fill(BrandTokens.Surface.surfaceElevated.swiftUIColor).frame(width: 44)
                     VStack(spacing: 3) {
                         RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyPreview.swiftUIColor.opacity(0.55)).frame(height: 26)
-                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                     }
                     VStack(spacing: 3) {
                         RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyLive.swiftUIColor.opacity(0.55)).frame(height: 26)
-                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                     }
                 }
                 RoundedRectangle(cornerRadius: 2).fill(accent.opacity(0.35)).frame(height: 16)

@@ -44,18 +44,18 @@ public struct KeyMappingsView: View {
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 TextField("Filter commands or shortcuts (e.g. Clear, F1, Screens)…", text: $filterText)
                     .textFieldStyle(.roundedBorder)
             }
             .padding(10)
-            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
 
             List {
                 ForEach(filteredMappings) { entry in
@@ -71,13 +71,13 @@ public struct KeyMappingsView: View {
                             .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                             .cornerRadius(5)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5)
                                     .stroke(entry.isCustomized
                                             ? BrandTokens.BrandAccents.prismCoral.swiftUIColor
-                                            : BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1)
+                                            : BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1)
                             )
                     }
                     .padding(.vertical, 2)
@@ -85,9 +85,9 @@ public struct KeyMappingsView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 680, height: 500)
     }
 }

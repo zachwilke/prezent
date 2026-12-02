@@ -23,7 +23,7 @@ public struct ProPresenterSettingsView: View {
                 PrezentPrismMark(size: 24)
                 Text("Settings")
                     .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                 Text("· \(store.selectedSettingsTab.rawValue)")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
@@ -37,7 +37,7 @@ public struct ProPresenterSettingsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -58,8 +58,8 @@ public struct ProPresenterSettingsView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
-                                .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor)
-                                .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+                                .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textSecondary.swiftUIColor)
+                                .background(active ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
                                 .cornerRadius(6)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6)
@@ -72,9 +72,9 @@ public struct ProPresenterSettingsView: View {
                     .padding(10)
                 }
                 .frame(width: 170)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
-                Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                 // Right Content Pane
                 ScrollView {
@@ -97,10 +97,10 @@ public struct ProPresenterSettingsView: View {
                     .padding(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
             }
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(minWidth: 780, minHeight: 540)
         .onAppear { store.refreshCcliUsage() }
     }
@@ -108,6 +108,105 @@ public struct ProPresenterSettingsView: View {
     // MARK: - 1. General
     private var generalTab: some View {
         VStack(alignment: .leading, spacing: 14) {
+            settingsCard("Appearance & Low Light (Crowd Mode)", icon: store.appearanceMode.icon) {
+                HStack(spacing: 10) {
+                    ForEach(PrezentAppearanceMode.allCases) { mode in
+                        let selected = store.appearanceMode == mode
+                        let preview = mode.palette
+                        Button(action: { store.setAppearanceMode(mode) }) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                // Mini console color swatch preview
+                                VStack(spacing: 3) {
+                                    HStack(spacing: 4) {
+                                        Circle().fill(preview.accentPrimary.swiftUIColor).frame(width: 6, height: 6)
+                                        RoundedRectangle(cornerRadius: 2).fill(preview.textPrimary.swiftUIColor.opacity(0.65)).frame(height: 4)
+                                    }
+                                    HStack(spacing: 4) {
+                                        RoundedRectangle(cornerRadius: 3).fill(preview.surfaceElevated.swiftUIColor).frame(width: 24, height: 22)
+                                        RoundedRectangle(cornerRadius: 3).fill(preview.surfacePanel.swiftUIColor).frame(maxWidth: .infinity, maxHeight: 22)
+                                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(preview.borderSubtle.swiftUIColor, lineWidth: 0.7))
+                                    }
+                                }
+                                .padding(6)
+                                .background(preview.surfaceCanvas.swiftUIColor)
+                                .cornerRadius(6)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(preview.borderStrong.swiftUIColor, lineWidth: 1)
+                                )
+                                .overlay {
+                                    if mode == .lowLight {
+                                        Color.black.opacity(0.35).cornerRadius(6)
+                                    }
+                                }
+
+                                HStack(spacing: 5) {
+                                    Image(systemName: mode.icon)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(selected ? BrandTokens.Surface.accentPrimary.swiftUIColor : BrandTokens.Surface.textSecondary.swiftUIColor)
+                                    Text(mode.title)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                                        .lineLimit(1)
+                                }
+
+                                Text(mode.subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(selected ? BrandTokens.Surface.surfaceElevated.swiftUIColor : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(selected ? BrandTokens.Surface.accentPrimary.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: selected ? 1.5 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
+
+                HStack(spacing: 10) {
+                    Text("Low Light Crowd Dimmer")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Slider(
+                        value: Binding(
+                            get: { store.lowLightDimLevel },
+                            set: { val in
+                                store.lowLightDimLevel = val
+                                if store.appearanceMode != .lowLight {
+                                    store.setAppearanceMode(.lowLight)
+                                }
+                            }
+                        ),
+                        in: 0.15...0.78
+                    )
+                    .frame(width: 180)
+                    Text("\(Int(round(store.lowLightDimLevel * 100)))%")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        .frame(width: 38, alignment: .trailing)
+                }
+
+                Toggle("Warm Sanctuary Filter (reduce blue light spill when operating from the crowd)", isOn: $store.lowLightWarmFilter)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundColor(BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                    Text("Operator console only: Low Light never dims fullscreen Live Audience GPU outputs or NDI feeds. Toggle anytime with ⇧⌘L.")
+                        .font(.system(size: 11))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                }
+            }
+
             settingsCard("Workspace & Familiarity", icon: "square.grid.2x2") {
                 HStack {
                     Text("Operator Interface Mode")
@@ -175,7 +274,7 @@ public struct ProPresenterSettingsView: View {
                         Spacer()
                         Text("Show On")
                             .font(.system(size: 11.5))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         Picker("", selection: $store.copyrightSlideTarget) {
                             Text("First Slide").tag("first")
                             Text("Last Slide").tag("last")
@@ -203,7 +302,7 @@ public struct ProPresenterSettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Always capitalize these words (comma-separated):")
                         .font(.system(size: 11))
-                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     TextField("God, Lord, Jesus, He, Him, His…", text: $store.autoCapitalizeWorshipWords)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5))
@@ -225,7 +324,7 @@ public struct ProPresenterSettingsView: View {
                 }
                 Text("Database: ~/Library/Application Support/Prezent/prezent.sqlite3")
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             }
         }
     }
@@ -265,7 +364,7 @@ public struct ProPresenterSettingsView: View {
                     }
                 }
 
-                Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                 ForEach(store.screens) { screen in
                     HStack {
@@ -277,12 +376,12 @@ public struct ProPresenterSettingsView: View {
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                             .cornerRadius(4)
                         Spacer()
                         Text(store.screenTopology[screen.id] ?? "Single")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     }
                 }
             }
@@ -308,7 +407,7 @@ public struct ProPresenterSettingsView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11, design: .monospaced))
                             .frame(width: 68)
-                        Text("→").foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        Text("→").foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         TextField("10:15", text: $interval.stopTime)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11, design: .monospaced))
@@ -366,7 +465,7 @@ public struct ProPresenterSettingsView: View {
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(store.broadcastStatus.deckLinkRuntimeAvailable
                                          ? BrandTokens.Semantic.tallyPreview.swiftUIColor
-                                         : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                         : BrandTokens.Surface.textMuted.swiftUIColor)
                 }
 
                 HStack {
@@ -451,7 +550,7 @@ public struct ProPresenterSettingsView: View {
                 HStack {
                     Text("Rows = Internal Prezent Channels · Columns = Hardware Outputs")
                         .font(.system(size: 10.5))
-                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     Spacer()
                     BoothIconButton(systemImage: "wand.and.stars", label: "Auto", tooltip: "Auto-map 1:1 channels") {
                         store.autoMapAudioRouting()
@@ -466,12 +565,12 @@ public struct ProPresenterSettingsView: View {
                     HStack(spacing: 4) {
                         Text("CH")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                             .frame(width: 44, alignment: .leading)
                         ForEach(1...shownChannels, id: \.self) { outCh in
                             Text("O\(outCh)")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                                 .frame(width: 30)
                         }
                     }
@@ -480,18 +579,18 @@ public struct ProPresenterSettingsView: View {
                         HStack(spacing: 4) {
                             Text("In \(inCh)")
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                 .frame(width: 44, alignment: .leading)
                             ForEach(1...shownChannels, id: \.self) { outCh in
                                 let key = "\(inCh)_\(outCh)"
                                 let active = store.audioRoutingMatrix[key] ?? false
                                 Button(action: { store.audioRoutingMatrix[key] = !active }) {
                                     RoundedRectangle(cornerRadius: 4)
-                                        .fill(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                                        .fill(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                                         .frame(width: 30, height: 22)
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 4)
-                                                .stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1)
+                                                .stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1)
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -588,14 +687,14 @@ public struct ProPresenterSettingsView: View {
 
                 Text("Prevents missing media warnings if original files are moved or external drives are ejected.")
                     .font(.system(size: 11))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
             }
 
             settingsCard("Media Search Paths (Auto-Relink)", icon: "folder.badge.questionmark") {
                 HStack {
                     Text("Folders scanned automatically when relinking moved assets")
                         .font(.system(size: 11))
-                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     Spacer()
                     BoothIconButton(systemImage: "plus.circle.fill", label: "Add Path", tooltip: "Add Media Search Folder", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
                         let panel = NSOpenPanel()
@@ -612,7 +711,7 @@ public struct ProPresenterSettingsView: View {
                 if store.mediaSearchPaths.isEmpty {
                     Text("No custom search paths configured.")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 } else {
                     ForEach(store.mediaSearchPaths, id: \.self) { path in
                         HStack {
@@ -667,11 +766,11 @@ public struct ProPresenterSettingsView: View {
                             Spacer()
                             Text(label.colorHex)
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                         .cornerRadius(6)
                     }
                 }
@@ -898,7 +997,7 @@ public struct ProPresenterSettingsView: View {
                         .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                     Text("\(gpu.gpuFamily) • \(gpu.isUnifiedMemory ? "Unified \(gpu.sharedMemoryMb) MB" : "VRAM \(gpu.dedicatedVramMb) MB") • NV12 Zero-Copy: \(gpu.supportsNv12ZeroCopy ? "ON" : "OFF") • HAP BC1/BC3: \(gpu.supportsBcHapTextures ? "ON" : "OFF")")
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     if store.gpuAdapters.count > 1 {
                         Picker("Graphics Module", selection: Binding(
                             get: { gpu.adapterIndex },
@@ -933,7 +1032,7 @@ public struct ProPresenterSettingsView: View {
                 HStack {
                     Text("Prezent v1.3 · Core ABI v9 · Zero Telemetry")
                         .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     Spacer()
                     BoothIconButton(systemImage: "keyboard", label: "Key Mappings…", tooltip: "View & Customize Keyboard Shortcuts", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
                         store.showKeyMappings = true
@@ -952,15 +1051,15 @@ public struct ProPresenterSettingsView: View {
                     .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                 Text(title.uppercased())
                     .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
             }
             content()
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
         .cornerRadius(8)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
     }
 
     private func protocolBadge(_ title: String, status: String, ready: Bool) -> some View {
@@ -974,11 +1073,11 @@ public struct ProPresenterSettingsView: View {
             }
             Text(status)
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
         .cornerRadius(6)
     }
 

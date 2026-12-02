@@ -24,7 +24,7 @@ public struct ConfigureScreensView: View {
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -39,7 +39,7 @@ public struct ConfigureScreensView: View {
                         screenListRow(screen)
                     }
 
-                    Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                    Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                     Text("STAGE SCREENS")
                         .font(.system(size: 10, weight: .bold))
@@ -71,9 +71,9 @@ public struct ConfigureScreensView: View {
                 }
                 .padding(12)
                 .frame(width: 230)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
-                Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                 // Right Panel: Topology, Hardware / NDI / SDI / Syphon, Alpha Key & Edge Blending
                 ScrollView {
@@ -98,7 +98,7 @@ public struct ConfigureScreensView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Label("HARDWARE & VIRTUAL OUTPUT", systemImage: "display")
                                 .font(.system(size: 10.5, weight: .bold))
-                                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
 
                             HStack {
                                 Text("Connected GPU Renderer")
@@ -141,11 +141,11 @@ public struct ConfigureScreensView: View {
                                 Spacer()
                                 Text(store.broadcastStatus.deckLinkRuntimeAvailable ? "Ready" : "Not Connected")
                                     .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(store.broadcastStatus.deckLinkRuntimeAvailable ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                    .foregroundColor(store.broadcastStatus.deckLinkRuntimeAvailable ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
                             }
                         }
                         .padding(12)
-                        .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                         .cornerRadius(8)
 
                         // Edge Blending & Corner-Pin Warp Card
@@ -153,7 +153,7 @@ public struct ConfigureScreensView: View {
                             HStack {
                                 Label("EDGE BLENDING & CORNER-PIN WARP", systemImage: "rectangle.split.2x1.fill")
                                     .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                                 Spacer()
                                 BoothIconButton(systemImage: "arrow.counterclockwise", label: "Reset", tooltip: "Reset Edge Blend & Warp") {
                                     store.resetScreenWarp()
@@ -188,15 +188,15 @@ public struct ConfigureScreensView: View {
                             .font(.system(size: 12))
                         }
                         .padding(12)
-                        .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                         .cornerRadius(8)
                     }
                     .padding(16)
                 }
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
             }
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 800, height: 520)
         .onAppear {
             if let first = store.screens.first { selectedScreenId = first.id }
@@ -217,12 +217,12 @@ public struct ConfigureScreensView: View {
                 Spacer()
                 Text(store.screenTopology[screen.id] ?? "Single")
                     .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textPrimary.swiftUIColor)
-            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+            .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textPrimary.swiftUIColor)
+            .background(active ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
             .cornerRadius(6)
         }
         .buttonStyle(.plain)
@@ -263,7 +263,7 @@ public struct EditLooksView: View {
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -272,7 +272,7 @@ public struct EditLooksView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("LOOK PRESETS")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
 
                     ForEach(store.looks) { look in
                         let selected = activeLook == look.id
@@ -282,7 +282,7 @@ public struct EditLooksView: View {
                         }) {
                             HStack(spacing: 7) {
                                 Circle()
-                                    .fill(look.isActive ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                                    .fill(look.isActive ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor)
                                     .frame(width: 7, height: 7)
                                 Text(look.name)
                                     .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
@@ -292,7 +292,7 @@ public struct EditLooksView: View {
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 7)
-                            .background(selected ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+                            .background(selected ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
                             .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
@@ -303,22 +303,22 @@ public struct EditLooksView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Look Transition: \(String(format: "%.1fs", store.lookTransitionSeconds))")
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         Slider(value: $store.lookTransitionSeconds, in: 0...2.0, step: 0.1)
                     }
                 }
                 .padding(12)
                 .frame(width: 230)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
-                Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                 // Right 8-Layer × Audience Screen Matrix
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Text("OUTPUT LAYER")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                             .frame(width: 130, alignment: .leading)
                         ForEach(audienceScreens) { screen in
                             Text(screen.name)
@@ -337,7 +337,7 @@ public struct EditLooksView: View {
                             HStack(spacing: 7) {
                                 Image(systemName: layer.icon)
                                     .font(.system(size: 11))
-                                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                                     .frame(width: 16)
                                 Text(layer.name)
                                     .font(.system(size: 12, weight: .medium))
@@ -351,9 +351,9 @@ public struct EditLooksView: View {
                                 }) {
                                     Image(systemName: on ? "checkmark.square.fill" : "square")
                                         .font(.system(size: 15))
-                                        .foregroundColor(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                        .foregroundColor(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
                                         .frame(maxWidth: .infinity, minHeight: 28)
-                                        .background(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.1) : BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                                        .background(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.1) : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                                         .cornerRadius(5)
                                 }
                                 .buttonStyle(.plain)
@@ -366,7 +366,7 @@ public struct EditLooksView: View {
                     HStack {
                         Text("Layers stack top-to-bottom (Mask → Video Input). Click any cell to route per screen.")
                             .font(.system(size: 10.5))
-                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         Spacer()
                         BoothIconButton(systemImage: "checkmark.circle.fill", label: "Make Live", tooltip: "Activate Selected Look", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
                             store.setActiveLook(activeLook)
@@ -375,10 +375,10 @@ public struct EditLooksView: View {
                     }
                 }
                 .padding(16)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
             }
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 780, height: 470)
     }
 }
@@ -410,7 +410,7 @@ public struct CaptureSettingsView: View {
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -444,7 +444,7 @@ public struct CaptureSettingsView: View {
                         .font(.system(size: 12))
                 }
 
-                Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                 formRow("Codec") {
                     Picker("", selection: $store.captureCodec) {
@@ -492,7 +492,7 @@ public struct CaptureSettingsView: View {
                 HStack {
                     Text("Hardware encoder: \(store.activeGpu?.vendor ?? "System") · Audio: 128 kbps · Keyframe: 2s")
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                     Spacer()
                     BoothIconButton(
                         systemImage: isLiveCaptureActive ? "stop.circle.fill" : "record.circle.fill",
@@ -506,9 +506,9 @@ public struct CaptureSettingsView: View {
                 }
             }
             .padding(16)
-            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 600, height: 430)
     }
 
@@ -516,7 +516,7 @@ public struct CaptureSettingsView: View {
         HStack(spacing: 10) {
             Text(label)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 .frame(width: 115, alignment: .leading)
             content()
         }
@@ -543,7 +543,7 @@ public struct TestPatternsView: View {
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -552,7 +552,7 @@ public struct TestPatternsView: View {
                     Button(action: { store.activeTestPattern = pat }) {
                         HStack {
                             Image(systemName: store.activeTestPattern == pat ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(store.activeTestPattern == pat ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                .foregroundColor(store.activeTestPattern == pat ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
                             Text(pat)
                                 .font(.system(size: 12, weight: store.activeTestPattern == pat ? .semibold : .regular))
                             Spacer()
@@ -564,25 +564,25 @@ public struct TestPatternsView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .frame(width: 190)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
-                Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                 VStack(spacing: 12) {
                     patternCanvas(store.activeTestPattern)
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                     Text("\(store.activeTestPattern) · 1920×1080 Calibration Preview")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
             }
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 720, height: 430)
     }
 
@@ -660,7 +660,7 @@ public struct QuickSearchPaletteView: View {
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -672,7 +672,7 @@ public struct QuickSearchPaletteView: View {
                         Text(item.title).font(.system(size: 13, weight: .semibold))
                         Text(item.author.isEmpty ? item.libraryName : item.author)
                             .font(.system(size: 10.5))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     }
                     Spacer()
                     BoothIconButton(systemImage: "pencil", tooltip: "Edit in Reflow / Lyric Editor") {
@@ -688,9 +688,9 @@ public struct QuickSearchPaletteView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 620, height: 420)
     }
 }

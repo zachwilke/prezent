@@ -8,11 +8,15 @@
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
-            <!-- Luminous Prism Booth Dark Brushes -->
+            <!-- Luminous Prism Dynamic Surface Brushes (updated live for Booth Dark / Light Mode / Low Light Crowd) -->
             <SolidColorBrush x:Key="BoothCanvasBrush" Color="#0B0D12" />
             <SolidColorBrush x:Key="BoothPanelBrush" Color="#121620" />
             <SolidColorBrush x:Key="BoothElevatedBrush" Color="#1A202E" />
             <SolidColorBrush x:Key="BoothBorderBrush" Color="#252C3D" />
+            <SolidColorBrush x:Key="BoothTextPrimaryBrush" Color="#F4F6FA" />
+            <SolidColorBrush x:Key="BoothTextSecondaryBrush" Color="#94A3B8" />
+            <SolidColorBrush x:Key="StageMonitorBgBrush" Color="#0B0D12" />
+            <SolidColorBrush x:Key="StageMonitorTextBrush" Color="#F4F6FA" />
             <SolidColorBrush x:Key="PrismCyanBrush" Color="#22D3EE" />
             <SolidColorBrush x:Key="PrismCoralBrush" Color="#FB923C" />
             <SolidColorBrush x:Key="TallyLiveBrush" Color="#EF4444" />

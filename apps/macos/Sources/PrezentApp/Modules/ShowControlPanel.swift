@@ -34,10 +34,10 @@ public struct ShowControlPanel: View {
                             .padding(.vertical, 6)
                             .background(active
                                         ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.22)
-                                        : BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                                        : BrandTokens.Surface.surfaceElevated.swiftUIColor)
                             .foregroundColor(active
                                              ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
-                                             : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                             : BrandTokens.Surface.textSecondary.swiftUIColor)
                             .cornerRadius(6)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6)
@@ -61,9 +61,9 @@ public struct ShowControlPanel: View {
                 }
             }
             .padding(10)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
             .cornerRadius(7)
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
         }
     }
 
@@ -73,7 +73,7 @@ public struct ShowControlPanel: View {
             HStack(spacing: 6) {
                 Text("MACROS")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 Spacer()
                 BoothIconButton(systemImage: "chevron.left", tooltip: "Previous Slide (←)") {
                     store.previousSlide()
@@ -97,7 +97,7 @@ public struct ShowControlPanel: View {
                                 .frame(width: 7, height: 7)
                             Text(macro.name)
                                 .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                 .lineLimit(1)
                             Spacer()
                             Image(systemName: "bolt.fill")
@@ -106,7 +106,7 @@ public struct ShowControlPanel: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
-                        .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                         .cornerRadius(6)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(colorFromHex(macro.colorHex).opacity(0.4), lineWidth: 1))
                     }
@@ -123,7 +123,7 @@ public struct ShowControlPanel: View {
             HStack(spacing: 6) {
                 Text("AUDIO BIN")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 Spacer()
                 Picker("", selection: $selectedAudioBusId) {
                     ForEach(store.audioBuses) { bus in
@@ -143,7 +143,7 @@ public struct ShowControlPanel: View {
             if store.audioTracks.isEmpty {
                 Text("Drop WAV, MP3, or M4A tracks from Finder here (or click +) to route to your audio buses.")
                     .font(.system(size: 11))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 8)
             } else {
@@ -163,7 +163,7 @@ public struct ShowControlPanel: View {
                                 .lineLimit(1)
                             Text(track.busId)
                                 .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         }
                         Spacer()
                     }
@@ -185,7 +185,7 @@ public struct ShowControlPanel: View {
                     .frame(width: 7, height: 7)
                 Text(store.stageServerRunning ? "STAGE :\(store.stageServerPort)" : "STAGE OFFLINE")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 Spacer()
                 BoothIconButton(
                     systemImage: store.stageServerRunning ? "stop.fill" : "play.fill",
@@ -223,7 +223,7 @@ public struct ShowControlPanel: View {
                 Spacer()
                 Text("F6 Clear")
                     .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             }
             TextField("Nursery / parking alert…", text: $messageInput)
                 .textFieldStyle(.roundedBorder)
@@ -250,7 +250,7 @@ public struct ShowControlPanel: View {
             HStack {
                 Text("PROPS (LAYER 6)")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 Spacer()
                 BoothIconButton(systemImage: "xmark", tooltip: "Clear All Props (F4)") {
                     store.clearPropsLayer()
@@ -262,7 +262,7 @@ public struct ShowControlPanel: View {
                         Text(prop.name).font(.system(size: 11.5, weight: .semibold))
                         Text(prop.textContent)
                             .font(.system(size: 10))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                             .lineLimit(1)
                     }
                     Spacer()
@@ -282,7 +282,7 @@ public struct ShowControlPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("TIMERS & CLOCKS")
                 .font(.system(size: 10, weight: .bold))
-                .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             ForEach(store.timers) { timer in
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
@@ -316,7 +316,7 @@ public struct ShowControlPanel: View {
             HStack {
                 Text("AUDIENCE LOOKS")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 Spacer()
                 BoothIconButton(systemImage: "slider.horizontal.3", label: "Edit", tooltip: "Open 8-Layer Edit Looks Matrix (⇧⌘1)") {
                     store.showEditLooks = true
@@ -330,7 +330,7 @@ public struct ShowControlPanel: View {
                             .foregroundColor(look.isActive ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : .secondary)
                         Text(look.name)
                             .font(.system(size: 11.5, weight: look.isActive ? .semibold : .regular))
-                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                         Spacer()
                     }
                     .padding(.vertical, 2)
@@ -338,7 +338,7 @@ public struct ShowControlPanel: View {
                 .buttonStyle(.plain)
             }
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
             HStack(spacing: 6) {
                 TextField("Announcement (Layer 5)…", text: $announcementInput)

@@ -335,4 +335,29 @@ using (var dndVm = new EngineViewModel(":memory:"))
     }
 }
 
-Console.WriteLine("All Prezent v1.3 (ABI v9 + Multi-Vendor GPU Acceleration + Rock-Solid Drag & Drop) C# Prezent.CoreInterop P/Invoke tests passed!");
+// Appearance Mode Tests (Booth Dark, Light Mode, Low Light Crowd Dimming + Bounds Safety)
+using (var themeVm = new EngineViewModel(":memory:"))
+{
+    AssertTrue(themeVm.AppearanceMode == PrezentAppearanceMode.Dark, "Default appearance must be Booth Dark");
+    AssertTrue(Math.Abs(themeVm.LowLightDimLevel - 0.45) < 0.001, "Default crowd dim level must be 45%");
+    AssertTrue(themeVm.LowLightWarmFilter, "Warm sanctuary filter must default to enabled");
+
+    themeVm.SetAppearanceMode(PrezentAppearanceMode.Light);
+    AssertTrue(themeVm.AppearanceMode == PrezentAppearanceMode.Light, "Switching to Light Mode must succeed");
+
+    // Toggle Low Light from Light Mode must enter Low Light and toggle back to Light Mode!
+    themeVm.ToggleLowLightMode();
+    AssertTrue(themeVm.AppearanceMode == PrezentAppearanceMode.LowLight, "ToggleLowLightMode must enter Low Light");
+    themeVm.ToggleLowLightMode();
+    AssertTrue(themeVm.AppearanceMode == PrezentAppearanceMode.Light, "Exiting Low Light must restore previous Light Mode");
+
+    // Adjusting dimmer from Light Mode auto-activates Low Light and clamps safely within [0.15..0.78]
+    themeVm.AdjustLowLightDim(0.95);
+    AssertTrue(themeVm.AppearanceMode == PrezentAppearanceMode.LowLight && Math.Abs(themeVm.LowLightDimLevel - 0.78) < 0.001,
+        $"Dimmer must clamp at max 0.78 so console never becomes unusable, got {themeVm.LowLightDimLevel}");
+    themeVm.AdjustLowLightDim(-1.50);
+    AssertTrue(Math.Abs(themeVm.LowLightDimLevel - 0.15) < 0.001,
+        $"Dimmer must clamp at min 0.15, got {themeVm.LowLightDimLevel}");
+}
+
+Console.WriteLine("All Prezent v1.3 (ABI v9 + Multi-Vendor GPU + Drag & Drop + Dark/Light/Low-Light) C# tests passed!");

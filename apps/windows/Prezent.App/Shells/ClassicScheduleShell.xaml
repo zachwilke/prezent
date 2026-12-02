@@ -67,8 +67,8 @@
                 <TextBlock Text="PREVIEW" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyPreviewBrush}" VerticalAlignment="Center" />
                 <Button Content="Go Live" Click="OnGoLive" HorizontalAlignment="Right" Background="{StaticResource TallyPreviewBrush}" />
             </Grid>
-            <Border Grid.Row="1" Background="{StaticResource BoothCanvasBrush}" BorderBrush="{StaticResource TallyPreviewBrush}" BorderThickness="2" CornerRadius="6" Padding="12">
-                <TextBlock x:Name="PreviewMonitorText" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" />
+            <Border Grid.Row="1" Background="{StaticResource StageMonitorBgBrush}" BorderBrush="{StaticResource TallyPreviewBrush}" BorderThickness="2" CornerRadius="6" Padding="12">
+                <TextBlock x:Name="PreviewMonitorText" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" />
             </Border>
             <ListView x:Name="PreviewSlidesList" Grid.Row="2" IsItemClickEnabled="True" ItemClick="OnPreviewSlideClicked">
                 <ListView.ItemTemplate>
@@ -94,7 +94,7 @@
             <Border
                 x:Name="LiveMonitorBorder"
                 Grid.Row="1"
-                Background="{StaticResource BoothCanvasBrush}"
+                Background="{StaticResource StageMonitorBgBrush}"
                 BorderBrush="{StaticResource TallyLiveBrush}"
                 BorderThickness="2"
                 CornerRadius="6"
@@ -103,7 +103,7 @@
                 DragOver="OnMonitorDragOver"
                 DragLeave="OnMonitorDragLeave"
                 Drop="OnMonitorDrop">
-                <TextBlock x:Name="LiveMonitorText" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold" />
+                <TextBlock x:Name="LiveMonitorText" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold" />
             </Border>
             <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6">
                 <Button Content="Clear" Click="OnClearSlide" />

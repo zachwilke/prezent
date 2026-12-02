@@ -4,7 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="Prezent">
 
-    <Grid Background="{StaticResource BoothCanvasBrush}">
+    <Grid x:Name="RootGrid" Background="{StaticResource BoothCanvasBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="48" />
@@ -114,6 +114,19 @@
                 </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Alerts Window…" Click="OnOpenAlerts" />
                 <MenuFlyoutSeparator />
+                <MenuFlyoutSubItem Text="Appearance">
+                    <MenuFlyoutItem Text="Booth Dark" Click="OnSetAppearanceDark" />
+                    <MenuFlyoutItem Text="Light Mode" Click="OnSetAppearanceLight" />
+                    <MenuFlyoutItem Text="Low Light Mode (Crowd)" Click="OnToggleLowLightMode">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator Modifiers="Control,Shift" Key="L" />
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="Crowd Dimmer: Darker" Click="OnCrowdDimmerDarker" />
+                    <MenuFlyoutItem Text="Crowd Dimmer: Brighter" Click="OnCrowdDimmerBrighter" />
+                </MenuFlyoutSubItem>
+                <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Switch Workspace Mode (Settings → General)…" Click="OnOpenSettings" />
             </MenuBarItem>
         </MenuBar>
@@ -167,6 +180,38 @@
                         <TextBlock x:Name="AudienceOutputLabel" Text="Output" />
                     </StackPanel>
                 </Button>
+                <Button x:Name="AppearanceButton" ToolTipService.ToolTip="Console Appearance &amp; Low Light Crowd Dimmer (Ctrl+Shift+L)">
+                    <FontIcon x:Name="AppearanceGlyph" Glyph="&#xE708;" FontSize="14" />
+                    <Button.Flyout>
+                        <Flyout>
+                            <StackPanel Spacing="10" Width="280">
+                                <TextBlock Text="Console Appearance" FontSize="13" FontWeight="SemiBold" />
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Button Content="Dark" Click="OnSetAppearanceDark" />
+                                    <Button Content="Light" Click="OnSetAppearanceLight" />
+                                    <Button Content="Low Light" Click="OnSetAppearanceLowLight" />
+                                </StackPanel>
+                                <Slider
+                                    x:Name="CrowdDimmerSlider"
+                                    Header="Low Light Crowd Dimmer"
+                                    Minimum="15"
+                                    Maximum="78"
+                                    Value="45"
+                                    ValueChanged="OnCrowdDimmerSliderChanged" />
+                                <ToggleSwitch
+                                    x:Name="CrowdWarmFilterToggle"
+                                    Header="Warm Sanctuary Filter (Cut Blue Glow)"
+                                    IsOn="True"
+                                    Toggled="OnCrowdWarmFilterToggled" />
+                                <TextBlock
+                                    Text="Dims operator console only — fullscreen Direct3D 11 Live Audience outputs stay at 100% brightness."
+                                    FontSize="11"
+                                    Opacity="0.75"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
                 <Button Click="OnOpenSettings" ToolTipService.ToolTip="Prezent Settings (Ctrl+,)">
                     <SymbolIcon Symbol="Setting" />
                 </Button>
@@ -186,5 +231,11 @@
 
         <!-- Hot-Swappable Workspace Shell Host (re-parents without touching live D3D11 Win32 outputs) -->
         <ContentPresenter x:Name="WorkspaceShellHost" Grid.Row="2" />
+
+        <!-- Non-interactive Low Light Crowd Dimming Overlay (Operator Console Only — never dims Live D3D11 outputs) -->
+        <Grid x:Name="LowLightScrim" Grid.RowSpan="3" IsHitTestVisible="False" Visibility="Collapsed">
+            <Rectangle x:Name="LowLightWarmTint" Fill="#246B2403" Visibility="Visible" />
+            <Rectangle x:Name="LowLightDimLayer" Fill="#FF000000" Opacity="0.45" />
+        </Grid>
     </Grid>
 </Window>

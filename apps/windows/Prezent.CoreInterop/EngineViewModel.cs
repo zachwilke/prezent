@@ -5,6 +5,13 @@ using System.Runtime.InteropServices;
 
 namespace Prezent.CoreInterop;
 
+public enum PrezentAppearanceMode
+{
+    Dark = 0,
+    Light = 1,
+    LowLight = 2
+}
+
 public sealed record ScheduleItemDto(string ItemId, string Title, string Kind, int SortOrder = 0);
 public sealed record LibraryItemDto(string ItemId, string LibraryName, string Kind, string Title, string Author, string CcliNumber, string SourceOrigin);
 public sealed record SlideDto(string ItemId, int Index, string GroupLabel, string GroupColorHex, string Text);
@@ -97,10 +104,81 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     }
 
     private PrezentWorkspaceMode _workspaceMode = PrezentWorkspaceMode.Studio;
+    private PrezentAppearanceMode _appearanceMode = PrezentAppearanceMode.Dark;
+    private PrezentAppearanceMode _previousNonLowLightMode = PrezentAppearanceMode.Dark;
+    private double _lowLightDimLevel = 0.45;
+    private bool _lowLightWarmFilter = true;
     public PrezentWorkspaceMode WorkspaceMode
     {
         get => _workspaceMode;
         private set { if (_workspaceMode != value) { _workspaceMode = value; OnPropertyChanged(); } }
+    }
+
+    public PrezentAppearanceMode AppearanceMode
+    {
+        get => _appearanceMode;
+        private set { if (_appearanceMode != value) { _appearanceMode = value; OnPropertyChanged(); } }
+    }
+
+    public double LowLightDimLevel
+    {
+        get => _lowLightDimLevel;
+        set
+        {
+            double clamped = Math.Clamp(value, 0.15, 0.78);
+            if (Math.Abs(_lowLightDimLevel - clamped) > 0.0001)
+            {
+                _lowLightDimLevel = clamped;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public bool LowLightWarmFilter
+    {
+        get => _lowLightWarmFilter;
+        set
+        {
+            if (_lowLightWarmFilter != value)
+            {
+                _lowLightWarmFilter = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public void SetAppearanceMode(PrezentAppearanceMode mode)
+    {
+        if (mode != PrezentAppearanceMode.LowLight)
+        {
+            _previousNonLowLightMode = mode;
+        }
+        else if (_appearanceMode != PrezentAppearanceMode.LowLight)
+        {
+            _previousNonLowLightMode = _appearanceMode;
+        }
+        AppearanceMode = mode;
+    }
+
+    public void ToggleLowLightMode()
+    {
+        if (_appearanceMode == PrezentAppearanceMode.LowLight)
+        {
+            SetAppearanceMode(_previousNonLowLightMode);
+        }
+        else
+        {
+            SetAppearanceMode(PrezentAppearanceMode.LowLight);
+        }
+    }
+
+    public void AdjustLowLightDim(double delta)
+    {
+        if (_appearanceMode != PrezentAppearanceMode.LowLight)
+        {
+            SetAppearanceMode(PrezentAppearanceMode.LowLight);
+        }
+        LowLightDimLevel = _lowLightDimLevel + delta;
     }
 
     private string _selectedItemId = string.Empty;

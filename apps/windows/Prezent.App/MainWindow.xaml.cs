@@ -1,16 +1,25 @@
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
 using Prezent.App.Shells;
 using Prezent.CoreInterop;
+using Prezent.Windows.Brand;
+using System.Text.Json;
 
 namespace Prezent.App;
 
 public sealed partial class MainWindow : Window
 {
+    private sealed record AppearancePrefs(string Mode, double DimLevel, bool WarmFilter);
+
     private readonly EngineViewModel _vm;
     private readonly ProStudioShell _studioShell;
     private readonly ClassicScheduleShell _classicShell;
     private readonly string _onboardingMarkerPath;
+    private readonly string _appearancePrefsPath;
+    private bool _syncingAppearanceControls;
     private bool _stageServerRunning;
     private bool _showHouseOfWorship = true;
     private bool _advanceScheduleAfterGoLive;
@@ -27,12 +36,15 @@ public sealed partial class MainWindow : Window
         Directory.CreateDirectory(appData);
         var dbPath = Path.Combine(appData, "prezent.sqlite3");
         _onboardingMarkerPath = Path.Combine(appData, "onboarding.done");
+        _appearancePrefsPath = Path.Combine(appData, "appearance.json");
 
         _vm = new EngineViewModel(dbPath, enableGpuRenderer: true);
         _studioShell = new ProStudioShell(_vm);
         _classicShell = new ClassicScheduleShell(_vm);
 
+        LoadAppearancePreferences();
         ApplyWorkspaceMode(_vm.WorkspaceMode);
+        ApplyAppearanceVisuals();
         UpdateGpuBadge();
         Closed += (_, _) => _vm.Dispose();
 
@@ -56,6 +68,131 @@ public sealed partial class MainWindow : Window
         GpuStatusButton.Content = gpu is not null
             ? $"{gpu.Vendor} • {gpu.Name}"
             : "D3D11";
+    }
+
+    // MARK: - Console Appearance (Booth Dark / Light Mode / Low Light Crowd Dimming)
+    private void LoadAppearancePreferences()
+    {
+        try
+        {
+            if (!File.Exists(_appearancePrefsPath)) return;
+            var prefs = JsonSerializer.Deserialize<AppearancePrefs>(File.ReadAllText(_appearancePrefsPath));
+            if (prefs is null) return;
+            _vm.LowLightDimLevel = prefs.DimLevel;
+            _vm.LowLightWarmFilter = prefs.WarmFilter;
+            var mode = prefs.Mode switch
+            {
+                "light" => PrezentAppearanceMode.Light,
+                "low_light" => PrezentAppearanceMode.LowLight,
+                _ => PrezentAppearanceMode.Dark
+            };
+            _vm.SetAppearanceMode(mode);
+        }
+        catch { }
+    }
+
+    private void SaveAppearancePreferences()
+    {
+        try
+        {
+            var modeStr = _vm.AppearanceMode switch
+            {
+                PrezentAppearanceMode.Light => "light",
+                PrezentAppearanceMode.LowLight => "low_light",
+                _ => "dark"
+            };
+            var json = JsonSerializer.Serialize(new AppearancePrefs(modeStr, _vm.LowLightDimLevel, _vm.LowLightWarmFilter));
+            File.WriteAllText(_appearancePrefsPath, json);
+        }
+        catch { }
+    }
+
+    private static void SetBrushColor(string key, BrandColor c)
+    {
+        if (Application.Current.Resources.TryGetValue(key, out var obj) && obj is SolidColorBrush brush)
+        {
+            brush.Color = ColorHelper.FromArgb(c.A, c.R, c.G, c.B);
+        }
+    }
+
+    private void ApplyAppearanceVisuals()
+    {
+        var mode = _vm.AppearanceMode;
+        RootGrid.RequestedTheme = mode == PrezentAppearanceMode.Light ? ElementTheme.Light : ElementTheme.Dark;
+
+        if (mode == PrezentAppearanceMode.Light)
+        {
+            SetBrushColor("BoothCanvasBrush", BrandTokens.DaylightPrep.SurfaceCanvas);
+            SetBrushColor("BoothPanelBrush", BrandTokens.DaylightPrep.SurfacePanel);
+            SetBrushColor("BoothElevatedBrush", BrandTokens.DaylightPrep.SurfaceElevated);
+            SetBrushColor("BoothBorderBrush", BrandTokens.DaylightPrep.BorderSubtle);
+            SetBrushColor("BoothTextPrimaryBrush", BrandTokens.DaylightPrep.TextPrimary);
+            SetBrushColor("BoothTextSecondaryBrush", BrandTokens.DaylightPrep.TextSecondary);
+            SetBrushColor("PrismCyanBrush", new BrandColor(8, 145, 178, 255, "#0891B2"));
+            SetBrushColor("PrismCoralBrush", BrandTokens.BrandAccents.PrismCoralDeep);
+            AppearanceGlyph.Glyph = "\uE706"; // Sun
+        }
+        else if (mode == PrezentAppearanceMode.LowLight)
+        {
+            SetBrushColor("BoothCanvasBrush", BrandTokens.LowLightCrowd.SurfaceCanvas);
+            SetBrushColor("BoothPanelBrush", BrandTokens.LowLightCrowd.SurfacePanel);
+            SetBrushColor("BoothElevatedBrush", BrandTokens.LowLightCrowd.SurfaceElevated);
+            SetBrushColor("BoothBorderBrush", BrandTokens.LowLightCrowd.BorderSubtle);
+            SetBrushColor("BoothTextPrimaryBrush", BrandTokens.LowLightCrowd.TextPrimary);
+            SetBrushColor("BoothTextSecondaryBrush", BrandTokens.LowLightCrowd.TextSecondary);
+            SetBrushColor("PrismCyanBrush", new BrandColor(186, 139, 88, 255, "#BA8B58"));
+            SetBrushColor("PrismCoralBrush", new BrandColor(170, 98, 61, 255, "#AA623D"));
+            AppearanceGlyph.Glyph = "\uED1A"; // Low Light / Stealth Eye
+        }
+        else
+        {
+            SetBrushColor("BoothCanvasBrush", BrandTokens.BoothDark.SurfaceCanvas);
+            SetBrushColor("BoothPanelBrush", BrandTokens.BoothDark.SurfacePanel);
+            SetBrushColor("BoothElevatedBrush", BrandTokens.BoothDark.SurfaceElevated);
+            SetBrushColor("BoothBorderBrush", BrandTokens.BoothDark.BorderSubtle);
+            SetBrushColor("BoothTextPrimaryBrush", BrandTokens.BoothDark.TextPrimary);
+            SetBrushColor("BoothTextSecondaryBrush", BrandTokens.BoothDark.TextSecondary);
+            SetBrushColor("PrismCyanBrush", BrandTokens.BrandAccents.PrismCyan);
+            SetBrushColor("PrismCoralBrush", BrandTokens.BrandAccents.PrismCoral);
+            AppearanceGlyph.Glyph = "\uE708"; // Moon
+        }
+
+        // Apply non-interactive crowd dimming overlay to operator console ONLY (never affects Direct3D 11 Live outputs)
+        LowLightScrim.Visibility = mode == PrezentAppearanceMode.LowLight ? Visibility.Visible : Visibility.Collapsed;
+        LowLightDimLayer.Opacity = _vm.LowLightDimLevel;
+        LowLightWarmTint.Visibility = _vm.LowLightWarmFilter ? Visibility.Visible : Visibility.Collapsed;
+
+        _syncingAppearanceControls = true;
+        CrowdDimmerSlider.Value = Math.Round(_vm.LowLightDimLevel * 100);
+        CrowdWarmFilterToggle.IsOn = _vm.LowLightWarmFilter;
+        _syncingAppearanceControls = false;
+
+        SaveAppearancePreferences();
+    }
+
+    private void OnSetAppearanceDark(object sender, RoutedEventArgs e) { _vm.SetAppearanceMode(PrezentAppearanceMode.Dark); ApplyAppearanceVisuals(); }
+    private void OnSetAppearanceLight(object sender, RoutedEventArgs e) { _vm.SetAppearanceMode(PrezentAppearanceMode.Light); ApplyAppearanceVisuals(); }
+    private void OnSetAppearanceLowLight(object sender, RoutedEventArgs e) { _vm.SetAppearanceMode(PrezentAppearanceMode.LowLight); ApplyAppearanceVisuals(); }
+    private void OnToggleLowLightMode(object sender, RoutedEventArgs e) { _vm.ToggleLowLightMode(); ApplyAppearanceVisuals(); }
+    private void OnCrowdDimmerDarker(object sender, RoutedEventArgs e) { _vm.AdjustLowLightDim(0.10); ApplyAppearanceVisuals(); }
+    private void OnCrowdDimmerBrighter(object sender, RoutedEventArgs e) { _vm.AdjustLowLightDim(-0.10); ApplyAppearanceVisuals(); }
+
+    private void OnCrowdDimmerSliderChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_syncingAppearanceControls) return;
+        _vm.LowLightDimLevel = e.NewValue / 100.0;
+        if (_vm.AppearanceMode != PrezentAppearanceMode.LowLight)
+        {
+            _vm.SetAppearanceMode(PrezentAppearanceMode.LowLight);
+        }
+        ApplyAppearanceVisuals();
+    }
+
+    private void OnCrowdWarmFilterToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncingAppearanceControls) return;
+        _vm.LowLightWarmFilter = CrowdWarmFilterToggle.IsOn;
+        ApplyAppearanceVisuals();
     }
 
     // MARK: - ProPresenter & EasyWorship MenuBar Actions
@@ -226,13 +363,56 @@ public sealed partial class MainWindow : Window
         var ccliBox = new TextBox { Header = "Organization CCLI License #", Text = _ccliLicenseNumber, PlaceholderText = "e.g. 1234567", Width = 220 };
         ccliBox.TextChanged += (_, _) => _ccliLicenseNumber = ccliBox.Text;
 
+        var appearanceCombo = new ComboBox { Header = "Console Appearance (Booth Dark / Light / Low Light Crowd)", Width = 360 };
+        appearanceCombo.Items.Add("Booth Dark (Default)");
+        appearanceCombo.Items.Add("Light Mode (Daylight)");
+        appearanceCombo.Items.Add("Low Light Mode (Crowd Stealth Dimming)");
+        appearanceCombo.SelectedIndex = (int)_vm.AppearanceMode;
+        appearanceCombo.SelectionChanged += (_, _) =>
+        {
+            if (appearanceCombo.SelectedIndex >= 0)
+            {
+                _vm.SetAppearanceMode((PrezentAppearanceMode)appearanceCombo.SelectedIndex);
+                ApplyAppearanceVisuals();
+            }
+        };
+
+        var dimSlider = new Slider
+        {
+            Header = "Low Light Crowd Dimmer (% — Console Only, Never Dims Live Output)",
+            Minimum = 15,
+            Maximum = 78,
+            Value = Math.Round(_vm.LowLightDimLevel * 100),
+            Width = 360
+        };
+        dimSlider.ValueChanged += (_, args) =>
+        {
+            _vm.LowLightDimLevel = args.NewValue / 100.0;
+            if (_vm.AppearanceMode != PrezentAppearanceMode.LowLight)
+            {
+                _vm.SetAppearanceMode(PrezentAppearanceMode.LowLight);
+                appearanceCombo.SelectedIndex = (int)PrezentAppearanceMode.LowLight;
+            }
+            ApplyAppearanceVisuals();
+        };
+
+        var warmToggle = new ToggleSwitch { Header = "Warm Sanctuary Filter (Cut Blue Glow in Crowd)", IsOn = _vm.LowLightWarmFilter };
+        warmToggle.Toggled += (_, _) =>
+        {
+            _vm.LowLightWarmFilter = warmToggle.IsOn;
+            ApplyAppearanceVisuals();
+        };
+
         var generalPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        generalPanel.Children.Add(appearanceCombo);
+        generalPanel.Children.Add(dimSlider);
+        generalPanel.Children.Add(warmToggle);
         generalPanel.Children.Add(modeCombo);
         generalPanel.Children.Add(advGoLiveToggle);
         generalPanel.Children.Add(howToggle);
         generalPanel.Children.Add(localeBox);
         generalPanel.Children.Add(ccliBox);
-        pivot.Items.Add(new PivotItem { Header = "General", Content = generalPanel });
+        pivot.Items.Add(new PivotItem { Header = "General", Content = new ScrollViewer { Content = generalPanel } });
 
         // 2. Screens & Edge Blend
         var warp = _vm.GetScreenWarp("screen_main");
@@ -359,7 +539,8 @@ public sealed partial class MainWindow : Window
                    "Ctrl+1 — Toggle Audience Output   |   Ctrl+2 — Toggle Stage Server\n" +
                    "Ctrl+Alt+1 — Configure Screens    |   Ctrl+R — Reflow / Lyric Editor\n" +
                    "Page Down — Go Live (Classic)     |   Ctrl+Shift+N — Alerts Window\n" +
-                   "Ctrl+, — Open Settings            |   Ctrl+N — New Song",
+                   "Ctrl+Shift+L — Toggle Low Light   |   Ctrl+, — Open Settings\n" +
+                   "Ctrl+N — New Song",
             FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
             FontSize = 12
         };

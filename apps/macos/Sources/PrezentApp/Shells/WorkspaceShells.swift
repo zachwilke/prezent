@@ -15,21 +15,21 @@ public struct ProStudioShell: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("LIBRARIES")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         ForEach(["Worship Songs", "Scripture Readings", "Sunday Messages"], id: \.self) { lib in
                             HStack {
                                 Image(systemName: "folder.fill")
                                     .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                                 Text(lib)
                                     .font(.system(size: 12))
-                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                                 Spacer()
                             }
                             .padding(.vertical, 2)
                         }
                     }
                     .padding(10)
-                    .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                    .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
 
                     SchedulePlaylistPanel(store: store, title: "Playlist")
                 }
@@ -65,8 +65,28 @@ public struct ProStudioShell: View {
                         .controlSize(.small)
                     }
 
-                    MetalLiveSurfaceView(store: store)
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    ZStack {
+                        LinearGradient(
+                            colors: [
+                                Color(red: 13/255, green: 21/255, blue: 36/255),
+                                BrandTokens.BoothDark.surfaceCanvas.swiftUIColor,
+                                Color(red: 22/255, green: 19/255, blue: 26/255)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        if !store.isBlackout && !store.liveSlideText.isEmpty {
+                            Text(store.liveSlideText)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                .multilineTextAlignment(.center)
+                                .padding(12)
+                        }
+                        if store.activeGpu != nil {
+                            MetalLiveSurfaceView(store: store)
+                        }
+                    }
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .cornerRadius(6)
                         .overlay(
                             RoundedRectangle(cornerRadius: 6)
@@ -84,14 +104,14 @@ public struct ProStudioShell: View {
 
                     ClearControlStrip(store: store)
 
-                    Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+                    Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
                     ShowControlPanel(store: store)
 
                     Spacer()
                 }
                 .padding(12)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                 .frame(minWidth: 320, idealWidth: 380, maxWidth: 480)
             }
 
@@ -105,7 +125,7 @@ public struct ProStudioShell: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
                 if activeBottomTab == "Scriptures" {
                     ScriptureDockPanel(store: store)
@@ -117,7 +137,7 @@ public struct ProStudioShell: View {
             }
             .frame(height: 146)
         }
-        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
     }
 
     private func dockTabButton(_ tab: String, icon: String, tint: Color) -> some View {
@@ -131,8 +151,8 @@ public struct ProStudioShell: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
-            .foregroundColor(active ? tint : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+            .background(active ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
+            .foregroundColor(active ? tint : BrandTokens.Surface.textSecondary.swiftUIColor)
             .cornerRadius(5)
         }
         .buttonStyle(.plain)
@@ -158,7 +178,7 @@ public struct ClassicScheduleShell: View {
                     HStack(spacing: 6) {
                         Text("SCHEDULE")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         Spacer()
                         HStack(spacing: 2) {
                             ForEach(ClassicViewLayout.allCases) { layout in
@@ -167,8 +187,8 @@ public struct ClassicScheduleShell: View {
                                     Image(systemName: layout.icon)
                                         .font(.system(size: 10, weight: .semibold))
                                         .frame(width: 22, height: 19)
-                                        .foregroundColor(active ? BrandTokens.BrandAccents.prismCoral.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor)
-                                        .background(active ? BrandTokens.BoothDark.surfaceCanvas.swiftUIColor : Color.clear)
+                                        .foregroundColor(active ? BrandTokens.BrandAccents.prismCoral.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
+                                        .background(active ? BrandTokens.Surface.surfaceCanvas.swiftUIColor : Color.clear)
                                         .cornerRadius(4)
                                 }
                                 .buttonStyle(.plain)
@@ -176,12 +196,12 @@ public struct ClassicScheduleShell: View {
                             }
                         }
                         .padding(2)
-                        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                         .cornerRadius(5)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                    .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
 
                     SchedulePlaylistPanel(store: store, title: "Items")
                 }
@@ -223,7 +243,7 @@ public struct ClassicScheduleShell: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
                 if activeResourceTab == "Scriptures" && store.showHouseOfWorshipIntegrations {
                     ScriptureDockPanel(store: store)
@@ -236,17 +256,17 @@ public struct ClassicScheduleShell: View {
                                 Button(sub) { mediaSubFilter = sub }
                                     .buttonStyle(.plain)
                                     .font(.system(size: 10.5, weight: mediaSubFilter == sub ? .bold : .medium))
-                                    .foregroundColor(mediaSubFilter == sub ? BrandTokens.BrandAccents.prismCoral.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                    .foregroundColor(mediaSubFilter == sub ? BrandTokens.BrandAccents.prismCoral.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(mediaSubFilter == sub ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+                                    .background(mediaSubFilter == sub ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
                                     .cornerRadius(4)
                             }
                             Spacer()
                         }
                         .padding(.horizontal, 12)
                         .padding(.top, 6)
-                        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                         MediaResourcePanel(store: store)
                     }
                 } else if activeResourceTab == "Presentations" {
@@ -266,12 +286,12 @@ public struct ClassicScheduleShell: View {
                         }
                         Text("Import .pptx sermon decks or custom announcement loops directly into your Schedule.")
                             .font(.system(size: 12))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         Spacer()
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                    .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                 } else if activeResourceTab == "Controls" {
                     ShowControlPanel(store: store)
                         .padding(8)
@@ -281,7 +301,7 @@ public struct ClassicScheduleShell: View {
                             .foregroundColor(BrandTokens.BrandAccents.prismIndigo.swiftUIColor)
                         Text("Compose: Drag a Song, Scripture, or Presentation Theme onto Preview to style on the fly (or configure Alternate Lower-Thirds in Edit Looks).")
                             .font(.system(size: 12))
-                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         Spacer()
                         BoothIconButton(systemImage: "eye.fill", label: "Alt Theme / Looks", tooltip: "Configure Main vs Alternate Output Themes (Edit Looks)") {
                             store.showEditLooks = true
@@ -289,12 +309,12 @@ public struct ClassicScheduleShell: View {
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                    .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                 }
             }
             .frame(minHeight: 148, idealHeight: 168)
         }
-        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
     }
 
     private var previewDeckPane: some View {
@@ -361,7 +381,7 @@ public struct ClassicScheduleShell: View {
                 directFireLive: false
             )
         }
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 
     private var liveDeckPane: some View {
@@ -406,8 +426,28 @@ public struct ClassicScheduleShell: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
 
-            MetalLiveSurfaceView(store: store)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 13/255, green: 21/255, blue: 36/255),
+                        BrandTokens.BoothDark.surfaceCanvas.swiftUIColor,
+                        Color(red: 22/255, green: 19/255, blue: 26/255)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                if !store.isBlackout && !store.liveSlideText.isEmpty {
+                    Text(store.liveSlideText)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                        .multilineTextAlignment(.center)
+                        .padding(12)
+                }
+                if store.activeGpu != nil {
+                    MetalLiveSurfaceView(store: store)
+                }
+            }
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .cornerRadius(6)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
@@ -439,8 +479,12 @@ public struct ClassicScheduleShell: View {
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 3)
-                                        .background(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : colorFromHex(sl.groupColorHex).opacity(0.28))
-                                        .foregroundColor(.white)
+                                        .background(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : colorFromHex(sl.groupColorHex).opacity(store.appearanceMode == .light ? 0.18 : 0.28))
+                                        .foregroundColor(isLive ? .white : BrandTokens.Surface.textPrimary.swiftUIColor)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(isLive ? Color.clear : colorFromHex(sl.groupColorHex).opacity(0.45), lineWidth: 1)
+                                        )
                                         .cornerRadius(4)
                                 }
                                 .buttonStyle(.plain)
@@ -470,7 +514,7 @@ public struct ClassicScheduleShell: View {
                 directFireLive: true
             )
         }
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 
     private func shortJumpCode(_ label: String, index: Int) -> String {
@@ -496,8 +540,8 @@ public struct ClassicScheduleShell: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
-            .foregroundColor(active ? tint : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+            .background(active ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
+            .foregroundColor(active ? tint : BrandTokens.Surface.textSecondary.swiftUIColor)
             .cornerRadius(5)
         }
         .buttonStyle(.plain)

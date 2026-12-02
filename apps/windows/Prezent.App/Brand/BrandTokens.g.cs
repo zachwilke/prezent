@@ -29,6 +29,18 @@ public static class BrandTokens
         public static readonly BrandColor TextSecondary = new(71, 85, 105, 255, "#475569");
         public static readonly BrandColor TextMuted = new(100, 116, 139, 255, "#64748B");
     }
+    public static class LowLightCrowd
+    {
+        public static readonly BrandColor SurfaceCanvas = new(3, 4, 6, 255, "#030406");
+        public static readonly BrandColor SurfacePanel = new(7, 8, 11, 255, "#07080B");
+        public static readonly BrandColor SurfaceElevated = new(13, 15, 20, 255, "#0D0F14");
+        public static readonly BrandColor SurfaceHover = new(20, 22, 29, 255, "#14161D");
+        public static readonly BrandColor BorderSubtle = new(25, 28, 36, 255, "#191C24");
+        public static readonly BrandColor BorderStrong = new(40, 44, 54, 255, "#282C36");
+        public static readonly BrandColor TextPrimary = new(184, 168, 148, 255, "#B8A894");
+        public static readonly BrandColor TextSecondary = new(122, 111, 99, 255, "#7A6F63");
+        public static readonly BrandColor TextMuted = new(77, 70, 63, 255, "#4D463F");
+    }
     public static class BrandAccents
     {
         public static readonly BrandColor PrismCyan = new(34, 211, 238, 255, "#22D3EE");

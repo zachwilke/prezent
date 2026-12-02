@@ -26,25 +26,25 @@ public struct ClassicAlertsView: View {
                                 Text(tab.rawValue)
                                     .font(.system(size: 11.5, weight: active ? .bold : .medium))
                             }
-                            .foregroundColor(active ? BrandTokens.Semantic.scriptureAmber.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                            .foregroundColor(active ? BrandTokens.Semantic.scriptureAmber.swiftUIColor : BrandTokens.Surface.textSecondary.swiftUIColor)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+                            .background(active ? BrandTokens.Surface.surfaceElevated.swiftUIColor : Color.clear)
                             .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(3)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                 .cornerRadius(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
 
                 Spacer()
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             PrezentBrandAccentLine()
 
@@ -57,9 +57,9 @@ public struct ClassicAlertsView: View {
             }
             .padding(18)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
         .frame(width: 580, height: 340)
     }
 
@@ -89,7 +89,7 @@ public struct ClassicAlertsView: View {
 
                 Spacer()
 
-                Text("Auto-Remove").font(.system(size: 11.5)).foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                Text("Auto-Remove").font(.system(size: 11.5)).foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 Picker("", selection: $store.nurseryAlertAutoRemoveSeconds) {
                     Text("00:15").tag(15)
                     Text("00:30").tag(30)

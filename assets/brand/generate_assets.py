@@ -64,6 +64,7 @@ def generate_swift_tokens(tokens: dict) -> str:
 
     emit_group("BoothDark", tokens["themes"]["boothDark"])
     emit_group("DaylightPrep", tokens["themes"]["daylightPrep"])
+    emit_group("LowLightCrowd", tokens["themes"]["lowLightCrowd"])
     emit_group("BrandAccents", tokens["brandAccents"])
     emit_group("Semantic", tokens["semantic"])
     emit_group("SlideGroups", tokens["slideGroups"])
@@ -98,6 +99,7 @@ def generate_csharp_tokens(tokens: dict) -> str:
 
     emit_group("BoothDark", tokens["themes"]["boothDark"])
     emit_group("DaylightPrep", tokens["themes"]["daylightPrep"])
+    emit_group("LowLightCrowd", tokens["themes"]["lowLightCrowd"])
     emit_group("BrandAccents", tokens["brandAccents"])
     emit_group("Semantic", tokens["semantic"])
     emit_group("SlideGroups", tokens["slideGroups"])

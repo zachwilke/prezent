@@ -83,7 +83,7 @@
             <Border
                 x:Name="LiveMonitorBorder"
                 Height="186"
-                Background="{StaticResource BoothCanvasBrush}"
+                Background="{StaticResource StageMonitorBgBrush}"
                 BorderBrush="{StaticResource TallyLiveBrush}"
                 BorderThickness="2"
                 CornerRadius="6"
@@ -92,7 +92,7 @@
                 DragOver="OnMonitorDragOver"
                 DragLeave="OnMonitorDragLeave"
                 Drop="OnMonitorDrop">
-                <TextBlock x:Name="LiveMonitorText" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" />
+                <TextBlock x:Name="LiveMonitorText" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" />
             </Border>
             <StackPanel Orientation="Horizontal" Spacing="6">
                 <Button Content="Prev" Click="OnPrevSlide" />

@@ -315,6 +315,72 @@ public final class EngineStore: ObservableObject {
     @Published public var migrationScan: MigrationScanModel?
     @Published public var migrationStatusMessage: String = ""
 
+    // Console Appearance Mode: Booth Dark, Light Mode, or Low Light (Crowd Dimming)
+    @Published public var appearanceMode: PrezentAppearanceMode = {
+        let saved = UserDefaults.standard.string(forKey: "prezent.appearance.mode") ?? PrezentAppearanceMode.dark.rawValue
+        let mode = PrezentAppearanceMode(rawValue: saved) ?? .dark
+        PrezentThemeController.shared.activeMode = mode
+        return mode
+    }() {
+        didSet {
+            PrezentThemeController.shared.activeMode = appearanceMode
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: "prezent.appearance.mode")
+            NSApp?.appearance = NSAppearance(named: appearanceMode == .light ? .aqua : .darkAqua)
+        }
+    }
+
+    @Published public var previousNonLowLightMode: PrezentAppearanceMode = {
+        let saved = UserDefaults.standard.string(forKey: "prezent.appearance.prevMode") ?? PrezentAppearanceMode.dark.rawValue
+        let mode = PrezentAppearanceMode(rawValue: saved) ?? .dark
+        return mode == .lowLight ? .dark : mode
+    }() {
+        didSet {
+            UserDefaults.standard.set(previousNonLowLightMode.rawValue, forKey: "prezent.appearance.prevMode")
+        }
+    }
+
+    @Published public var lowLightDimLevel: Double = {
+        let val = UserDefaults.standard.object(forKey: "prezent.appearance.lowLightDim") as? Double ?? 0.45
+        return min(max(val, 0.15), 0.78)
+    }() {
+        didSet {
+            let clamped = min(max(lowLightDimLevel, 0.15), 0.78)
+            if clamped != lowLightDimLevel { lowLightDimLevel = clamped; return }
+            UserDefaults.standard.set(lowLightDimLevel, forKey: "prezent.appearance.lowLightDim")
+        }
+    }
+
+    @Published public var lowLightWarmFilter: Bool = UserDefaults.standard.object(forKey: "prezent.appearance.lowLightWarm") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(lowLightWarmFilter, forKey: "prezent.appearance.lowLightWarm") }
+    }
+
+    public var palette: PrezentSurfacePalette { appearanceMode.palette }
+
+    public func setAppearanceMode(_ mode: PrezentAppearanceMode) {
+        if mode != .lowLight {
+            previousNonLowLightMode = mode
+        } else if appearanceMode != .lowLight {
+            previousNonLowLightMode = appearanceMode
+        }
+        PrezentThemeController.shared.activeMode = mode
+        appearanceMode = mode
+    }
+
+    public func toggleLowLightMode() {
+        if appearanceMode == .lowLight {
+            setAppearanceMode(previousNonLowLightMode)
+        } else {
+            setAppearanceMode(.lowLight)
+        }
+    }
+
+    public func adjustLowLightDim(delta: Double) {
+        if appearanceMode != .lowLight {
+            setAppearanceMode(.lowLight)
+        }
+        lowLightDimLevel = min(max(lowLightDimLevel + delta, 0.15), 0.78)
+    }
+
     // EasyWorship Classic Mode Parity Options (persisted via UserDefaults)
     @Published public var classicViewLayout: ClassicViewLayout = .previewAndLive
     @Published public var advanceScheduleAfterGoLive: Bool = UserDefaults.standard.bool(forKey: "prezent.ew.advanceAfterGoLive") {

@@ -36,6 +36,17 @@ public enum BrandTokens {
         public static let textSecondary = PrezentColorToken(red: 0.278431, green: 0.333333, blue: 0.411765, alpha: 1.000000, hex: "#475569")
         public static let textMuted = PrezentColorToken(red: 0.392157, green: 0.454902, blue: 0.545098, alpha: 1.000000, hex: "#64748B")
     }
+    public enum LowLightCrowd {
+        public static let surfaceCanvas = PrezentColorToken(red: 0.011765, green: 0.015686, blue: 0.023529, alpha: 1.000000, hex: "#030406")
+        public static let surfacePanel = PrezentColorToken(red: 0.027451, green: 0.031373, blue: 0.043137, alpha: 1.000000, hex: "#07080B")
+        public static let surfaceElevated = PrezentColorToken(red: 0.050980, green: 0.058824, blue: 0.078431, alpha: 1.000000, hex: "#0D0F14")
+        public static let surfaceHover = PrezentColorToken(red: 0.078431, green: 0.086275, blue: 0.113725, alpha: 1.000000, hex: "#14161D")
+        public static let borderSubtle = PrezentColorToken(red: 0.098039, green: 0.109804, blue: 0.141176, alpha: 1.000000, hex: "#191C24")
+        public static let borderStrong = PrezentColorToken(red: 0.156863, green: 0.172549, blue: 0.211765, alpha: 1.000000, hex: "#282C36")
+        public static let textPrimary = PrezentColorToken(red: 0.721569, green: 0.658824, blue: 0.580392, alpha: 1.000000, hex: "#B8A894")
+        public static let textSecondary = PrezentColorToken(red: 0.478431, green: 0.435294, blue: 0.388235, alpha: 1.000000, hex: "#7A6F63")
+        public static let textMuted = PrezentColorToken(red: 0.301961, green: 0.274510, blue: 0.247059, alpha: 1.000000, hex: "#4D463F")
+    }
     public enum BrandAccents {
         public static let prismCyan = PrezentColorToken(red: 0.133333, green: 0.827451, blue: 0.933333, alpha: 1.000000, hex: "#22D3EE")
         public static let prismCyanDeep = PrezentColorToken(red: 0.023529, green: 0.713725, blue: 0.831373, alpha: 1.000000, hex: "#06B6D4")

@@ -130,6 +130,7 @@ public struct PrezentPrismMark: View {
 
 /// Official Prezent Brand Lockup: Luminous Prism emblem + tight-tracked Prezent wordmark
 public struct PrezentWordmarkLockup: View {
+    @Environment(\.prezentPalette) private var palette
     public let iconSize: CGFloat
     public let fontSize: CGFloat
 
@@ -144,22 +145,30 @@ public struct PrezentWordmarkLockup: View {
             Text("Prezent")
                 .font(.system(size: fontSize, weight: .semibold, design: .default))
                 .tracking(-0.5)
-                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                .foregroundColor(palette.textPrimary.swiftUIColor)
         }
     }
 }
 
 /// Subtle Prism Cyan -> Coral signature brand accent hairline
 public struct PrezentBrandAccentLine: View {
+    @Environment(\.prezentPalette) private var palette
     public init() {}
 
     public var body: some View {
+        let isLowLight = palette.mode == .lowLight
         LinearGradient(
-            colors: [
-                BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.95),
-                BrandTokens.BrandAccents.prismIndigo.swiftUIColor.opacity(0.75),
-                BrandTokens.BrandAccents.prismCoral.swiftUIColor.opacity(0.95)
-            ],
+            colors: isLowLight
+                ? [
+                    palette.accentPrimary.swiftUIColor.opacity(0.55),
+                    palette.borderStrong.swiftUIColor.opacity(0.45),
+                    palette.accentSecondary.swiftUIColor.opacity(0.55)
+                ]
+                : [
+                    palette.accentPrimary.swiftUIColor.opacity(0.95),
+                    BrandTokens.BrandAccents.prismIndigo.swiftUIColor.opacity(0.75),
+                    palette.accentSecondary.swiftUIColor.opacity(0.95)
+                ],
             startPoint: .leading,
             endPoint: .trailing
         )
@@ -169,10 +178,11 @@ public struct PrezentBrandAccentLine: View {
 
 /// Calm, icon-first booth control button with tooltip & optional active glow
 public struct BoothIconButton: View {
+    @Environment(\.prezentPalette) private var palette
     public let systemImage: String
     public let label: String?
     public let tooltip: String
-    public let tint: Color
+    public let tint: Color?
     public let isActive: Bool
     public let isProminent: Bool
     public let disabled: Bool
@@ -182,7 +192,7 @@ public struct BoothIconButton: View {
         systemImage: String,
         label: String? = nil,
         tooltip: String,
-        tint: Color = BrandTokens.BoothDark.textPrimary.swiftUIColor,
+        tint: Color? = nil,
         isActive: Bool = false,
         isProminent: Bool = false,
         disabled: Bool = false,
@@ -199,6 +209,7 @@ public struct BoothIconButton: View {
     }
 
     public var body: some View {
+        let resolvedTint = tint ?? palette.textPrimary.swiftUIColor
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
@@ -210,29 +221,29 @@ public struct BoothIconButton: View {
             }
             .foregroundColor(
                 disabled
-                    ? BrandTokens.BoothDark.textMuted.swiftUIColor
+                    ? palette.textMuted.swiftUIColor
                     : (isProminent
-                       ? Color(red: 0.043, green: 0.051, blue: 0.071)
-                       : (isActive ? tint : BrandTokens.BoothDark.textPrimary.swiftUIColor))
+                       ? palette.onProminentText
+                       : (isActive ? resolvedTint : palette.textPrimary.swiftUIColor))
             )
             .padding(.horizontal, label == nil ? 8 : 10)
             .padding(.vertical, 5)
             .background(
                 disabled
-                    ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor.opacity(0.45)
+                    ? palette.surfaceElevated.swiftUIColor.opacity(0.45)
                     : (isProminent
-                       ? tint
+                       ? resolvedTint
                        : (isActive
-                          ? tint.opacity(0.20)
-                          : BrandTokens.BoothDark.surfaceElevated.swiftUIColor))
+                          ? resolvedTint.opacity(palette.mode == .light ? 0.14 : 0.20)
+                          : palette.surfaceElevated.swiftUIColor))
             )
             .cornerRadius(6)
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(
                         isProminent
-                            ? tint.opacity(0.85)
-                            : (isActive ? tint.opacity(0.65) : BrandTokens.BoothDark.borderSubtle.swiftUIColor),
+                            ? resolvedTint.opacity(0.85)
+                            : (isActive ? resolvedTint.opacity(0.65) : palette.borderSubtle.swiftUIColor),
                         lineWidth: 1
                     )
             )

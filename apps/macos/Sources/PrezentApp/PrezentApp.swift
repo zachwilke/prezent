@@ -204,6 +204,25 @@ struct PrezentMacApp: App {
 
                 Divider()
 
+                Menu("Appearance") {
+                    Button("Booth Dark") { store.setAppearanceMode(.dark) }
+                    Button("Light Mode") { store.setAppearanceMode(.light) }
+                    Button(store.appearanceMode == .lowLight ? "Exit Low Light Mode (Crowd)" : "Low Light Mode (Crowd)") {
+                        store.toggleLowLightMode()
+                    }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+
+                    Divider()
+
+                    Button("Crowd Dimmer: Darker") { store.adjustLowLightDim(delta: 0.10) }
+                        .keyboardShortcut("-", modifiers: [.command, .option])
+                    Button("Crowd Dimmer: Brighter") { store.adjustLowLightDim(delta: -0.10) }
+                        .keyboardShortcut("=", modifiers: [.command, .option])
+                    Toggle("Warm Sanctuary Filter", isOn: $store.lowLightWarmFilter)
+                }
+
+                Divider()
+
                 Button("Test Patterns…") {
                     store.showTestPatterns = true
                 }
@@ -250,13 +269,13 @@ struct PrezentMainWindowContent: View {
                                     .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                                 Text(shortGpuLabel(gpu.name))
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                             .cornerRadius(6)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                         .help("GPU Acceleration: \(gpu.name) (\(gpu.backend))")
@@ -272,7 +291,7 @@ struct PrezentMainWindowContent: View {
                                     .font(.system(size: 12, weight: .semibold))
                                 Text(gpu.gpuFamily)
                                     .font(.system(size: 11))
-                                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                                 Divider()
                                 HStack(spacing: 12) {
                                     Text(gpu.isUnifiedMemory ? "Unified: \(gpu.sharedMemoryMb) MB" : "VRAM: \(gpu.dedicatedVramMb) MB")
@@ -298,6 +317,8 @@ struct PrezentMainWindowContent: View {
                             }
                             .padding(14)
                             .frame(width: 360)
+                            .environment(\.prezentPalette, store.palette)
+                            .preferredColorScheme(store.appearanceMode.preferredColorScheme)
                         }
                     }
                 }
@@ -346,7 +367,7 @@ struct PrezentMainWindowContent: View {
                         systemImage: "record.circle",
                         label: isCaptureActive ? "Live" : nil,
                         tooltip: "Capture Settings (Disk Recording & RTMP Streaming)",
-                        tint: isCaptureActive ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor,
+                        tint: isCaptureActive ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.Surface.textSecondary.swiftUIColor,
                         isActive: isCaptureActive
                     ) {
                         store.showCaptureSettings = true
@@ -366,16 +387,18 @@ struct PrezentMainWindowContent: View {
                     } label: {
                         Image(systemName: "display.2")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
                             .frame(width: 28, height: 26)
-                            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                            .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                             .cornerRadius(6)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(width: 28, height: 26)
                     .help("Screens, Looks & Test Patterns")
+
+                    PrezentAppearanceControlButton(store: store)
 
                     BoothIconButton(
                         systemImage: "gearshape.fill",
@@ -387,7 +410,7 @@ struct PrezentMainWindowContent: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
 
             // Signature Luminous Prism Cyan -> Coral Brand Hairline
             PrezentBrandAccentLine()
@@ -402,16 +425,21 @@ struct PrezentMainWindowContent: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .prezentAppearance(store: store)
+        .onAppear {
+            NSApp?.appearance = NSAppearance(named: store.appearanceMode == .light ? .aqua : .darkAqua)
+        }
         .frame(minWidth: 1120, minHeight: 700)
         .sheet(isPresented: $store.showOnboarding) {
             OnboardingView(store: store)
         }
         .sheet(isPresented: $store.showSongSelect) {
             SongSelectPanel(store: store)
+                .prezentAppearance(store: store)
         }
         .sheet(isPresented: $store.showLyricEditor) {
             LyricEditorView(store: store)
+                .prezentAppearance(store: store)
         }
         .sheet(isPresented: $store.showSettingsSheet) {
             ProPresenterSettingsView(store: store)
