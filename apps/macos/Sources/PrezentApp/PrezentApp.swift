@@ -27,6 +27,18 @@ struct PrezentMacApp: App {
 
                 Divider()
 
+                Button("Import PowerPoint (.pptx)…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true
+                    if let pptxType = UTType(filenameExtension: "pptx") {
+                        panel.allowedContentTypes = [pptxType]
+                    }
+                    if panel.runModal() == .OK, let url = panel.url {
+                        store.importPowerPoint(path: url.path, addToSchedule: true)
+                    }
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+
                 Button("Import File (SongSelect, ChordPro, OpenLyrics, PPTX)…") {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = true

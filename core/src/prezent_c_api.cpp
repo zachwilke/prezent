@@ -995,4 +995,239 @@ PrezentStatus prezent_save_edited_song(
     return PREZENT_OK;
 }
 
+PrezentStatus prezent_get_item_slide_media_and_notes(
+    const PrezentEngine* engine,
+    const char* item_id,
+    int32_t slide_index,
+    char* out_media_path,
+    size_t media_cap,
+    char* out_notes,
+    size_t notes_cap) {
+    if (!engine || !engine->impl || !item_id) return PREZENT_ERR_INVALID_ARG;
+    auto slide = engine->impl->item_slide_at(item_id, slide_index);
+    if (!slide) return PREZENT_ERR_NOT_FOUND;
+    if (out_media_path && media_cap > 0) write_cstr(out_media_path, media_cap, slide->background_media_path);
+    if (out_notes && notes_cap > 0) write_cstr(out_notes, notes_cap, slide->notes);
+    return PREZENT_OK;
+}
+
+int32_t prezent_midi_list_devices(
+    const PrezentEngine* engine,
+    PrezentMidiDeviceInfo* out_devices,
+    int32_t max_devices) {
+    if (!engine || !engine->impl || !out_devices || max_devices <= 0) return 0;
+    const auto devs = engine->impl->midi_engine().list_devices();
+    const int32_t n = std::min(static_cast<int32_t>(devs.size()), max_devices);
+    for (int32_t i = 0; i < n; ++i) {
+        out_devices[i] = PrezentMidiDeviceInfo{};
+        out_devices[i].index = devs[static_cast<size_t>(i)].index;
+        out_devices[i].is_input = devs[static_cast<size_t>(i)].is_input ? 1 : 0;
+        out_devices[i].is_virtual = devs[static_cast<size_t>(i)].is_virtual ? 1 : 0;
+        out_devices[i].is_connected = devs[static_cast<size_t>(i)].is_connected ? 1 : 0;
+        write_cstr(out_devices[i].name, sizeof(out_devices[i].name), devs[static_cast<size_t>(i)].name);
+    }
+    return n;
+}
+
+PrezentStatus prezent_midi_get_config(
+    const PrezentEngine* engine,
+    PrezentMidiConfig* out_config) {
+    if (!engine || !engine->impl || !out_config) return PREZENT_ERR_INVALID_ARG;
+    const auto cfg = engine->impl->midi_engine().config();
+    *out_config = PrezentMidiConfig{};
+    out_config->enabled = cfg.enabled ? 1 : 0;
+    out_config->auto_reconnect = cfg.auto_reconnect ? 1 : 0;
+    out_config->os_backend_active = engine->impl->midi_engine().is_os_backend_active() ? 1 : 0;
+    out_config->input_channel = cfg.input_channel;
+    out_config->note_offset = cfg.note_offset;
+    out_config->input_device_index = cfg.input_device_index;
+    out_config->output_device_index = cfg.output_device_index;
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_midi_set_config(
+    PrezentEngine* engine,
+    const PrezentMidiConfig* config) {
+    if (!engine || !engine->impl || !config) return PREZENT_ERR_INVALID_ARG;
+    prezent::io::MidiConfig cfg{};
+    cfg.enabled = config->enabled != 0;
+    cfg.auto_reconnect = config->auto_reconnect != 0;
+    cfg.input_channel = config->input_channel;
+    cfg.note_offset = config->note_offset;
+    cfg.input_device_index = config->input_device_index;
+    cfg.output_device_index = config->output_device_index;
+    return engine->impl->midi_engine().set_config(cfg) ? PREZENT_OK : PREZENT_ERR_IO;
+}
+
+int32_t prezent_midi_list_mappings(
+    const PrezentEngine* engine,
+    PrezentMidiMappingInfo* out_mappings,
+    int32_t max_mappings) {
+    if (!engine || !engine->impl || !out_mappings || max_mappings <= 0) return 0;
+    const auto list = engine->impl->midi_engine().list_mappings();
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_mappings);
+    for (int32_t i = 0; i < n; ++i) {
+        out_mappings[i] = PrezentMidiMappingInfo{};
+        out_mappings[i].note_or_cc = list[static_cast<size_t>(i)].note_or_cc;
+        out_mappings[i].message_kind = static_cast<uint8_t>(list[static_cast<size_t>(i)].kind);
+        write_cstr(out_mappings[i].action_id, sizeof(out_mappings[i].action_id), list[static_cast<size_t>(i)].action_id);
+        write_cstr(out_mappings[i].label, sizeof(out_mappings[i].label), list[static_cast<size_t>(i)].label);
+    }
+    return n;
+}
+
+PrezentStatus prezent_midi_reset_default_map(PrezentEngine* engine) {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->midi_engine().reset_default_propresenter_map();
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_midi_arm_learn(PrezentEngine* engine, const char* action_id) {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->midi_engine().arm_midi_learn(action_id ? action_id : "");
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_midi_get_armed_learn(const PrezentEngine* engine, char* out_action_id, size_t out_cap) {
+    if (!engine || !engine->impl || !out_action_id || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_action_id, out_cap, engine->impl->midi_engine().armed_learn_action());
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_midi_process_incoming(PrezentEngine* engine, uint8_t status_byte, uint8_t data1, uint8_t data2) {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->midi_engine().process_incoming_bytes(status_byte, data1, data2) ? PREZENT_OK : PREZENT_ERR_NOT_FOUND;
+}
+
+PrezentStatus prezent_midi_send_message(PrezentEngine* engine, uint8_t message_kind, uint8_t channel_1_to_16, uint8_t data1, uint8_t data2) {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    const auto kind = static_cast<prezent::io::MidiMessageKind>(std::min<uint8_t>(message_kind, 3));
+    return engine->impl->midi_engine().send_message(kind, channel_1_to_16, data1, data2) ? PREZENT_OK : PREZENT_ERR_IO;
+}
+
+int32_t prezent_midi_list_log(const PrezentEngine* engine, PrezentMidiLogItem* out_items, int32_t max_items) {
+    if (!engine || !engine->impl || !out_items || max_items <= 0) return 0;
+    const auto items = engine->impl->midi_engine().recent_log(static_cast<size_t>(max_items));
+    const int32_t n = std::min(static_cast<int32_t>(items.size()), max_items);
+    for (int32_t i = 0; i < n; ++i) {
+        out_items[i] = PrezentMidiLogItem{};
+        out_items[i].sequence = items[static_cast<size_t>(i)].sequence;
+        out_items[i].is_outbound = items[static_cast<size_t>(i)].is_outbound ? 1 : 0;
+        out_items[i].channel = items[static_cast<size_t>(i)].channel;
+        out_items[i].message_kind = static_cast<uint8_t>(items[static_cast<size_t>(i)].kind);
+        out_items[i].data1 = items[static_cast<size_t>(i)].data1;
+        out_items[i].data2 = items[static_cast<size_t>(i)].data2;
+        write_cstr(out_items[i].resolved_action, sizeof(out_items[i].resolved_action), items[static_cast<size_t>(i)].resolved_action);
+    }
+    return n;
+}
+
+int32_t prezent_decklink_list_devices(PrezentEngine* engine, PrezentDeckLinkDeviceInfo* out_devices, int32_t max_devices) {
+    if (!engine || !engine->impl || !out_devices || max_devices <= 0) return 0;
+    engine->impl->decklink_engine().probe();
+    const auto devs = engine->impl->decklink_engine().list_devices();
+    const int32_t n = std::min(static_cast<int32_t>(devs.size()), max_devices);
+    for (int32_t i = 0; i < n; ++i) {
+        out_devices[i] = PrezentDeckLinkDeviceInfo{};
+        out_devices[i].device_index = devs[static_cast<size_t>(i)].device_index;
+        out_devices[i].supports_output = devs[static_cast<size_t>(i)].supports_output ? 1 : 0;
+        out_devices[i].supports_input = devs[static_cast<size_t>(i)].supports_input ? 1 : 0;
+        out_devices[i].supports_external_keying = devs[static_cast<size_t>(i)].supports_external_keying ? 1 : 0;
+        out_devices[i].supports_internal_keying = devs[static_cast<size_t>(i)].supports_internal_keying ? 1 : 0;
+        out_devices[i].is_active_output = devs[static_cast<size_t>(i)].is_active_output ? 1 : 0;
+        write_cstr(out_devices[i].model_name, sizeof(out_devices[i].model_name), devs[static_cast<size_t>(i)].model_name);
+        write_cstr(out_devices[i].display_name, sizeof(out_devices[i].display_name), devs[static_cast<size_t>(i)].display_name);
+    }
+    return n;
+}
+
+PrezentStatus prezent_decklink_get_config(PrezentEngine* engine, PrezentDeckLinkConfig* out_config) {
+    if (!engine || !engine->impl || !out_config) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->decklink_engine().probe();
+    const auto cfg = engine->impl->decklink_engine().config();
+    *out_config = PrezentDeckLinkConfig{};
+    out_config->enabled = cfg.enabled ? 1 : 0;
+    out_config->runtime_available = engine->impl->decklink_engine().is_runtime_available() ? 1 : 0;
+    out_config->output_device_index = cfg.output_device_index;
+    out_config->input_device_index = cfg.input_device_index;
+    out_config->pixel_format = static_cast<uint8_t>(cfg.pixel_format);
+    out_config->keying_mode = static_cast<uint8_t>(cfg.keying_mode);
+    out_config->key_level = cfg.key_level;
+    out_config->premultiplied_alpha = cfg.premultiplied_alpha ? 1 : 0;
+    out_config->reference_sync_enabled = cfg.reference_sync_enabled ? 1 : 0;
+    out_config->frames_submitted = engine->impl->decklink_engine().frames_submitted();
+    write_cstr(out_config->video_mode, sizeof(out_config->video_mode), cfg.video_mode);
+    write_cstr(out_config->library_path, sizeof(out_config->library_path), engine->impl->decklink_engine().library_path());
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_decklink_set_config(PrezentEngine* engine, const PrezentDeckLinkConfig* config) {
+    if (!engine || !engine->impl || !config) return PREZENT_ERR_INVALID_ARG;
+    prezent::broadcast::DeckLinkOutputConfig cfg{};
+    cfg.enabled = config->enabled != 0;
+    cfg.output_device_index = config->output_device_index;
+    cfg.input_device_index = config->input_device_index;
+    cfg.video_mode = config->video_mode;
+    cfg.pixel_format = static_cast<prezent::broadcast::DeckLinkPixelFormat>(std::min<uint8_t>(config->pixel_format, 2));
+    cfg.keying_mode = static_cast<prezent::broadcast::DeckLinkKeyingMode>(std::min<uint8_t>(config->keying_mode, 2));
+    cfg.key_level = config->key_level;
+    cfg.premultiplied_alpha = config->premultiplied_alpha != 0;
+    cfg.reference_sync_enabled = config->reference_sync_enabled != 0;
+    return engine->impl->decklink_engine().set_config(cfg) ? PREZENT_OK : PREZENT_ERR_IO;
+}
+
+PrezentStatus prezent_decklink_submit_rgba_frame(PrezentEngine* engine, const uint8_t* rgba, uint32_t width, uint32_t height) {
+    if (!engine || !engine->impl || !rgba) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->decklink_engine().submit_rgba_frame(rgba, width, height) ? PREZENT_OK : PREZENT_ERR_IO;
+}
+
+PrezentStatus prezent_decklink_split_alpha_key_fill(
+    const uint8_t* rgba, uint32_t width, uint32_t height, bool premultiplied_alpha,
+    uint8_t* out_fill_rgba, size_t fill_cap, uint8_t* out_key_rgba, size_t key_cap) {
+    if (!rgba || !out_fill_rgba || !out_key_rgba || width == 0 || height == 0) return PREZENT_ERR_INVALID_ARG;
+    const size_t needed = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+    if (fill_cap < needed || key_cap < needed) return PREZENT_ERR_INVALID_ARG;
+    std::vector<uint8_t> fill, key;
+    if (!prezent::broadcast::DeckLinkEngine::split_alpha_to_fill_and_key(rgba, width, height, premultiplied_alpha, fill, key)) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    std::memcpy(out_fill_rgba, fill.data(), needed);
+    std::memcpy(out_key_rgba, key.data(), needed);
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_atem_get_config(const PrezentEngine* engine, PrezentAtemConfig* out_config) {
+    if (!engine || !engine->impl || !out_config) return PREZENT_ERR_INVALID_ARG;
+    const auto cfg = engine->impl->decklink_engine().atem_config();
+    *out_config = PrezentAtemConfig{};
+    out_config->enabled = cfg.enabled ? 1 : 0;
+    out_config->port = cfg.port;
+    out_config->last_program_input = cfg.last_program_input;
+    out_config->last_preview_input = cfg.last_preview_input;
+    out_config->dsk1_on_air = cfg.dsk1_on_air ? 1 : 0;
+    out_config->dsk2_on_air = cfg.dsk2_on_air ? 1 : 0;
+    out_config->commands_sent = cfg.commands_sent;
+    write_cstr(out_config->ip_address, sizeof(out_config->ip_address), cfg.ip_address);
+    write_cstr(out_config->last_status, sizeof(out_config->last_status), cfg.last_status);
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_atem_set_config(PrezentEngine* engine, const PrezentAtemConfig* config) {
+    if (!engine || !engine->impl || !config) return PREZENT_ERR_INVALID_ARG;
+    prezent::broadcast::AtemSwitcherConfig cfg{};
+    cfg.enabled = config->enabled != 0;
+    cfg.ip_address = config->ip_address;
+    cfg.port = config->port;
+    cfg.last_program_input = config->last_program_input;
+    cfg.last_preview_input = config->last_preview_input;
+    cfg.dsk1_on_air = config->dsk1_on_air != 0;
+    cfg.dsk2_on_air = config->dsk2_on_air != 0;
+    return engine->impl->decklink_engine().set_atem_config(cfg) ? PREZENT_OK : PREZENT_ERR_INVALID_ARG;
+}
+
+PrezentStatus prezent_atem_send_command(PrezentEngine* engine, const char* command_kind, int32_t param) {
+    if (!engine || !engine->impl || !command_kind) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->decklink_engine().send_atem_command(command_kind, param) ? PREZENT_OK : PREZENT_ERR_IO;
+}
+
 } // extern "C"

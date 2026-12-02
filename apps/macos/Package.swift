@@ -43,6 +43,8 @@ let package = Package(
                 .linkedLibrary("prezent_core"),
                 .linkedLibrary("prezent_engine"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("CoreMIDI"),
+                .linkedFramework("CoreVideo"),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("WebKit")

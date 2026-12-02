@@ -51,18 +51,25 @@ void replace_all(std::string& s, std::string_view from, std::string_view to) {
 } // namespace
 
 ShowEngine::~ShowEngine() {
+    midi_engine_.stop_os_ports();
     stage_server_.stop();
 }
 
 bool ShowEngine::initialize(const std::string& db_path) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!db_.open(db_path)) return false;
-    if (auto journal = db_.load_journal()) {
-        state_ = *journal;
-    } else {
-        state_.workspace_mode = PREZENT_WORKSPACE_STUDIO;
-        state_.active_schedule_id = db_.get_default_schedule_id();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!db_.open(db_path)) return false;
+        if (auto journal = db_.load_journal()) {
+            state_ = *journal;
+        } else {
+            state_.workspace_mode = PREZENT_WORKSPACE_STUDIO;
+            state_.active_schedule_id = db_.get_default_schedule_id();
+        }
     }
+    midi_engine_.set_action_callback([this](const io::MidiActionCommand& cmd) {
+        this->handle_midi_action(cmd);
+    });
+    midi_engine_.start_os_ports();
     return true;
 }
 
@@ -596,12 +603,154 @@ void ShowEngine::execute_macro_locked(const std::string& macro_id) {
         } else if (act.action_kind == "audio_stop") {
             active_audio_track_id_.clear();
             active_audio_path_.clear();
+        } else if (act.action_kind == "midi_send") {
+            // Payload format: "ch,note,vel" (1-based channel 1..16)
+            int ch = 1, d1 = 60, d2 = 127;
+            std::sscanf(act.payload.c_str(), "%d,%d,%d", &ch, &d1, &d2);
+            midi_engine_.send_message(io::MidiMessageKind::NoteOn,
+                                      static_cast<uint8_t>(std::clamp(ch, 1, 16)),
+                                      static_cast<uint8_t>(std::clamp(d1, 0, 127)),
+                                      static_cast<uint8_t>(std::clamp(d2, 0, 127)));
+        } else if (act.action_kind == "atem_cmd") {
+            // target_id = "cut"|"auto"|"program"|"preview"|"dsk1"|"dsk2", payload = integer param
+            decklink_engine_.send_atem_command(act.target_id, std::atoi(act.payload.c_str()));
         }
     }
     ++revision_;
 }
 
+void ShowEngine::handle_midi_action(const io::MidiActionCommand& cmd) {
+    const std::string& act = cmd.action_id;
+    const int32_t vel = cmd.velocity_param;
+
+    if (act == "clear_all") { clear_layers(PREZENT_LAYER_ALL); return; }
+    if (act == "clear_slide") { clear_layers(PREZENT_LAYER_SLIDE); return; }
+    if (act == "clear_media") { clear_layers(PREZENT_LAYER_MEDIA | PREZENT_LAYER_VIDEO_INPUT); return; }
+    if (act == "clear_props") { clear_layers(PREZENT_LAYER_PROPS); return; }
+    if (act == "clear_audio") { stop_audio(); return; }
+    if (act == "clear_messages") { clear_layers(PREZENT_LAYER_MESSAGES); return; }
+    if (act == "clear_announcements") { clear_layers(PREZENT_LAYER_ANNOUNCEMENTS); return; }
+    if (act == "clear_to_logo") { clear_layers(PREZENT_LAYER_ALL); set_logo(true); return; }
+    if (act == "next_slide") { next_slide(); return; }
+    if (act == "prev_slide") { previous_slide(); return; }
+    if (act == "go_live") { go_live_from_preview(); return; }
+    if (act == "audio_stop") { stop_audio(); return; }
+    if (act == "toggle_blackout") {
+        bool cur = false;
+        { std::lock_guard<std::mutex> lock(mu_); cur = state_.is_blackout; }
+        set_blackout(!cur);
+        return;
+    }
+    if (act == "toggle_logo") {
+        bool cur = false;
+        { std::lock_guard<std::mutex> lock(mu_); cur = state_.is_logo_active; }
+        set_logo(!cur);
+        return;
+    }
+
+    if (act == "trigger_slide") {
+        // ProPresenter MIDI Standard: Velocity 1..127 -> 0-based slide index (vel - 1) on active live/schedule item
+        const int32_t idx = std::max(0, vel - 1);
+        std::string target_item;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
+            target_item = !state_.live_item_id.empty() ? state_.live_item_id : state_.preview_item_id;
+            if (target_item.empty()) {
+                auto entries = db_.list_schedule_entries(state_.active_schedule_id);
+                if (!entries.empty()) target_item = entries[0].item_id;
+            }
+        }
+        if (!target_item.empty()) {
+            fire_slide_live(target_item, idx);
+        }
+        return;
+    }
+
+    if (act == "select_playlist_item" || act == "next_playlist_item" || act == "prev_playlist_item") {
+        std::string next_item;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
+            auto entries = db_.list_schedule_entries(state_.active_schedule_id);
+            if (entries.empty()) return;
+            if (act == "select_playlist_item") {
+                const size_t i = static_cast<size_t>(std::clamp(vel - 1, 0, static_cast<int32_t>(entries.size()) - 1));
+                next_item = entries[i].item_id;
+            } else {
+                int32_t cur = 0;
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    if (entries[i].item_id == state_.live_item_id) { cur = static_cast<int32_t>(i); break; }
+                }
+                const int32_t target = (act == "next_playlist_item")
+                    ? std::min(cur + 1, static_cast<int32_t>(entries.size()) - 1)
+                    : std::max(cur - 1, 0);
+                next_item = entries[static_cast<size_t>(target)].item_id;
+            }
+        }
+        if (!next_item.empty()) {
+            fire_slide_live(next_item, 0);
+        }
+        return;
+    }
+
+    if (act == "trigger_macro") {
+        auto macros = list_macros();
+        if (!macros.empty()) {
+            const size_t i = static_cast<size_t>(std::clamp(vel - 1, 0, static_cast<int32_t>(macros.size()) - 1));
+            trigger_macro(macros[i].id);
+        }
+        return;
+    }
+
+    if (act == "trigger_look") {
+        auto looks = list_looks();
+        if (!looks.empty()) {
+            const size_t i = static_cast<size_t>(std::clamp(vel - 1, 0, static_cast<int32_t>(looks.size()) - 1));
+            set_active_look(looks[i].id);
+        }
+        return;
+    }
+
+    if (act == "timer_start" || act == "timer_stop" || act == "timer_reset") {
+        auto timers = list_timers();
+        if (!timers.empty()) {
+            const size_t i = static_cast<size_t>(std::clamp(vel - 1, 0, static_cast<int32_t>(timers.size()) - 1));
+            if (act == "timer_start") timer_control(timers[i].id, PREZENT_TIMER_RUNNING);
+            else if (act == "timer_stop") timer_control(timers[i].id, PREZENT_TIMER_STOPPED);
+            else timer_reset(timers[i].id, -1);
+        }
+        return;
+    }
+
+    if (act == "trigger_audio") {
+        auto tracks = list_audio_tracks();
+        if (!tracks.empty()) {
+            const size_t i = static_cast<size_t>(std::clamp(vel - 1, 0, static_cast<int32_t>(tracks.size()) - 1));
+            play_audio_track(tracks[i].id);
+        }
+        return;
+    }
+}
+
 void ShowEngine::fire_slide_actions_locked(const std::string& item_id, int32_t slide_index) {
+    // Auto-present per-slide background/graphic media (e.g., PowerPoint slide graphics or attached motion loops)
+    const auto slides = db_.list_item_slides(item_id);
+    if (slide_index >= 0 && static_cast<size_t>(slide_index) < slides.size()) {
+        const std::string& slide_media = slides[static_cast<size_t>(slide_index)].background_media_path;
+        if (!slide_media.empty()) {
+            if (state_.active_media_path != slide_media) {
+                state_.active_media_path = slide_media;
+                ++media_revision_;
+            }
+            state_.cleared_layers_mask &= ~static_cast<uint32_t>(PREZENT_LAYER_MEDIA);
+        } else if (state_.active_media_path.find("prezent_pptx_media") != std::string::npos) {
+            // Leaving a graphic PowerPoint slide for a text-only slide clears the prior PPTX graphic cleanly
+            state_.active_media_path.clear();
+            ++media_revision_;
+        }
+    }
+
     for (const auto& mid : db_.list_slide_macro_ids(item_id, slide_index)) {
         execute_macro_locked(mid);
     }
@@ -667,11 +816,11 @@ PrezentStatus ShowEngine::stop_audio() {
 PrezentBroadcastStatus ShowEngine::broadcast_status() {
     std::lock_guard<std::mutex> lock(mu_);
     ndi_bridge_.probe();
-    decklink_bridge_.probe();
+    decklink_engine_.probe();
     PrezentBroadcastStatus st{};
     st.ndi_runtime_available = ndi_bridge_.is_runtime_available() ? 1 : 0;
     st.ndi_sender_active = ndi_bridge_.is_sender_active() ? 1 : 0;
-    st.decklink_runtime_available = decklink_bridge_.is_runtime_available() ? 1 : 0;
+    st.decklink_runtime_available = decklink_engine_.is_runtime_available() ? 1 : 0;
     st.live_video_input_enabled = live_video_input_enabled_ ? 1 : 0;
     copy_str(st.ndi_source_name, sizeof(st.ndi_source_name), ndi_bridge_.source_name());
     copy_str(st.active_audio_track_path, sizeof(st.active_audio_track_path), active_audio_path_);

@@ -443,18 +443,35 @@ std::vector<EnumeratedMetalDevice> enumerate_metal_devices() {
     return list;
 }
 
-void configure_metal_layer(CAMetalLayer* layer, id<MTLDevice> device) {
+double detect_macos_display_refresh_hz(NSWindow* preferred_window = nil) {
+    NSScreen* screen = preferred_window ? preferred_window.screen : [NSScreen mainScreen];
+    if (!screen) {
+        NSArray<NSScreen*>* screens = [NSScreen screens];
+        if (screens.count > 0) screen = screens[0];
+    }
+    if (screen) {
+        if (@available(macOS 12.0, *)) {
+            const NSInteger maxFps = screen.maximumFramesPerSecond;
+            if (maxFps >= 24 && maxFps <= 480) {
+                return static_cast<double>(maxFps);
+            }
+        }
+    }
+    return 60.0;
+}
+
+void configure_metal_layer(CAMetalLayer* layer, id<MTLDevice> device, const PrezentVideoPlaybackConfig* cfg = nullptr) {
     if (!layer || !device) return;
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
-    layer.maximumDrawableCount = 3;      // Triple-buffered for zero-stutter 60/120Hz ProMotion
-    layer.displaySyncEnabled = YES;      // Lock to VSync / ProMotion display refresh
+    layer.maximumDrawableCount = (!cfg || cfg->low_latency_triple_buffer) ? 3 : 2;
+    layer.displaySyncEnabled = (!cfg || cfg->vsync_enabled) ? YES : NO;
     layer.allowsNextDrawableTimeout = NO;
-    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (srgb) {
-        layer.colorspace = srgb;
-        CGColorSpaceRelease(srgb);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName((cfg && cfg->high_quality_10bit) ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB);
+    if (cs) {
+        layer.colorspace = cs;
+        CGColorSpaceRelease(cs);
     }
 }
 
@@ -806,6 +823,11 @@ struct ZeroCopyVideoPlayerMac {
     CVMetalTextureRef current_cv_uv = nullptr;
     MetalVideoFrame current_frame{};
     std::string active_path;
+    double video_fps = 0.0;
+    uint32_t video_width = 0;
+    uint32_t video_height = 0;
+    bool is_10bit_p010 = false;
+    bool prefer_10bit = true;
 
     void init(id<MTLDevice> device) {
         if (texture_cache) { CFRelease(texture_cache); texture_cache = nullptr; }
@@ -823,26 +845,58 @@ struct ZeroCopyVideoPlayerMac {
         if (current_cv_y) { CFRelease(current_cv_y); current_cv_y = nullptr; }
         if (current_cv_uv) { CFRelease(current_cv_uv); current_cv_uv = nullptr; }
         active_path.clear();
+        video_fps = 0.0;
+        video_width = 0;
+        video_height = 0;
+        is_10bit_p010 = false;
     }
 
-    bool load_looping_video(const std::string& path) {
+    bool load_looping_video(const std::string& path, bool enable_10bit = true) {
         stop();
+        prefer_10bit = enable_10bit;
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
         if (![[NSFileManager defaultManager] fileExistsAtPath:url.path]) return false;
 
-        AVAsset* asset = [AVURLAsset URLAssetWithURL:url options:nil];
+        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSArray<AVAssetTrack*>* vtracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+#pragma clang diagnostic pop
+        bool asset_prefers_10bit = false;
+        if (vtracks.count > 0) {
+            AVAssetTrack* trk = vtracks[0];
+            video_fps = trk.nominalFrameRate > 0.0f ? static_cast<double>(trk.nominalFrameRate) : 60.0;
+            const CGSize nat = trk.naturalSize;
+            video_width = static_cast<uint32_t>(std::abs(nat.width));
+            video_height = static_cast<uint32_t>(std::abs(nat.height));
+            // Detect 10-bit ProRes / HEVC Main10 tracks for zero-banding P010 pipeline
+            if (enable_10bit && trk.formatDescriptions.count > 0) {
+                CMFormatDescriptionRef fdesc = (__bridge CMFormatDescriptionRef)trk.formatDescriptions[0];
+                const FourCharCode codec = CMFormatDescriptionGetMediaSubType(fdesc);
+                if (codec == kCMVideoCodecType_HEVC || codec == kCMVideoCodecType_AppleProRes422 ||
+                    codec == kCMVideoCodecType_AppleProRes422HQ || codec == kCMVideoCodecType_AppleProRes4444) {
+                    asset_prefers_10bit = true;
+                }
+            }
+        }
+
         AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:asset];
-        // Native Apple Media Engine bi-planar NV12 (420v) with IOSurface + Metal zero-copy!
+        // Native Apple Media Engine bi-planar P010 (10-bit HDR) or NV12 (8-bit 420v) with IOSurface + Metal zero-copy!
+        const OSType reqFmt = asset_prefers_10bit
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         NSDictionary* attrs = @{
-            (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (NSString*)kCVPixelBufferPixelFormatTypeKey: @(reqFmt),
             (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
             (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
         };
         video_output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
+        video_output.suppressesPlayerRendering = YES;
         [item addOutput:video_output];
 
         player = [AVQueuePlayer queuePlayerWithItems:@[]];
         player.muted = YES;
+        player.automaticallyWaitsToMinimizeStalling = NO;
         looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
         [player play];
         active_path = path;
@@ -856,23 +910,33 @@ struct ZeroCopyVideoPlayerMac {
             CVPixelBufferRef pb = [video_output copyPixelBufferForItemTime:now itemTimeForDisplay:nullptr];
             if (pb) {
                 const OSType fmt = CVPixelBufferGetPixelFormatType(pb);
-                if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                    fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                const bool is_p010 =
+                    (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                     fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+                const bool is_nv12 =
+                    (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                     fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+                if (is_nv12 || is_p010) {
                     const size_t yW = CVPixelBufferGetWidthOfPlane(pb, 0);
                     const size_t yH = CVPixelBufferGetHeightOfPlane(pb, 0);
                     const size_t uvW = CVPixelBufferGetWidthOfPlane(pb, 1);
                     const size_t uvH = CVPixelBufferGetHeightOfPlane(pb, 1);
+                    const MTLPixelFormat yFmt = is_p010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+                    const MTLPixelFormat uvFmt = is_p010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
                     CVMetalTextureRef cvY = nullptr;
                     CVMetalTextureRef cvUV = nullptr;
                     const CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
-                        kCFAllocatorDefault, texture_cache, pb, nullptr, MTLPixelFormatR8Unorm, yW, yH, 0, &cvY);
+                        kCFAllocatorDefault, texture_cache, pb, nullptr, yFmt, yW, yH, 0, &cvY);
                     const CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
-                        kCFAllocatorDefault, texture_cache, pb, nullptr, MTLPixelFormatRG8Unorm, uvW, uvH, 1, &cvUV);
+                        kCFAllocatorDefault, texture_cache, pb, nullptr, uvFmt, uvW, uvH, 1, &cvUV);
                     if (r0 == kCVReturnSuccess && r1 == kCVReturnSuccess && cvY && cvUV) {
                         if (current_cv_y) CFRelease(current_cv_y);
                         if (current_cv_uv) CFRelease(current_cv_uv);
                         current_cv_y = cvY;
                         current_cv_uv = cvUV;
+                        video_width = static_cast<uint32_t>(yW);
+                        video_height = static_cast<uint32_t>(yH);
+                        is_10bit_p010 = is_p010;
                         current_frame = MetalVideoFrame{ CVMetalTextureGetTexture(cvY), CVMetalTextureGetTexture(cvUV), true };
                     } else {
                         if (cvY) CFRelease(cvY);
@@ -888,6 +952,9 @@ struct ZeroCopyVideoPlayerMac {
                         if (current_cv_y) CFRelease(current_cv_y);
                         if (current_cv_uv) { CFRelease(current_cv_uv); current_cv_uv = nullptr; }
                         current_cv_y = cvTex;
+                        video_width = static_cast<uint32_t>(w);
+                        video_height = static_cast<uint32_t>(h);
+                        is_10bit_p010 = false;
                         current_frame = MetalVideoFrame{ CVMetalTextureGetTexture(cvTex), nil, false };
                     }
                 }
@@ -953,6 +1020,39 @@ struct PrezentRenderer {
     id<MTLTexture> cached_slide_tex = nil;
     std::chrono::steady_clock::time_point transition_start{};
     float transition_duration_sec = 0.35f;
+
+    // High-Refresh-Rate Video Config & Live Telemetry
+    PrezentVideoPlaybackConfig video_config{0, 1, 1, 1, 1};
+    double display_refresh_hz = 60.0;
+    double measured_fps = 60.0;
+    uint64_t total_frames = 0;
+    uint64_t dropped_frames = 0;
+    uint64_t fps_window_frames = 0;
+    std::chrono::steady_clock::time_point fps_window_start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_frame_time{};
+
+    void record_frame_presented() {
+        const auto now = std::chrono::steady_clock::now();
+        if (total_frames > 0) {
+            const double dt = std::chrono::duration<double>(now - last_frame_time).count();
+            const double target_hz = video_config.target_refresh_hz > 0
+                ? static_cast<double>(video_config.target_refresh_hz)
+                : display_refresh_hz;
+            const double budget = 1.0 / std::max(24.0, target_hz);
+            if (dt > budget * 1.85 && dt < 0.5) {
+                ++dropped_frames;
+            }
+        }
+        last_frame_time = now;
+        ++total_frames;
+        ++fps_window_frames;
+        const double win_sec = std::chrono::duration<double>(now - fps_window_start).count();
+        if (win_sec >= 0.5) {
+            measured_fps = static_cast<double>(fps_window_frames) / win_sec;
+            fps_window_frames = 0;
+            fps_window_start = now;
+        }
+    }
 
     ~PrezentRenderer() {
         if (camera_capture) {
@@ -1086,8 +1186,9 @@ struct PrezentRenderer {
         sDesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
         linear_sampler = [device newSamplerStateWithDescriptor:sDesc];
 
-        if (CAMetalLayer* prev = preview_layer) configure_metal_layer(prev, device);
-        if (audience_layer) configure_metal_layer(audience_layer, device);
+        display_refresh_hz = detect_macos_display_refresh_hz(audience_window);
+        if (CAMetalLayer* prev = preview_layer) configure_metal_layer(prev, device, &video_config);
+        if (audience_layer) configure_metal_layer(audience_layer, device, &video_config);
         return true;
     }
 
@@ -1103,7 +1204,7 @@ struct PrezentRenderer {
         if (has_extension(path, {".hap"})) {
             still_bg_tex = load_hap_frame_file(device, path, &still_bg_is_ycocg);
         } else if (has_extension(path, {".mp4", ".mov", ".m4v"})) {
-            video_player.load_looping_video(path);
+            video_player.load_looping_video(path, video_config.high_quality_10bit != 0);
         } else if (has_extension(path, {".png", ".jpg", ".jpeg", ".heic", ".webp", ".tiff"})) {
             still_bg_tex = load_still_image_texture(device, path);
         }
@@ -1123,7 +1224,9 @@ struct PrezentRenderer {
             camera_active = false;
         }
 
-        if (bstatus.ndi_sender_active && ndi_pushed_revision != snap.frame_revision) {
+        PrezentDeckLinkConfig dl_cfg{};
+        const bool dl_active = (prezent_decklink_get_config(core, &dl_cfg) == PREZENT_OK && dl_cfg.enabled != 0);
+        if ((bstatus.ndi_sender_active || dl_active) && ndi_pushed_revision != snap.frame_revision) {
             PrezentRenderSnapshot stream_snap{};
             if (prezent_get_screen_render_snapshot(core, "screen_livestream", &stream_snap) == PREZENT_OK &&
                 prezent_has_deterministic_text_engine(core)) {
@@ -1133,7 +1236,12 @@ struct PrezentRenderer {
                 if (prezent_render_styled_overlay_bitmap(
                         core, &stream_snap, kNdiW, kNdiH,
                         ndi_stream_rgba.data(), ndi_stream_rgba.size()) == PREZENT_OK) {
-                    prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                    if (bstatus.ndi_sender_active) {
+                        prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                    }
+                    if (dl_active) {
+                        prezent_decklink_submit_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                    }
                     ndi_pushed_revision = snap.frame_revision;
                 }
             }
@@ -1337,7 +1445,7 @@ PrezentStatus prezent_render_attach_preview_surface(
     uint32_t height) {
     if (!renderer || !native_surface_handle) return PREZENT_ERR_INVALID_ARG;
     CAMetalLayer* layer = (__bridge CAMetalLayer*)native_surface_handle;
-    configure_metal_layer(layer, renderer->device);
+    configure_metal_layer(layer, renderer->device, &renderer->video_config);
     if (width > 0 && height > 0) {
         layer.drawableSize = CGSizeMake(width, height);
         renderer->preview_w = width;
@@ -1378,7 +1486,7 @@ PrezentStatus prezent_render_open_audience_output(
         NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
         content.wantsLayer = YES;
         CAMetalLayer* layer = [CAMetalLayer layer];
-        configure_metal_layer(layer, renderer->device);
+        configure_metal_layer(layer, renderer->device, &renderer->video_config);
         layer.frame = content.bounds;
         layer.contentsScale = screen.backingScaleFactor;
         content.layer = layer;
@@ -1400,6 +1508,66 @@ PrezentStatus prezent_render_close_audience_output(PrezentRenderer* renderer) {
         renderer->audience_window = nil;
         renderer->audience_layer = nil;
     }
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_render_set_video_config(
+    PrezentRenderer* renderer,
+    const PrezentVideoPlaybackConfig* config) {
+    if (!renderer || !config) return PREZENT_ERR_INVALID_ARG;
+    PrezentVideoPlaybackConfig clean = *config;
+    if (clean.target_refresh_hz > 0) {
+        clean.target_refresh_hz = std::clamp<uint32_t>(clean.target_refresh_hz, 24, 240);
+    }
+    renderer->video_config = clean;
+    renderer->display_refresh_hz = detect_macos_display_refresh_hz(renderer->audience_window);
+    if (CAMetalLayer* prev = renderer->preview_layer) {
+        configure_metal_layer(prev, renderer->device, &renderer->video_config);
+    }
+    if (renderer->audience_layer) {
+        configure_metal_layer(renderer->audience_layer, renderer->device, &renderer->video_config);
+    }
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_render_get_video_config(
+    const PrezentRenderer* renderer,
+    PrezentVideoPlaybackConfig* out_config) {
+    if (!renderer || !out_config) return PREZENT_ERR_INVALID_ARG;
+    *out_config = renderer->video_config;
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_render_get_playback_telemetry(
+    const PrezentRenderer* renderer,
+    PrezentPlaybackTelemetry* out_telemetry) {
+    if (!renderer || !out_telemetry) return PREZENT_ERR_INVALID_ARG;
+    PrezentPlaybackTelemetry t{};
+    t.display_refresh_hz = renderer->display_refresh_hz;
+    t.target_refresh_hz = renderer->video_config.target_refresh_hz > 0
+        ? static_cast<double>(renderer->video_config.target_refresh_hz)
+        : renderer->display_refresh_hz;
+    t.measured_fps = renderer->measured_fps;
+    t.video_fps = renderer->video_player.video_fps;
+    t.video_width = renderer->video_player.video_width;
+    t.video_height = renderer->video_player.video_height;
+    t.total_frames = renderer->total_frames;
+    t.dropped_frames = renderer->dropped_frames;
+    t.vsync_locked = renderer->video_config.vsync_enabled ? 1 : 0;
+    t.is_10bit_pipeline = (renderer->video_config.high_quality_10bit && renderer->video_player.is_10bit_p010) ? 1 : 0;
+    t.hw_decode_active = (renderer->video_config.hw_video_decode && renderer->active_gpu.supports_hw_video_decode) ? 1 : 0;
+    const char* pix = "BGRA8";
+    if (renderer->still_bg_tex && renderer->still_bg_is_ycocg) {
+        pix = "HAP Q GPU";
+    } else if (renderer->video_player.is_10bit_p010) {
+        pix = "P010 10-bit HDR";
+    } else if (!renderer->video_player.active_path.empty()) {
+        pix = "NV12 Zero-Copy";
+    }
+    std::snprintf(t.pixel_format, sizeof(t.pixel_format), "%s", pix);
+    std::snprintf(t.pacer_mode, sizeof(t.pacer_mode), "%s",
+                  renderer->video_config.vsync_enabled ? "CVDisplayLink VSync (Triple-Buf)" : "Metal Immediate Low-Latency");
+    *out_telemetry = t;
     return PREZENT_OK;
 }
 
@@ -1472,6 +1640,7 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
             [renderer->camera_capture flushCache];
         }
     }
+    renderer->record_frame_presented();
     return PREZENT_OK;
 }
 

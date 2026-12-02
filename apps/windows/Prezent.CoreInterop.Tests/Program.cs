@@ -9,7 +9,7 @@ static void AssertTrue(bool condition, string message)
     }
 }
 
-AssertTrue(PrezentNative.AbiVersion() == 9, "ABI version must equal 9");
+AssertTrue(PrezentNative.AbiVersion() == 10, "ABI version must equal 10");
 AssertTrue(PrezentNative.VersionString().StartsWith("1.3.0"), "Version string must start with 1.3.0");
 
 var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
@@ -360,4 +360,47 @@ using (var themeVm = new EngineViewModel(":memory:"))
         $"Dimmer must clamp at min 0.15, got {themeVm.LowLightDimLevel}");
 }
 
-Console.WriteLine("All Prezent v1.3 (ABI v9 + Multi-Vendor GPU + Drag & Drop + Dark/Light/Low-Light) C# tests passed!");
+// ABI v10: ProPresenter MIDI Engine, Blackmagic Design DeckLink Key+Fill & ATEM Switcher P/Invoke Tests
+using (var proVm = new EngineViewModel(":memory:"))
+{
+    // ProPresenter MIDI Standard Map + Velocity Trigger Slide + MIDI Learn + Outbound Cue + Monitor Log
+    var mappings = proVm.ListMidiMappings();
+    AssertTrue(mappings.Count >= 24, $"Expected >=24 ProPresenter MIDI mappings, got {mappings.Count}");
+
+    proVm.FireSlideLive("item_amazing_grace", 0);
+    AssertTrue(proVm.ProcessIncomingMidi(0x90, 15, 3), "MIDI Note 15 Vel 3 must trigger Slide #3 (index 2)");
+    AssertTrue(proVm.LiveSlideIndex == 2, $"Expected LiveSlideIndex == 2 after MIDI Note 15 Vel 3, got {proVm.LiveSlideIndex}");
+
+    proVm.ArmMidiLearn("toggle_blackout");
+    AssertTrue(proVm.GetArmedMidiLearn() == "toggle_blackout", "MIDI Learn must report armed action");
+    AssertTrue(proVm.ProcessIncomingMidi(0xB0, 64, 127), "Incoming CC 64 must bind MIDI Learn");
+    AssertTrue(string.IsNullOrEmpty(proVm.GetArmedMidiLearn()), "MIDI Learn must auto-disarm after capture");
+
+    AssertTrue(proVm.SendMidiMessage(0, 1, 60, 127), "Outbound MIDI cue must succeed");
+    var midiLog = proVm.ListMidiLog();
+    AssertTrue(midiLog.Count >= 3 && midiLog[^1].IsOutbound == 1 && midiLog[^1].Data1 == 60, "MIDI monitor log must capture outbound cue");
+
+    // Blackmagic DeckLink SDI Config, Pixel-Accurate Key+Fill Alpha Split & ATEM Switcher Commands
+    var dl = proVm.GetDeckLinkConfig();
+    dl.Enabled = 1;
+    dl.KeyingMode = 1; // External Key + Fill for ATEM
+    dl.PremultipliedAlpha = 1;
+    dl.SetVideoMode("1080p60");
+    AssertTrue(proVm.SetDeckLinkConfig(dl), "Setting Blackmagic DeckLink SDI config must succeed");
+
+    var testPx = new byte[] { 200, 100, 50, 128, 255, 255, 255, 0 };
+    AssertTrue(EngineViewModel.SplitDeckLinkAlphaKeyFill(testPx, 2, 1, premultipliedAlpha: true, out var fillPx, out var keyPx),
+        "Blackmagic Key+Fill alpha splitter must succeed");
+    AssertTrue(fillPx[0] == 100 && keyPx[0] == 128 && fillPx[4] == 0 && keyPx[4] == 0,
+        $"Unexpected Key+Fill pixels: fill={fillPx[0]},{fillPx[4]} key={keyPx[0]},{keyPx[4]}");
+    AssertTrue(proVm.SubmitDeckLinkRgbaFrame(testPx, 2, 1), "Submitting DeckLink RGBA frame must succeed");
+    AssertTrue(proVm.GetDeckLinkConfig().FramesSubmitted == 1, "DeckLink submitted frame count must increment");
+
+    var atem = proVm.GetAtemConfig();
+    atem.Enabled = 1;
+    atem.SetIpAddress("192.168.10.240");
+    AssertTrue(proVm.SetAtemConfig(atem), "Configuring ATEM switcher must succeed");
+    AssertTrue(proVm.SendAtemCommand("dsk1", 1) && proVm.GetAtemConfig().Dsk1OnAir == 1, "ATEM DSK 1 command must update state");
+}
+
+Console.WriteLine("All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM) C# tests passed!");

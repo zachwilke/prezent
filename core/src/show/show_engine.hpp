@@ -1,5 +1,6 @@
 #pragma once
 
+#include "broadcast/decklink_engine.hpp"
 #include "broadcast/ndi_dynamic.hpp"
 #include "bundle/pztpkg.hpp"
 #include "db/database.hpp"
@@ -11,6 +12,7 @@
 #include "ecosystem/web_lyric_extractor.hpp"
 #include "importers/formats/ecosystem_importers.hpp"
 #include "importers/propresenter/propresenter_importer.hpp"
+#include "io/midi_engine.hpp"
 #include "layout/text_layout.hpp"
 #include "network/osc_dmx.hpp"
 #include "network/stage_server.hpp"
@@ -186,6 +188,13 @@ public:
     layout::RenderedBitmap render_slide_bitmap(std::string_view main_text, std::string_view reference_footer, uint32_t width, uint32_t height);
     layout::RenderedBitmap render_styled_overlay_bitmap(const PrezentRenderSnapshot& snap, uint32_t width, uint32_t height);
 
+    // ProPresenter-Compatible MIDI Engine & Blackmagic Design DeckLink / ATEM (ABI v10)
+    io::MidiEngine& midi_engine() { return midi_engine_; }
+    const io::MidiEngine& midi_engine() const { return midi_engine_; }
+    broadcast::DeckLinkEngine& decklink_engine() { return decklink_engine_; }
+    const broadcast::DeckLinkEngine& decklink_engine() const { return decklink_engine_; }
+    void handle_midi_action(const io::MidiActionCommand& cmd);
+
     PrezentRenderSnapshot render_snapshot() const;
     PrezentRenderSnapshot render_snapshot_for_screen(std::string_view screen_id) const;
 
@@ -204,7 +213,8 @@ private:
     layout::DeterministicTextRenderer text_renderer_;
     network::StageServer stage_server_;
     broadcast::NdiDynamicBridge ndi_bridge_;
-    broadcast::DeckLinkDynamicBridge decklink_bridge_;
+    broadcast::DeckLinkEngine decklink_engine_;
+    io::MidiEngine midi_engine_;
     plugins::PluginHost plugin_host_;
     production::LiveCaptionBuffer caption_buffer_;
 

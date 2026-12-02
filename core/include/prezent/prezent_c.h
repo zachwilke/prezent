@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define PREZENT_ABI_VERSION 9
+#define PREZENT_ABI_VERSION 10
 
 typedef struct PrezentEngine PrezentEngine;
 
@@ -789,6 +789,181 @@ PREZENT_API PrezentStatus prezent_save_edited_song(
     bool add_to_schedule,
     char* out_item_id,
     size_t out_id_cap);
+
+/* ProPresenter-Compatible MIDI Engine & Blackmagic Design DeckLink / ATEM (ABI v10) */
+typedef struct PrezentMidiConfig {
+    uint8_t enabled;
+    uint8_t auto_reconnect;
+    uint8_t os_backend_active;
+    int32_t input_channel;      /* 0 = Omni (All 1..16), 1..16 = specific channel */
+    int32_t note_offset;        /* ProPresenter C-2 = 0 (default), Ableton C-1 = +12/-12 */
+    int32_t input_device_index;
+    int32_t output_device_index;
+} PrezentMidiConfig;
+
+typedef struct PrezentMidiDeviceInfo {
+    int32_t index;
+    uint8_t is_input;
+    uint8_t is_virtual;
+    uint8_t is_connected;
+    char name[128];
+} PrezentMidiDeviceInfo;
+
+typedef struct PrezentMidiMappingInfo {
+    int32_t note_or_cc;
+    uint8_t message_kind;       /* 0 = NoteOn, 1 = NoteOff, 2 = CC, 3 = ProgramChange */
+    char action_id[64];
+    char label[128];
+} PrezentMidiMappingInfo;
+
+typedef struct PrezentMidiLogItem {
+    uint64_t sequence;
+    uint8_t is_outbound;
+    uint8_t channel;            /* 1..16 */
+    uint8_t message_kind;       /* 0 = NoteOn, 1 = NoteOff, 2 = CC, 3 = ProgramChange */
+    uint8_t data1;
+    uint8_t data2;
+    char resolved_action[96];
+} PrezentMidiLogItem;
+
+typedef struct PrezentDeckLinkDeviceInfo {
+    int32_t device_index;
+    uint8_t supports_output;
+    uint8_t supports_input;
+    uint8_t supports_external_keying;
+    uint8_t supports_internal_keying;
+    uint8_t is_active_output;
+    char model_name[128];
+    char display_name[128];
+} PrezentDeckLinkDeviceInfo;
+
+typedef struct PrezentDeckLinkConfig {
+    uint8_t enabled;
+    uint8_t runtime_available;
+    int32_t output_device_index;
+    int32_t input_device_index;
+    uint8_t pixel_format;       /* 0 = BGRA8 Alpha, 1 = 10-bit YUV v210, 2 = 10-bit RGB r210 */
+    uint8_t keying_mode;        /* 0 = None (SDI Program), 1 = External Key+Fill (ATEM), 2 = Internal Hardware Key */
+    uint8_t key_level;          /* 0..255 */
+    uint8_t premultiplied_alpha;
+    uint8_t reference_sync_enabled;
+    uint64_t frames_submitted;
+    char video_mode[32];        /* e.g. "1080p59.94", "1080p60", "2160p59.94", "2160p60" */
+    char library_path[256];
+} PrezentDeckLinkConfig;
+
+typedef struct PrezentAtemConfig {
+    uint8_t enabled;
+    uint16_t port;              /* default 9910 */
+    int32_t last_program_input;
+    int32_t last_preview_input;
+    uint8_t dsk1_on_air;
+    uint8_t dsk2_on_air;
+    uint64_t commands_sent;
+    char ip_address[64];
+    char last_status[128];
+} PrezentAtemConfig;
+
+/* Per-slide media background & speaker notes (for PowerPoint visual slides & Stage Display) */
+PREZENT_API PrezentStatus prezent_get_item_slide_media_and_notes(
+    const PrezentEngine* engine,
+    const char* item_id,
+    int32_t slide_index,
+    char* out_media_path,
+    size_t media_cap,
+    char* out_notes,
+    size_t notes_cap);
+
+/* MIDI Engine API */
+PREZENT_API int32_t prezent_midi_list_devices(
+    const PrezentEngine* engine,
+    PrezentMidiDeviceInfo* out_devices,
+    int32_t max_devices);
+
+PREZENT_API PrezentStatus prezent_midi_get_config(
+    const PrezentEngine* engine,
+    PrezentMidiConfig* out_config);
+
+PREZENT_API PrezentStatus prezent_midi_set_config(
+    PrezentEngine* engine,
+    const PrezentMidiConfig* config);
+
+PREZENT_API int32_t prezent_midi_list_mappings(
+    const PrezentEngine* engine,
+    PrezentMidiMappingInfo* out_mappings,
+    int32_t max_mappings);
+
+PREZENT_API PrezentStatus prezent_midi_reset_default_map(PrezentEngine* engine);
+
+PREZENT_API PrezentStatus prezent_midi_arm_learn(
+    PrezentEngine* engine,
+    const char* action_id);
+
+PREZENT_API PrezentStatus prezent_midi_get_armed_learn(
+    const PrezentEngine* engine,
+    char* out_action_id,
+    size_t out_cap);
+
+PREZENT_API PrezentStatus prezent_midi_process_incoming(
+    PrezentEngine* engine,
+    uint8_t status_byte,
+    uint8_t data1,
+    uint8_t data2);
+
+PREZENT_API PrezentStatus prezent_midi_send_message(
+    PrezentEngine* engine,
+    uint8_t message_kind,
+    uint8_t channel_1_to_16,
+    uint8_t data1,
+    uint8_t data2);
+
+PREZENT_API int32_t prezent_midi_list_log(
+    const PrezentEngine* engine,
+    PrezentMidiLogItem* out_items,
+    int32_t max_items);
+
+/* Blackmagic Design DeckLink SDI / Key+Fill & ATEM Switcher API */
+PREZENT_API int32_t prezent_decklink_list_devices(
+    PrezentEngine* engine,
+    PrezentDeckLinkDeviceInfo* out_devices,
+    int32_t max_devices);
+
+PREZENT_API PrezentStatus prezent_decklink_get_config(
+    PrezentEngine* engine,
+    PrezentDeckLinkConfig* out_config);
+
+PREZENT_API PrezentStatus prezent_decklink_set_config(
+    PrezentEngine* engine,
+    const PrezentDeckLinkConfig* config);
+
+PREZENT_API PrezentStatus prezent_decklink_submit_rgba_frame(
+    PrezentEngine* engine,
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height);
+
+PREZENT_API PrezentStatus prezent_decklink_split_alpha_key_fill(
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height,
+    bool premultiplied_alpha,
+    uint8_t* out_fill_rgba,
+    size_t fill_cap,
+    uint8_t* out_key_rgba,
+    size_t key_cap);
+
+PREZENT_API PrezentStatus prezent_atem_get_config(
+    const PrezentEngine* engine,
+    PrezentAtemConfig* out_config);
+
+PREZENT_API PrezentStatus prezent_atem_set_config(
+    PrezentEngine* engine,
+    const PrezentAtemConfig* config);
+
+PREZENT_API PrezentStatus prezent_atem_send_command(
+    PrezentEngine* engine,
+    const char* command_kind,
+    int32_t param);
 
 #ifdef __cplusplus
 }

@@ -1,4 +1,5 @@
 import AppKit
+import CoreVideo
 import CPrezentCore
 import CPrezentEngine
 import Foundation
@@ -51,6 +52,120 @@ public struct SlideModel: Identifiable, Hashable {
     public let groupLabel: String
     public let groupColorHex: String
     public let text: String
+    public let mediaPath: String
+    public let notes: String
+
+    public init(id: String, itemId: String, index: Int, groupLabel: String, groupColorHex: String, text: String, mediaPath: String = "", notes: String = "") {
+        self.id = id
+        self.itemId = itemId
+        self.index = index
+        self.groupLabel = groupLabel
+        self.groupColorHex = groupColorHex
+        self.text = text
+        self.mediaPath = mediaPath
+        self.notes = notes
+    }
+}
+
+public struct VideoPlaybackConfigModel: Equatable {
+    public var targetRefreshHz: Int = 0       // 0 = Auto (Match Display 60/120/144/240 Hz)
+    public var highQuality10Bit: Bool = true
+    public var vsyncEnabled: Bool = true
+    public var hwVideoDecode: Bool = true
+    public var lowLatencyTripleBuffer: Bool = true
+}
+
+public struct PlaybackTelemetryModel: Equatable {
+    public var displayRefreshHz: Double = 60.0
+    public var targetRefreshHz: Double = 60.0
+    public var measuredFps: Double = 60.0
+    public var videoFps: Double = 0.0
+    public var videoWidth: Int = 0
+    public var videoHeight: Int = 0
+    public var totalFrames: UInt64 = 0
+    public var droppedFrames: UInt64 = 0
+    public var vsyncLocked: Bool = true
+    public var is10BitPipeline: Bool = false
+    public var hwDecodeActive: Bool = true
+    public var pixelFormat: String = "NV12 Zero-Copy"
+    public var pacerMode: String = "CVDisplayLink VSync"
+}
+
+public struct MidiDeviceModel: Identifiable, Hashable {
+    public var id: String { "\(isInput ? "in" : "out")_\(isVirtual ? "v" : "h")_\(index)_\(name)" }
+    public let index: Int
+    public let isInput: Bool
+    public let isVirtual: Bool
+    public let isConnected: Bool
+    public let name: String
+}
+
+public struct MidiConfigModel: Equatable {
+    public var enabled: Bool = true
+    public var autoReconnect: Bool = true
+    public var osBackendActive: Bool = false
+    public var inputChannel: Int = 0          // 0 = Omni (All), 1..16
+    public var noteOffset: Int = 0            // 0 (ProPresenter C-2), +12/-12 (Ableton)
+    public var inputDeviceIndex: Int = -1
+    public var outputDeviceIndex: Int = -1
+}
+
+public struct MidiMappingModel: Identifiable, Hashable {
+    public var id: String { "\(messageKind)_\(noteOrCC)_\(actionId)" }
+    public let noteOrCC: Int
+    public let messageKind: Int
+    public let actionId: String
+    public let label: String
+}
+
+public struct MidiLogModel: Identifiable, Hashable {
+    public var id: UInt64 { sequence }
+    public let sequence: UInt64
+    public let isOutbound: Bool
+    public let channel: Int
+    public let messageKind: Int
+    public let data1: Int
+    public let data2: Int
+    public let resolvedAction: String
+}
+
+public struct DeckLinkDeviceModel: Identifiable, Hashable {
+    public var id: Int { deviceIndex }
+    public let deviceIndex: Int
+    public let modelName: String
+    public let displayName: String
+    public let supportsOutput: Bool
+    public let supportsInput: Bool
+    public let supportsExternalKeying: Bool
+    public let supportsInternalKeying: Bool
+    public let isActiveOutput: Bool
+}
+
+public struct DeckLinkConfigModel: Equatable {
+    public var enabled: Bool = false
+    public var runtimeAvailable: Bool = false
+    public var outputDeviceIndex: Int = 0
+    public var inputDeviceIndex: Int = -1
+    public var videoMode: String = "1080p59.94"
+    public var pixelFormat: Int = 0           // 0 = BGRA8 Alpha, 1 = 10-bit v210, 2 = 10-bit r210
+    public var keyingMode: Int = 1            // 0 = Standard SDI, 1 = External Key+Fill (ATEM), 2 = Internal Keyer
+    public var keyLevel: Int = 255
+    public var premultipliedAlpha: Bool = true
+    public var referenceSyncEnabled: Bool = true
+    public var framesSubmitted: UInt64 = 0
+    public var libraryPath: String = ""
+}
+
+public struct AtemConfigModel: Equatable {
+    public var enabled: Bool = false
+    public var ipAddress: String = "192.168.10.240"
+    public var port: Int = 9910
+    public var lastProgramInput: Int = 1
+    public var lastPreviewInput: Int = 2
+    public var dsk1OnAir: Bool = false
+    public var dsk2OnAir: Bool = false
+    public var commandsSent: UInt64 = 0
+    public var lastStatus: String = "Idle"
 }
 
 public struct ScriptureSearchHitModel: Identifiable, Hashable {
@@ -621,7 +736,41 @@ public final class EngineStore: ObservableObject {
         activeLocale: "en",
         activeCaptionText: ""
     )
+    private final class FrameDispatchGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var inFlight = false
+
+        func tryAcquire() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if inFlight { return false }
+            inFlight = true
+            return true
+        }
+
+        func release() {
+            lock.lock()
+            inFlight = false
+            lock.unlock()
+        }
+    }
+
     private var uiTickCounter: Int = 0
+    private var displayLink: CVDisplayLink?
+    private let frameGate = FrameDispatchGate()
+    private var lastMidiLogSeq: UInt64 = 0
+
+    // High-Refresh Video Engine, ProPresenter MIDI & Blackmagic Design DeckLink/ATEM State
+    @Published public var videoConfig = VideoPlaybackConfigModel()
+    @Published public var playbackTelemetry = PlaybackTelemetryModel()
+    @Published public var midiDevices: [MidiDeviceModel] = []
+    @Published public var midiConfig = MidiConfigModel()
+    @Published public var midiMappings: [MidiMappingModel] = []
+    @Published public var midiLog: [MidiLogModel] = []
+    @Published public var armedMidiLearnAction: String = ""
+    @Published public var deckLinkDevices: [DeckLinkDeviceModel] = []
+    @Published public var deckLinkConfig = DeckLinkConfigModel()
+    @Published public var atemConfig = AtemConfigModel()
 
     public init(dbPathOverride: String? = nil) {
         let dbPath: String
@@ -645,6 +794,9 @@ public final class EngineStore: ObservableObject {
                 backendName = String(cString: cstr)
             }
             refreshGpuInfo()
+            refreshVideoTelemetry()
+            refreshMidi()
+            refreshBlackmagic()
             refreshAll()
             lookupScripture()
             startRenderLoop()
@@ -658,21 +810,62 @@ public final class EngineStore: ObservableObject {
     }
 
     deinit {
+        if let dl = displayLink {
+            CVDisplayLinkStop(dl)
+            displayLink = nil
+        }
         frameTimer?.invalidate()
         if let renderer { prezent_render_destroy(renderer) }
         if let core { prezent_engine_destroy(core) }
     }
 
     private func startRenderLoop() {
-        frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.presentGPUFrame()
-                self.uiTickCounter += 1
-                if self.uiTickCounter % 20 == 0 {
-                    self.refreshTimers()
+        if let dl = displayLink {
+            CVDisplayLinkStop(dl)
+            displayLink = nil
+        }
+        frameTimer?.invalidate()
+        frameTimer = nil
+
+        // Prefer native hardware CVDisplayLink VSync pacer (automatically unlocks 60/120/144/240 Hz ProMotion & high-Hz monitors!)
+        var link: CVDisplayLink?
+        if videoConfig.targetRefreshHz == 0,
+           CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess,
+           let createdLink = link {
+            let gate = self.frameGate
+            let status = CVDisplayLinkSetOutputHandler(createdLink) { [weak self] _, _, _, _, _ in
+                guard gate.tryAcquire() else { return kCVReturnSuccess }
+                DispatchQueue.main.async { [weak self] in
+                    gate.release()
+                    self?.onRenderTick()
                 }
+                return kCVReturnSuccess
             }
+            if status == kCVReturnSuccess && CVDisplayLinkStart(createdLink) == kCVReturnSuccess {
+                displayLink = createdLink
+                return
+            }
+        }
+
+        // Precision fallback / explicit target Hz mode (supports 60 / 120 / 144 / 240 Hz)
+        let targetHz = Double(videoConfig.targetRefreshHz > 0 ? videoConfig.targetRefreshHz : Int(max(60.0, playbackTelemetry.displayRefreshHz)))
+        let interval = 1.0 / max(24.0, min(240.0, targetHz))
+        frameTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onRenderTick()
+            }
+        }
+    }
+
+    private func onRenderTick() {
+        presentGPUFrame()
+        uiTickCounter += 1
+        if uiTickCounter % 20 == 0 {
+            refreshTimers()
+        }
+        if uiTickCounter % 30 == 0 {
+            refreshVideoTelemetry()
+            pollLiveMidiUpdates()
         }
     }
 
@@ -2215,13 +2408,22 @@ public final class EngineStore: ObservableObject {
                 &colorBuf, colorBuf.count,
                 &textBuf, textBuf.count
             ) == PREZENT_OK {
+                var mediaBuf = [CChar](repeating: 0, count: 512)
+                var notesBuf = [CChar](repeating: 0, count: 512)
+                _ = prezent_get_item_slide_media_and_notes(
+                    core, itemId, i,
+                    &mediaBuf, mediaBuf.count,
+                    &notesBuf, notesBuf.count
+                )
                 slides.append(SlideModel(
                     id: "\(itemId)_\(i)",
                     itemId: itemId,
                     index: Int(i),
                     groupLabel: String(cString: labelBuf),
                     groupColorHex: String(cString: colorBuf),
-                    text: String(cString: textBuf)
+                    text: String(cString: textBuf),
+                    mediaPath: String(cString: mediaBuf),
+                    notes: String(cString: notesBuf)
                 ))
             }
         }
@@ -2244,6 +2446,280 @@ public final class EngineStore: ObservableObject {
             isLogoActive = snap.is_logo_active
             liveSlides = fetchSlides(for: liveItemId)
         }
+    }
+
+    // MARK: - PowerPoint Import, High-Refresh Video Engine, ProPresenter MIDI & Blackmagic Design (ABI v10)
+    public func importPowerPoint(path: String, addToSchedule: Bool = true) {
+        guard let core else { return }
+        var res = PrezentFormatImportResult()
+        if prezent_import_format_file(core, path, &res) == PREZENT_OK && res.ok != 0 {
+            let itemId = cTupleToString(res.first_item_id, capacity: 64)
+            let msg = cTupleToString(res.message, capacity: 256)
+            refreshLibrary()
+            if addToSchedule && !itemId.isEmpty {
+                addLibraryItemToSchedule(itemId, at: -1)
+                selectScheduleItem(itemId)
+            }
+            statusBanner = msg.isEmpty ? "Imported PowerPoint deck." : msg
+        } else {
+            let msg = cTupleToString(res.message, capacity: 256)
+            statusBanner = msg.isEmpty ? "Unable to import PowerPoint file." : msg
+        }
+    }
+
+    public func refreshVideoTelemetry() {
+        guard let renderer else { return }
+        var cfg = PrezentVideoPlaybackConfig()
+        if prezent_render_get_video_config(renderer, &cfg) == PREZENT_OK {
+            videoConfig = VideoPlaybackConfigModel(
+                targetRefreshHz: Int(cfg.target_refresh_hz),
+                highQuality10Bit: cfg.high_quality_10bit != 0,
+                vsyncEnabled: cfg.vsync_enabled != 0,
+                hwVideoDecode: cfg.hw_video_decode != 0,
+                lowLatencyTripleBuffer: cfg.low_latency_triple_buffer != 0
+            )
+        }
+        var t = PrezentPlaybackTelemetry()
+        if prezent_render_get_playback_telemetry(renderer, &t) == PREZENT_OK {
+            playbackTelemetry = PlaybackTelemetryModel(
+                displayRefreshHz: t.display_refresh_hz,
+                targetRefreshHz: t.target_refresh_hz,
+                measuredFps: t.measured_fps,
+                videoFps: t.video_fps,
+                videoWidth: Int(t.video_width),
+                videoHeight: Int(t.video_height),
+                totalFrames: t.total_frames,
+                droppedFrames: t.dropped_frames,
+                vsyncLocked: t.vsync_locked != 0,
+                is10BitPipeline: t.is_10bit_pipeline != 0,
+                hwDecodeActive: t.hw_decode_active != 0,
+                pixelFormat: cTupleToString(t.pixel_format, capacity: 32),
+                pacerMode: cTupleToString(t.pacer_mode, capacity: 48)
+            )
+        }
+    }
+
+    public func updateVideoConfig(_ newCfg: VideoPlaybackConfigModel) {
+        videoConfig = newCfg
+        guard let renderer else { return }
+        var c = PrezentVideoPlaybackConfig(
+            target_refresh_hz: UInt32(max(0, newCfg.targetRefreshHz)),
+            high_quality_10bit: newCfg.highQuality10Bit ? 1 : 0,
+            vsync_enabled: newCfg.vsyncEnabled ? 1 : 0,
+            hw_video_decode: newCfg.hwVideoDecode ? 1 : 0,
+            low_latency_triple_buffer: newCfg.lowLatencyTripleBuffer ? 1 : 0
+        )
+        _ = prezent_render_set_video_config(renderer, &c)
+        startRenderLoop()
+        refreshVideoTelemetry()
+    }
+
+    public func refreshMidi() {
+        guard let core else { return }
+        var devBuf = [PrezentMidiDeviceInfo](repeating: PrezentMidiDeviceInfo(), count: 64)
+        let dn = prezent_midi_list_devices(core, &devBuf, Int32(devBuf.count))
+        midiDevices = (0..<Int(dn)).map { i in
+            MidiDeviceModel(
+                index: Int(devBuf[i].index),
+                isInput: devBuf[i].is_input != 0,
+                isVirtual: devBuf[i].is_virtual != 0,
+                isConnected: devBuf[i].is_connected != 0,
+                name: cTupleToString(devBuf[i].name, capacity: 128)
+            )
+        }
+
+        var cfg = PrezentMidiConfig()
+        if prezent_midi_get_config(core, &cfg) == PREZENT_OK {
+            midiConfig = MidiConfigModel(
+                enabled: cfg.enabled != 0,
+                autoReconnect: cfg.auto_reconnect != 0,
+                osBackendActive: cfg.os_backend_active != 0,
+                inputChannel: Int(cfg.input_channel),
+                noteOffset: Int(cfg.note_offset),
+                inputDeviceIndex: Int(cfg.input_device_index),
+                outputDeviceIndex: Int(cfg.output_device_index)
+            )
+        }
+
+        var mapBuf = [PrezentMidiMappingInfo](repeating: PrezentMidiMappingInfo(), count: 64)
+        let mn = prezent_midi_list_mappings(core, &mapBuf, Int32(mapBuf.count))
+        midiMappings = (0..<Int(mn)).map { i in
+            MidiMappingModel(
+                noteOrCC: Int(mapBuf[i].note_or_cc),
+                messageKind: Int(mapBuf[i].message_kind),
+                actionId: cTupleToString(mapBuf[i].action_id, capacity: 64),
+                label: cTupleToString(mapBuf[i].label, capacity: 128)
+            )
+        }
+
+        var learnBuf = [CChar](repeating: 0, count: 64)
+        if prezent_midi_get_armed_learn(core, &learnBuf, learnBuf.count) == PREZENT_OK {
+            armedMidiLearnAction = String(cString: learnBuf)
+        }
+        pollLiveMidiUpdates()
+    }
+
+    private func pollLiveMidiUpdates() {
+        guard let core else { return }
+        var logBuf = [PrezentMidiLogItem](repeating: PrezentMidiLogItem(), count: 64)
+        let ln = prezent_midi_list_log(core, &logBuf, Int32(logBuf.count))
+        let latestSeq = ln > 0 ? logBuf[Int(ln) - 1].sequence : 0
+        if latestSeq != lastMidiLogSeq {
+            lastMidiLogSeq = latestSeq
+            midiLog = (0..<Int(ln)).reversed().map { i in
+                MidiLogModel(
+                    sequence: logBuf[i].sequence,
+                    isOutbound: logBuf[i].is_outbound != 0,
+                    channel: Int(logBuf[i].channel),
+                    messageKind: Int(logBuf[i].message_kind),
+                    data1: Int(logBuf[i].data1),
+                    data2: Int(logBuf[i].data2),
+                    resolvedAction: cTupleToString(logBuf[i].resolved_action, capacity: 96)
+                )
+            }
+            var learnBuf = [CChar](repeating: 0, count: 64)
+            if prezent_midi_get_armed_learn(core, &learnBuf, learnBuf.count) == PREZENT_OK {
+                armedMidiLearnAction = String(cString: learnBuf)
+            }
+            syncSnapshot()
+        }
+    }
+
+    public func updateMidiConfig(_ newCfg: MidiConfigModel) {
+        midiConfig = newCfg
+        guard let core else { return }
+        var c = PrezentMidiConfig(
+            enabled: newCfg.enabled ? 1 : 0,
+            auto_reconnect: newCfg.autoReconnect ? 1 : 0,
+            os_backend_active: 0,
+            input_channel: Int32(newCfg.inputChannel),
+            note_offset: Int32(newCfg.noteOffset),
+            input_device_index: Int32(newCfg.inputDeviceIndex),
+            output_device_index: Int32(newCfg.outputDeviceIndex)
+        )
+        _ = prezent_midi_set_config(core, &c)
+        refreshMidi()
+    }
+
+    public func armMidiLearn(actionId: String) {
+        guard let core else { return }
+        _ = prezent_midi_arm_learn(core, actionId)
+        armedMidiLearnAction = actionId
+    }
+
+    public func resetMidiDefaults() {
+        guard let core else { return }
+        _ = prezent_midi_reset_default_map(core)
+        refreshMidi()
+    }
+
+    public func sendMidiTestCue(kind: UInt8 = 0, channel: UInt8 = 1, data1: UInt8 = 60, data2: UInt8 = 127) {
+        guard let core else { return }
+        _ = prezent_midi_send_message(core, kind, channel, data1, data2)
+        pollLiveMidiUpdates()
+    }
+
+    public func simulateIncomingMidi(status: UInt8, data1: UInt8, data2: UInt8) {
+        guard let core else { return }
+        _ = prezent_midi_process_incoming(core, status, data1, data2)
+        refreshMidi()
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func refreshBlackmagic() {
+        guard let core else { return }
+        var devBuf = [PrezentDeckLinkDeviceInfo](repeating: PrezentDeckLinkDeviceInfo(), count: 16)
+        let dn = prezent_decklink_list_devices(core, &devBuf, Int32(devBuf.count))
+        deckLinkDevices = (0..<Int(dn)).map { i in
+            DeckLinkDeviceModel(
+                deviceIndex: Int(devBuf[i].device_index),
+                modelName: cTupleToString(devBuf[i].model_name, capacity: 128),
+                displayName: cTupleToString(devBuf[i].display_name, capacity: 128),
+                supportsOutput: devBuf[i].supports_output != 0,
+                supportsInput: devBuf[i].supports_input != 0,
+                supportsExternalKeying: devBuf[i].supports_external_keying != 0,
+                supportsInternalKeying: devBuf[i].supports_internal_keying != 0,
+                isActiveOutput: devBuf[i].is_active_output != 0
+            )
+        }
+
+        var dl = PrezentDeckLinkConfig()
+        if prezent_decklink_get_config(core, &dl) == PREZENT_OK {
+            deckLinkConfig = DeckLinkConfigModel(
+                enabled: dl.enabled != 0,
+                runtimeAvailable: dl.runtime_available != 0,
+                outputDeviceIndex: Int(dl.output_device_index),
+                inputDeviceIndex: Int(dl.input_device_index),
+                videoMode: cTupleToString(dl.video_mode, capacity: 32),
+                pixelFormat: Int(dl.pixel_format),
+                keyingMode: Int(dl.keying_mode),
+                keyLevel: Int(dl.key_level),
+                premultipliedAlpha: dl.premultiplied_alpha != 0,
+                referenceSyncEnabled: dl.reference_sync_enabled != 0,
+                framesSubmitted: dl.frames_submitted,
+                libraryPath: cTupleToString(dl.library_path, capacity: 256)
+            )
+        }
+
+        var at = PrezentAtemConfig()
+        if prezent_atem_get_config(core, &at) == PREZENT_OK {
+            atemConfig = AtemConfigModel(
+                enabled: at.enabled != 0,
+                ipAddress: cTupleToString(at.ip_address, capacity: 64),
+                port: Int(at.port),
+                lastProgramInput: Int(at.last_program_input),
+                lastPreviewInput: Int(at.last_preview_input),
+                dsk1OnAir: at.dsk1_on_air != 0,
+                dsk2OnAir: at.dsk2_on_air != 0,
+                commandsSent: at.commands_sent,
+                lastStatus: cTupleToString(at.last_status, capacity: 128)
+            )
+        }
+    }
+
+    public func updateDeckLinkConfig(_ newCfg: DeckLinkConfigModel) {
+        deckLinkConfig = newCfg
+        guard let core else { return }
+        var c = PrezentDeckLinkConfig()
+        c.enabled = newCfg.enabled ? 1 : 0
+        c.output_device_index = Int32(newCfg.outputDeviceIndex)
+        c.input_device_index = Int32(newCfg.inputDeviceIndex)
+        c.pixel_format = UInt8(clamping: newCfg.pixelFormat)
+        c.keying_mode = UInt8(clamping: newCfg.keyingMode)
+        c.key_level = UInt8(clamping: newCfg.keyLevel)
+        c.premultiplied_alpha = newCfg.premultipliedAlpha ? 1 : 0
+        c.reference_sync_enabled = newCfg.referenceSyncEnabled ? 1 : 0
+        withUnsafeMutableBytes(of: &c.video_mode) { raw in
+            let bytes = Array(newCfg.videoMode.utf8.prefix(31))
+            for (i, b) in bytes.enumerated() { raw[i] = b }
+        }
+        _ = prezent_decklink_set_config(core, &c)
+        refreshBlackmagic()
+    }
+
+    public func updateAtemConfig(_ newCfg: AtemConfigModel) {
+        atemConfig = newCfg
+        guard let core else { return }
+        var c = PrezentAtemConfig()
+        c.enabled = newCfg.enabled ? 1 : 0
+        c.port = UInt16(clamping: newCfg.port)
+        c.last_program_input = Int32(newCfg.lastProgramInput)
+        c.last_preview_input = Int32(newCfg.lastPreviewInput)
+        c.dsk1_on_air = newCfg.dsk1OnAir ? 1 : 0
+        c.dsk2_on_air = newCfg.dsk2OnAir ? 1 : 0
+        withUnsafeMutableBytes(of: &c.ip_address) { raw in
+            let bytes = Array(newCfg.ipAddress.utf8.prefix(63))
+            for (i, b) in bytes.enumerated() { raw[i] = b }
+        }
+        _ = prezent_atem_set_config(core, &c)
+        refreshBlackmagic()
+    }
+
+    public func sendAtemCommand(_ kind: String, param: Int = 0) {
+        guard let core else { return }
+        _ = prezent_atem_send_command(core, kind, Int32(param))
+        refreshBlackmagic()
     }
 
     private func cTupleToString<T>(_ tuple: T, capacity: Int) -> String {

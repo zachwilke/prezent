@@ -1165,6 +1165,178 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    // ABI v10: PowerPoint Slide Media/Notes, High-Refresh Video Engine, ProPresenter MIDI & Blackmagic DeckLink / ATEM
+    public unsafe (string MediaPath, string Notes) GetItemSlideMediaAndNotes(string itemId, int slideIndex)
+    {
+        Span<byte> mediaBuf = stackalloc byte[512];
+        Span<byte> notesBuf = stackalloc byte[512];
+        fixed (byte* mp = mediaBuf)
+        fixed (byte* np = notesBuf)
+        {
+            if (PrezentNative.GetItemSlideMediaAndNotes(_core, itemId, slideIndex, mp, (nuint)mediaBuf.Length, np, (nuint)notesBuf.Length) == PrezentStatus.Ok)
+            {
+                return (Marshal.PtrToStringUTF8((nint)mp) ?? "", Marshal.PtrToStringUTF8((nint)np) ?? "");
+            }
+        }
+        return ("", "");
+    }
+
+    public PrezentFormatImportResult ImportPowerPoint(string pptxPath, bool addToSchedule = true)
+    {
+        var res = ImportFormatFile(pptxPath);
+        if (res.Ok != 0 && addToSchedule)
+        {
+            var id = res.GetFirstItemId();
+            if (!string.IsNullOrEmpty(id))
+            {
+                AddItemToSchedule(id, -1);
+                SelectScheduleItem(id);
+            }
+        }
+        return res;
+    }
+
+    public PrezentVideoPlaybackConfig GetVideoConfig()
+    {
+        if (_renderer != 0 && PrezentNative.RenderGetVideoConfig(_renderer, out var cfg) == PrezentStatus.Ok) return cfg;
+        return new PrezentVideoPlaybackConfig { TargetRefreshHz = 0, HighQuality10Bit = 1, VsyncEnabled = 1, HwVideoDecode = 1, LowLatencyTripleBuffer = 1 };
+    }
+
+    public bool SetVideoConfig(PrezentVideoPlaybackConfig cfg) =>
+        _renderer != 0 && PrezentNative.RenderSetVideoConfig(_renderer, in cfg) == PrezentStatus.Ok;
+
+    public PrezentPlaybackTelemetry GetPlaybackTelemetry()
+    {
+        if (_renderer != 0 && PrezentNative.RenderGetPlaybackTelemetry(_renderer, out var t) == PrezentStatus.Ok) return t;
+        return default;
+    }
+
+    public unsafe List<PrezentMidiDeviceInfo> ListMidiDevices()
+    {
+        var outList = new List<PrezentMidiDeviceInfo>();
+        var buf = new PrezentMidiDeviceInfo[64];
+        fixed (PrezentMidiDeviceInfo* p = buf)
+        {
+            int n = PrezentNative.MidiListDevices(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i) outList.Add(buf[i]);
+        }
+        return outList;
+    }
+
+    public PrezentMidiConfig GetMidiConfig()
+    {
+        PrezentNative.MidiGetConfig(_core, out var cfg);
+        return cfg;
+    }
+
+    public bool SetMidiConfig(PrezentMidiConfig cfg) =>
+        PrezentNative.MidiSetConfig(_core, in cfg) == PrezentStatus.Ok;
+
+    public unsafe List<PrezentMidiMappingInfo> ListMidiMappings()
+    {
+        var outList = new List<PrezentMidiMappingInfo>();
+        var buf = new PrezentMidiMappingInfo[64];
+        fixed (PrezentMidiMappingInfo* p = buf)
+        {
+            int n = PrezentNative.MidiListMappings(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i) outList.Add(buf[i]);
+        }
+        return outList;
+    }
+
+    public void ResetMidiDefaults() => PrezentNative.MidiResetDefaultMap(_core);
+    public void ArmMidiLearn(string actionId) => PrezentNative.MidiArmLearn(_core, actionId);
+
+    public unsafe string GetArmedMidiLearn()
+    {
+        Span<byte> buf = stackalloc byte[64];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.MidiGetArmedLearn(_core, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? "";
+        }
+        return "";
+    }
+
+    public bool ProcessIncomingMidi(byte statusByte, byte data1, byte data2)
+    {
+        bool ok = PrezentNative.MidiProcessIncoming(_core, statusByte, data1, data2) == PrezentStatus.Ok;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return ok;
+    }
+
+    public bool SendMidiMessage(byte messageKind, byte channel1To16, byte data1, byte data2) =>
+        PrezentNative.MidiSendMessage(_core, messageKind, channel1To16, data1, data2) == PrezentStatus.Ok;
+
+    public unsafe List<PrezentMidiLogItem> ListMidiLog()
+    {
+        var outList = new List<PrezentMidiLogItem>();
+        var buf = new PrezentMidiLogItem[64];
+        fixed (PrezentMidiLogItem* p = buf)
+        {
+            int n = PrezentNative.MidiListLog(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i) outList.Add(buf[i]);
+        }
+        return outList;
+    }
+
+    public unsafe List<PrezentDeckLinkDeviceInfo> ListDeckLinkDevices()
+    {
+        var outList = new List<PrezentDeckLinkDeviceInfo>();
+        var buf = new PrezentDeckLinkDeviceInfo[16];
+        fixed (PrezentDeckLinkDeviceInfo* p = buf)
+        {
+            int n = PrezentNative.DeckLinkListDevices(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i) outList.Add(buf[i]);
+        }
+        return outList;
+    }
+
+    public PrezentDeckLinkConfig GetDeckLinkConfig()
+    {
+        PrezentNative.DeckLinkGetConfig(_core, out var cfg);
+        return cfg;
+    }
+
+    public bool SetDeckLinkConfig(PrezentDeckLinkConfig cfg) =>
+        PrezentNative.DeckLinkSetConfig(_core, in cfg) == PrezentStatus.Ok;
+
+    public unsafe bool SubmitDeckLinkRgbaFrame(byte[] rgba, uint width, uint height)
+    {
+        fixed (byte* p = rgba)
+        {
+            return PrezentNative.DeckLinkSubmitRgbaFrame(_core, p, width, height) == PrezentStatus.Ok;
+        }
+    }
+
+    public static unsafe bool SplitDeckLinkAlphaKeyFill(
+        byte[] rgba, uint width, uint height, bool premultipliedAlpha,
+        out byte[] fillRgba, out byte[] keyRgba)
+    {
+        int len = (int)(width * height * 4);
+        fillRgba = new byte[len];
+        keyRgba = new byte[len];
+        fixed (byte* src = rgba)
+        fixed (byte* dstFill = fillRgba)
+        fixed (byte* dstKey = keyRgba)
+        {
+            return PrezentNative.DeckLinkSplitAlphaKeyFill(src, width, height, premultipliedAlpha, dstFill, (nuint)len, dstKey, (nuint)len) == PrezentStatus.Ok;
+        }
+    }
+
+    public PrezentAtemConfig GetAtemConfig()
+    {
+        PrezentNative.AtemGetConfig(_core, out var cfg);
+        return cfg;
+    }
+
+    public bool SetAtemConfig(PrezentAtemConfig cfg) =>
+        PrezentNative.AtemSetConfig(_core, in cfg) == PrezentStatus.Ok;
+
+    public bool SendAtemCommand(string commandKind, int param = 0) =>
+        PrezentNative.AtemSendCommand(_core, commandKind, param) == PrezentStatus.Ok;
+
     private void RefreshAll()
     {
         WorkspaceMode = PrezentNative.GetWorkspaceMode(_core);

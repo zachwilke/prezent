@@ -387,7 +387,7 @@ public struct SlideDeckPanel: View {
         let isPreview = slide.itemId == store.previewItemId && slide.index == store.previewSlideIndex
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 4) {
                 Text(slide.groupLabel)
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(.white)
@@ -395,17 +395,42 @@ public struct SlideDeckPanel: View {
                     .padding(.vertical, 2)
                     .background(colorFromHex(slide.groupColorHex))
                     .cornerRadius(4)
+                if !slide.mediaPath.isEmpty {
+                    Image(systemName: "photo.fill")
+                        .font(.system(size: 9))
+                        .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                        .help("Embedded slide visual / PowerPoint graphic")
+                }
+                if !slide.notes.isEmpty {
+                    Image(systemName: "text.bubble.fill")
+                        .font(.system(size: 9))
+                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        .help("Speaker notes: \(slide.notes)")
+                }
                 Spacer()
                 Text("#\(slide.index + 1)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             }
-            Text(slide.text)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity, minHeight: 74, alignment: .center)
-                .padding(.horizontal, 6)
+            ZStack {
+                if !slide.mediaPath.isEmpty, let nsImg = NSImage(contentsOfFile: slide.mediaPath) {
+                    Image(nsImage: nsImg)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(maxWidth: .infinity, minHeight: 74, maxHeight: 74)
+                        .clipped()
+                        .cornerRadius(4)
+                        .overlay(Color.black.opacity(slide.text.isEmpty ? 0.0 : 0.42).cornerRadius(4))
+                }
+                if !slide.text.isEmpty {
+                    Text(slide.text)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(!slide.mediaPath.isEmpty ? .white : BrandTokens.Surface.textPrimary.swiftUIColor)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 74, alignment: .center)
+                        .padding(.horizontal, 6)
+                }
+            }
         }
         .padding(8)
         .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)

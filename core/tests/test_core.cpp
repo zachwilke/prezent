@@ -1443,6 +1443,228 @@ void test_schedule_drag_drop_reorder_stress() {
     prezent_engine_destroy(engine);
 }
 
+void test_powerpoint_visual_notes_and_presentation() {
+    namespace fs = std::filesystem;
+    const fs::path work = fs::temp_directory_path() / "prezent_pptx_visual_test";
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+
+    const fs::path pptx_path = work / "EasterMessage.pptx";
+    auto bytes_of = [](std::string_view s) {
+        return std::vector<uint8_t>(s.begin(), s.end());
+    };
+    // Minimal 1x1 PNG bytes for embedded slide graphic testing
+    const std::vector<uint8_t> dummy_png = {
+        0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89
+    };
+
+    std::vector<prezent::bundle::ZipEntry> z;
+    z.push_back({"docProps/core.xml", bytes_of("<cp:coreProperties><dc:title>Easter Sermon Deck</dc:title><dc:creator>Pastor Mike</dc:creator></cp:coreProperties>")});
+    // Author order puts slide2 FIRST, slide1 SECOND, slide3 (image-only graphic) THIRD!
+    z.push_back({"ppt/presentation.xml", bytes_of(
+        "<p:presentation><p:sldIdLst>"
+        "<p:sldId id=\"256\" r:id=\"rId2\"/>"
+        "<p:sldId id=\"257\" r:id=\"rId1\"/>"
+        "<p:sldId id=\"258\" r:id=\"rId3\"/>"
+        "</p:sldIdLst></p:presentation>")});
+    z.push_back({"ppt/_rels/presentation.xml.rels", bytes_of(
+        "<Relationships>"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide1.xml\"/>"
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide2.xml\"/>"
+        "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide3.xml\"/>"
+        "</Relationships>")});
+
+    // Slide 2 (first in presentation order): text with xml:space="preserve" + speaker notes
+    z.push_back({"ppt/slides/slide2.xml", bytes_of(
+        "<p:sld><a:p><a:r><a:t xml:space=\"preserve\">Point 1: </a:t></a:r><a:r><a:t>Grace Alone</a:t></a:r></a:p></p:sld>")});
+    z.push_back({"ppt/slides/_rels/slide2.xml.rels", bytes_of(
+        "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide2.xml\"/></Relationships>")});
+    z.push_back({"ppt/notesSlides/notesSlide2.xml", bytes_of(
+        "<p:notes><a:p><a:r><a:t>Pause for congregational prayer here</a:t></a:r></a:p>"
+        "<a:p><a:fld type=\"slidenum\"><a:t>2</a:t></a:fld></a:p></p:notes>")});
+
+    // Slide 1 (second in order): text + embedded PNG visual graphic
+    z.push_back({"ppt/slides/slide1.xml", bytes_of("<p:sld><a:p><a:r><a:t>Welcome Church</a:t></a:r></a:p></p:sld>")});
+    z.push_back({"ppt/slides/_rels/slide1.xml.rels", bytes_of(
+        "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/welcome_bg.png\"/></Relationships>")});
+    z.push_back({"ppt/media/welcome_bg.png", dummy_png});
+
+    // Slide 3 (third in order): PURE IMAGE-ONLY GRAPHIC SLIDE (zero text!)
+    z.push_back({"ppt/slides/slide3.xml", bytes_of("<p:sld><p:cSld><p:spTree><p:pic/></p:spTree></p:cSld></p:sld>")});
+    z.push_back({"ppt/slides/_rels/slide3.xml.rels", bytes_of(
+        "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/sermon_chart.png\"/></Relationships>")});
+    z.push_back({"ppt/media/sermon_chart.png", dummy_png});
+
+    EXPECT_TRUE(prezent::bundle::write_zip_file(pptx_path.string(), z));
+
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    PrezentFormatImportResult res{};
+    EXPECT_EQ(prezent_import_format_file(engine, pptx_path.string().c_str(), &res), PREZENT_OK);
+    EXPECT_EQ(res.ok, 1);
+    EXPECT_EQ(res.slides_imported, 3);
+    const std::string deck_id(res.first_item_id);
+    EXPECT_TRUE(!deck_id.empty());
+
+    // Verify exact <p:sldIdLst> order + speaker notes + extracted embedded PNG paths!
+    char lbl[64]{}, col[16]{}, txt[512]{}, media[512]{}, notes[512]{};
+    EXPECT_EQ(prezent_get_item_slide_summary(engine, deck_id.c_str(), 0, lbl, sizeof(lbl), col, sizeof(col), txt, sizeof(txt)), PREZENT_OK);
+    EXPECT_EQ(std::string(txt), "Point 1: Grace Alone");
+    EXPECT_EQ(prezent_get_item_slide_media_and_notes(engine, deck_id.c_str(), 0, media, sizeof(media), notes, sizeof(notes)), PREZENT_OK);
+    EXPECT_EQ(std::string(notes), "Pause for congregational prayer here");
+    EXPECT_TRUE(std::string(media).empty());
+
+    EXPECT_EQ(prezent_get_item_slide_summary(engine, deck_id.c_str(), 1, lbl, sizeof(lbl), col, sizeof(col), txt, sizeof(txt)), PREZENT_OK);
+    EXPECT_EQ(std::string(txt), "Welcome Church");
+    EXPECT_EQ(prezent_get_item_slide_media_and_notes(engine, deck_id.c_str(), 1, media, sizeof(media), notes, sizeof(notes)), PREZENT_OK);
+    const std::string media1(media);
+    EXPECT_TRUE(media1.find("welcome_bg.png") != std::string::npos && fs::exists(media1));
+
+    // Slide 3 (index 2): pure image-only graphic preserved!
+    EXPECT_EQ(prezent_get_item_slide_summary(engine, deck_id.c_str(), 2, lbl, sizeof(lbl), col, sizeof(col), txt, sizeof(txt)), PREZENT_OK);
+    EXPECT_TRUE(std::string(lbl).find("Graphic") != std::string::npos);
+    EXPECT_EQ(prezent_get_item_slide_media_and_notes(engine, deck_id.c_str(), 2, media, sizeof(media), notes, sizeof(notes)), PREZENT_OK);
+    const std::string media2(media);
+    EXPECT_TRUE(media2.find("sermon_chart.png") != std::string::npos && fs::exists(media2));
+
+    // Presenting Slide 1 live auto-loads welcome_bg.png; next_slide() switches to sermon_chart.png;
+    // jumping back to text-only Slide 0 clears the per-slide PPTX graphic cleanly!
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_fire_slide_live(engine, deck_id.c_str(), 1), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_media_path), media1);
+
+    EXPECT_EQ(prezent_next_slide(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_media_path), media2);
+
+    EXPECT_EQ(prezent_fire_slide_live(engine, deck_id.c_str(), 0), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(std::string(snap.active_media_path).empty());
+
+    prezent_engine_destroy(engine);
+    fs::remove_all(work, ec);
+}
+
+void test_propresenter_midi_and_blackmagic_integration() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Verify ProPresenter Standard MIDI Map (Notes 0..28)
+    PrezentMidiMappingInfo maps[64]{};
+    const int32_t map_count = prezent_midi_list_mappings(engine, maps, 64);
+    EXPECT_TRUE(map_count >= 24);
+
+    // Select Amazing Grace live first, then test Ableton/ProPresenter Note 15 (Trigger Slide by Velocity!)
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_midi_process_incoming(engine, 0x90, 15, 3), PREZENT_OK); // Vel 3 -> slide index 2
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 2);
+
+    // Note 17 = Previous Slide -> index 1
+    EXPECT_EQ(prezent_midi_process_incoming(engine, 0x90, 17, 127), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 1);
+
+    // Note 26 = Toggle Blackout ON then OFF
+    EXPECT_EQ(prezent_midi_process_incoming(engine, 0x90, 26, 127), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(snap.is_blackout);
+    EXPECT_EQ(prezent_midi_process_incoming(engine, 0x90, 26, 127), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(!snap.is_blackout);
+
+    // Channel filter (Ch 5 only) + Ableton C-1 Note Offset (+12: Note 28 == logical Note 16 Next Slide)
+    PrezentMidiConfig mcfg{};
+    EXPECT_EQ(prezent_midi_get_config(engine, &mcfg), PREZENT_OK);
+    mcfg.input_channel = 5;
+    mcfg.note_offset = 12;
+    EXPECT_EQ(prezent_midi_set_config(engine, &mcfg), PREZENT_OK);
+    EXPECT_TRUE(prezent_midi_process_incoming(engine, 0x90, 28, 127) != PREZENT_OK); // Ch 1 rejected
+    EXPECT_EQ(prezent_midi_process_incoming(engine, 0x94, 28, 127), PREZENT_OK); // Ch 5 accepted -> Next Slide (index 2)
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 2);
+
+    // 1-Click MIDI Learn: arm "toggle_logo", send CC 64 on Ch 5 -> learns, then CC 64 toggles Logo!
+    EXPECT_EQ(prezent_midi_arm_learn(engine, "toggle_logo"), PREZENT_OK);
+    EXPECT_EQ(prezent_midi_process_incoming(engine, 0xB4, 64, 127), PREZENT_OK);
+    char learned_buf[64]{};
+    EXPECT_EQ(prezent_midi_get_armed_learn(engine, learned_buf, sizeof(learned_buf)), PREZENT_OK);
+    EXPECT_TRUE(std::string(learned_buf).empty());
+    EXPECT_EQ(prezent_midi_process_incoming(engine, 0xB4, 64, 127), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(snap.is_logo_active);
+
+    // Outbound MIDI cue + Live MIDI Monitor log verification
+    EXPECT_EQ(prezent_midi_send_message(engine, 0, 1, 60, 127), PREZENT_OK);
+    PrezentMidiLogItem logs[64]{};
+    const int32_t log_n = prezent_midi_list_log(engine, logs, 64);
+    EXPECT_TRUE(log_n >= 6);
+    EXPECT_EQ(logs[log_n - 1].is_outbound, 1);
+    EXPECT_EQ(logs[log_n - 1].data1, 60);
+
+    // 2. Blackmagic Design DeckLink SDI + Pixel-Accurate External Key & Fill Alpha Splitter + ATEM Control
+    PrezentDeckLinkConfig dl{};
+    EXPECT_EQ(prezent_decklink_get_config(engine, &dl), PREZENT_OK);
+    dl.enabled = 1;
+    dl.keying_mode = 1; // External Key + Fill (Dual-Link SDI for ATEM)
+    dl.premultiplied_alpha = 1;
+    std::snprintf(dl.video_mode, sizeof(dl.video_mode), "%s", "2160p59.94");
+    EXPECT_EQ(prezent_decklink_set_config(engine, &dl), PREZENT_OK);
+
+    // 3 pixels: opaque white (255,200,100,255), 50% translucent (200,100,50,128), transparent (255,255,255,0)
+    const uint8_t src_rgba[12] = {
+        255, 200, 100, 255,
+        200, 100,  50, 128,
+        255, 255, 255,   0
+    };
+    uint8_t fill_out[12]{};
+    uint8_t key_out[12]{};
+    EXPECT_EQ(prezent_decklink_split_alpha_key_fill(src_rgba, 3, 1, true, fill_out, sizeof(fill_out), key_out, sizeof(key_out)), PREZENT_OK);
+    // Pixel 0 (opaque): Fill RGB preserved, Key = 255
+    EXPECT_EQ(fill_out[0], 255);
+    EXPECT_EQ(fill_out[1], 200);
+    EXPECT_EQ(key_out[0], 255);
+    EXPECT_EQ(key_out[1], 255);
+    EXPECT_EQ(key_out[2], 255);
+    // Pixel 1 (50% alpha): Premultiplied Fill ~ (100, 50, 25), Key = 128
+    EXPECT_EQ(fill_out[4], 100);
+    EXPECT_EQ(fill_out[5], 50);
+    EXPECT_EQ(key_out[4], 128);
+    // Pixel 2 (transparent): Premultiplied Fill = (0,0,0), Key = 0
+    EXPECT_EQ(fill_out[8], 0);
+    EXPECT_EQ(key_out[8], 0);
+
+    // Frame submission increments DeckLink counter
+    EXPECT_EQ(prezent_decklink_submit_rgba_frame(engine, src_rgba, 3, 1), PREZENT_OK);
+    EXPECT_EQ(prezent_decklink_get_config(engine, &dl), PREZENT_OK);
+    EXPECT_EQ(dl.frames_submitted, 1u);
+    EXPECT_EQ(std::string(dl.video_mode), "2160p59.94");
+
+    // ATEM Switcher configuration & DSK/Cut commands
+    PrezentAtemConfig atem{};
+    EXPECT_EQ(prezent_atem_get_config(engine, &atem), PREZENT_OK);
+    atem.enabled = 1;
+    std::snprintf(atem.ip_address, sizeof(atem.ip_address), "%s", "192.168.10.240");
+    EXPECT_EQ(prezent_atem_set_config(engine, &atem), PREZENT_OK);
+    EXPECT_EQ(prezent_atem_send_command(engine, "dsk1", 1), PREZENT_OK);
+    EXPECT_EQ(prezent_atem_send_command(engine, "program", 4), PREZENT_OK);
+    EXPECT_EQ(prezent_atem_get_config(engine, &atem), PREZENT_OK);
+    EXPECT_EQ(atem.dsk1_on_air, 1);
+    EXPECT_EQ(atem.last_program_input, 4);
+    EXPECT_EQ(atem.commands_sent, 2u);
+
+    prezent_engine_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -1461,11 +1683,13 @@ int main() {
     test_first_class_bible_translations_esv_niv_nlt_nasb();
     test_web_url_lyric_extractor_and_lyric_editor();
     test_schedule_drag_drop_reorder_stress();
+    test_powerpoint_visual_notes_and_presentation();
+    test_propresenter_midi_and_blackmagic_integration();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";
         return 1;
     }
-    std::cout << "All Prezent v1.3 (ABI v9 + Web URL Lyric Importer & Lyric Editor) tests passed!\n";
+    std::cout << "All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM) tests passed!\n";
     return 0;
 }

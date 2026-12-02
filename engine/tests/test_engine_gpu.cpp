@@ -86,6 +86,25 @@ int main() {
     EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 1) == PREZENT_OK);
     EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
 
+    // Verify High-Refresh-Rate Video Config (120/144/240 Hz, 10-bit HDR P010, VSync) & Telemetry
+    PrezentVideoPlaybackConfig vcfg{};
+    EXPECT_TRUE(prezent_render_get_video_config(renderer, &vcfg) == PREZENT_OK);
+    vcfg.target_refresh_hz = 120;
+    vcfg.high_quality_10bit = 1;
+    vcfg.vsync_enabled = 1;
+    EXPECT_TRUE(prezent_render_set_video_config(renderer, &vcfg) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+
+    PrezentPlaybackTelemetry tel{};
+    EXPECT_TRUE(prezent_render_get_playback_telemetry(renderer, &tel) == PREZENT_OK);
+    EXPECT_TRUE(tel.display_refresh_hz >= 24.0);
+    EXPECT_TRUE(tel.target_refresh_hz == 120.0);
+    EXPECT_TRUE(tel.total_frames >= 3);
+    EXPECT_TRUE(std::strlen(tel.pixel_format) > 0);
+    EXPECT_TRUE(std::strlen(tel.pacer_mode) > 0);
+    std::cout << "[GPU Video] Display=" << tel.display_refresh_hz << "Hz | Target=" << tel.target_refresh_hz
+              << "Hz | Format=" << tel.pixel_format << " | Pacer=" << tel.pacer_mode << "\n";
+
     // Verify adapter re-selection round-trip
     if (active.adapter_index >= 0 && active.adapter_index < count) {
         EXPECT_TRUE(prezent_render_select_gpu_adapter(renderer, active.adapter_index) == PREZENT_OK);

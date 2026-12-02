@@ -19,6 +19,11 @@
                         <KeyboardAccelerator Modifiers="Control" Key="N" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Import PowerPoint (.pptx)…" Click="OnImportPowerPoint">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control,Shift" Key="P" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Setup &amp; Welcome Wizard…" Click="OnOpenOnboarding" />
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Export Service Bundle (.pztpkg)…" Click="OnExportBundle" />

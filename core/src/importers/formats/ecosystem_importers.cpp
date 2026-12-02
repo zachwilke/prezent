@@ -6,7 +6,9 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
+#include <unordered_map>
 
 namespace prezent::importers {
 
@@ -543,7 +545,138 @@ FormatImportReport import_openlp_sqlite(db::Database& db, const std::string& sql
     return rep;
 }
 
+std::string extract_xml_attr(std::string_view tag, std::string_view attr_name) {
+    const std::string needle = std::string(attr_name) + "=\"";
+    size_t pos = tag.find(needle);
+    if (pos == std::string_view::npos) return {};
+    pos += needle.size();
+    const size_t end = tag.find('"', pos);
+    if (end == std::string_view::npos) return {};
+    return decode_xml_entities(tag.substr(pos, end - pos));
+}
+
+std::string extract_drawingml_paragraphs(std::string_view xml, bool skip_slide_num_field = false) {
+    std::ostringstream oss;
+    size_t ppos = 0;
+    int para_count = 0;
+    while ((ppos = xml.find("<a:p", ppos)) != std::string_view::npos) {
+        // Ensure tag boundary (<a:p> or <a:p ...>) and not <a:pPr>
+        const size_t after = ppos + 4;
+        if (after < xml.size() && xml[after] != '>' && !std::isspace(static_cast<unsigned char>(xml[after]))) {
+            ppos = after;
+            continue;
+        }
+        const size_t open_end = xml.find('>', ppos);
+        if (open_end == std::string_view::npos) break;
+        if (open_end > ppos && xml[open_end - 1] == '/') {
+            ppos = open_end + 1;
+            continue;
+        }
+        const size_t pend = xml.find("</a:p>", open_end);
+        if (pend == std::string_view::npos) break;
+        const std::string_view pblock = xml.substr(open_end + 1, pend - (open_end + 1));
+
+        std::string para_text;
+        size_t pos = 0;
+        while (pos < pblock.size()) {
+            const size_t tpos = pblock.find("<a:t", pos);
+            if (tpos == std::string_view::npos) break;
+            const size_t t_after = tpos + 4;
+            if (t_after < pblock.size() && pblock[t_after] != '>' && !std::isspace(static_cast<unsigned char>(pblock[t_after]))) {
+                pos = t_after;
+                continue;
+            }
+            const size_t topen_end = pblock.find('>', tpos);
+            if (topen_end == std::string_view::npos) break;
+            const size_t tend = pblock.find("</a:t>", topen_end);
+            if (tend == std::string_view::npos) break;
+
+            // Optional skip for PowerPoint notes slide-number placeholder (<a:fld ... type="slidenum">)
+            bool inside_slidenum = false;
+            if (skip_slide_num_field) {
+                const size_t fld_pos = pblock.rfind("<a:fld", tpos);
+                const size_t fld_end = pblock.rfind("</a:fld>", tpos);
+                if (fld_pos != std::string_view::npos && (fld_end == std::string_view::npos || fld_end < fld_pos)) {
+                    const size_t fld_gt = pblock.find('>', fld_pos);
+                    if (fld_gt != std::string_view::npos &&
+                        pblock.substr(fld_pos, fld_gt - fld_pos).find("slidenum") != std::string_view::npos) {
+                        inside_slidenum = true;
+                    }
+                }
+            }
+            if (!inside_slidenum) {
+                para_text += decode_xml_entities(pblock.substr(topen_end + 1, tend - (topen_end + 1)));
+            }
+            pos = tend + 6;
+        }
+        const std::string cleaned = trim(para_text);
+        if (!cleaned.empty()) {
+            if (para_count++ > 0) oss << "\n";
+            oss << cleaned;
+        }
+        ppos = pend + 6;
+    }
+    return trim(oss.str());
+}
+
+std::string normalize_ooxml_target(std::string_view base_dir, std::string_view target) {
+    if (target.empty()) return {};
+    std::string combined;
+    if (target.front() == '/') {
+        combined = std::string(target.substr(1));
+    } else if (!base_dir.empty()) {
+        combined = std::string(base_dir) + "/" + std::string(target);
+    } else {
+        combined = std::string(target);
+    }
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= combined.size()) {
+        size_t slash = combined.find('/', start);
+        if (slash == std::string::npos) slash = combined.size();
+        const std::string seg = combined.substr(start, slash - start);
+        if (seg == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(seg);
+        }
+        if (slash == combined.size()) break;
+        start = slash + 1;
+    }
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out.push_back('/');
+        out += parts[i];
+    }
+    return out;
+}
+
+std::unordered_map<std::string, std::pair<std::string, std::string>> parse_ooxml_rels(std::string_view rels_xml) {
+    // Maps rId -> (Type, Target)
+    std::unordered_map<std::string, std::pair<std::string, std::string>> out;
+    size_t pos = 0;
+    while ((pos = rels_xml.find("<Relationship", pos)) != std::string_view::npos) {
+        const size_t end = rels_xml.find('>', pos);
+        if (end == std::string_view::npos) break;
+        const std::string_view tag = rels_xml.substr(pos, end - pos + 1);
+        const std::string id = extract_xml_attr(tag, "Id");
+        const std::string type = extract_xml_attr(tag, "Type");
+        const std::string target = extract_xml_attr(tag, "Target");
+        if (!id.empty() && !target.empty()) {
+            out[id] = {type, target};
+        }
+        pos = end + 1;
+    }
+    return out;
+}
+
+bool is_supported_ppt_image_ext(std::string_view path) {
+    const std::string low = to_lower(std::filesystem::path(path).extension().string());
+    return low == ".png" || low == ".jpg" || low == ".jpeg" || low == ".webp" || low == ".bmp" || low == ".gif" || low == ".tif" || low == ".tiff";
+}
+
 FormatImportReport import_pptx_presentation(db::Database& db, const std::string& pptx_path) {
+    namespace fs = std::filesystem;
     FormatImportReport rep;
     rep.format_detected = "PowerPoint (.pptx)";
 
@@ -553,70 +686,176 @@ FormatImportReport import_pptx_presentation(db::Database& db, const std::string&
         return rep;
     }
 
-    struct PptSlide {
-        int slide_num = 0;
-        std::string text;
-    };
-    std::vector<PptSlide> ppt_slides;
-
+    std::unordered_map<std::string, const bundle::ZipEntry*> by_name;
+    by_name.reserve(entries.size());
     for (const auto& e : entries) {
-        if (e.name.rfind("ppt/slides/slide", 0) != 0 || !e.name.ends_with(".xml")) continue;
-        const std::string num_str = e.name.substr(16, e.name.size() - 16 - 4);
-        int snum = 0;
-        try { snum = std::stoi(num_str); } catch (...) { continue; }
+        by_name[e.name] = &e;
+    }
 
-        const std::string_view xml(reinterpret_cast<const char*>(e.data.data()), e.data.size());
-        std::ostringstream slide_oss;
-        size_t ppos = 0;
-        int para_count = 0;
-        while ((ppos = xml.find("<a:p", ppos)) != std::string_view::npos) {
-            const size_t pend = xml.find("</a:p>", ppos);
-            if (pend == std::string_view::npos) break;
-            const std::string_view pblock = xml.substr(ppos, pend - ppos);
+    auto read_entry_str = [&](const std::string& key) -> std::string_view {
+        auto it = by_name.find(key);
+        if (it == by_name.end() || it->second->data.empty()) return {};
+        return std::string_view(reinterpret_cast<const char*>(it->second->data.data()), it->second->data.size());
+    };
 
-            std::string para_text;
-            size_t tpos = 0;
-            while ((tpos = pblock.find("<a:t>", tpos)) != std::string_view::npos) {
-                const size_t tend = pblock.find("</a:t>", tpos + 5);
-                if (tend == std::string_view::npos) break;
-                para_text += decode_xml_entities(pblock.substr(tpos + 5, tend - (tpos + 5)));
-                tpos = tend + 6;
+    // 1. Optional presentation metadata from docProps/core.xml
+    std::string deck_title = fs::path(pptx_path).stem().string();
+    std::string deck_author;
+    if (const auto core_xml = read_entry_str("docProps/core.xml"); !core_xml.empty()) {
+        auto grab_tag = [&](std::string_view tag_name) -> std::string {
+            const std::string open = "<" + std::string(tag_name);
+            const std::string close = "</" + std::string(tag_name) + ">";
+            const size_t a = core_xml.find(open);
+            if (a == std::string_view::npos) return {};
+            const size_t gt = core_xml.find('>', a);
+            if (gt == std::string_view::npos) return {};
+            const size_t b = core_xml.find(close, gt + 1);
+            if (b == std::string_view::npos) return {};
+            return trim(decode_xml_entities(core_xml.substr(gt + 1, b - (gt + 1))));
+        };
+        if (const std::string t = grab_tag("dc:title"); !t.empty()) deck_title = t;
+        if (const std::string c = grab_tag("dc:creator"); !c.empty()) deck_author = c;
+    }
+
+    // 2. Reconstruct exact presentation slide order from ppt/presentation.xml + _rels
+    std::vector<std::string> ordered_slide_paths;
+    const auto pres_xml = read_entry_str("ppt/presentation.xml");
+    const auto pres_rels_xml = read_entry_str("ppt/_rels/presentation.xml.rels");
+    if (!pres_xml.empty() && !pres_rels_xml.empty()) {
+        const auto pres_rels = parse_ooxml_rels(pres_rels_xml);
+        size_t pos = 0;
+        while ((pos = pres_xml.find("<p:sldId", pos)) != std::string_view::npos) {
+            const size_t after = pos + 8;
+            if (after < pres_xml.size() && !std::isspace(static_cast<unsigned char>(pres_xml[after])) && pres_xml[after] != '>' && pres_xml[after] != '/') {
+                pos = after;
+                continue;
             }
-            const std::string cleaned = trim(para_text);
-            if (!cleaned.empty()) {
-                if (para_count++ > 0) slide_oss << "\n";
-                slide_oss << cleaned;
+            const size_t end = pres_xml.find('>', pos);
+            if (end == std::string_view::npos) break;
+            const std::string_view tag = pres_xml.substr(pos, end - pos + 1);
+            const std::string rid = extract_xml_attr(tag, "r:id");
+            auto rit = pres_rels.find(rid);
+            if (rit != pres_rels.end()) {
+                const std::string resolved = normalize_ooxml_target("ppt", rit->second.second);
+                if (by_name.count(resolved)) {
+                    ordered_slide_paths.push_back(resolved);
+                }
             }
-            ppos = pend + 6;
-        }
-        const std::string stext = trim(slide_oss.str());
-        if (!stext.empty()) {
-            ppt_slides.push_back(PptSlide{snum, stext});
+            pos = end + 1;
         }
     }
 
-    std::sort(ppt_slides.begin(), ppt_slides.end(), [](const PptSlide& a, const PptSlide& b) {
-        return a.slide_num < b.slide_num;
-    });
+    // Fallback when minimal PPTX omits ppt/presentation.xml: sort ppt/slides/slideN.xml numerically
+    if (ordered_slide_paths.empty()) {
+        std::vector<std::pair<int, std::string>> numbered;
+        for (const auto& e : entries) {
+            if (e.name.rfind("ppt/slides/slide", 0) != 0 || !e.name.ends_with(".xml")) continue;
+            const std::string num_str = e.name.substr(16, e.name.size() - 16 - 4);
+            try {
+                numbered.emplace_back(std::stoi(num_str), e.name);
+            } catch (...) {}
+        }
+        std::sort(numbered.begin(), numbered.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (auto& [_, p] : numbered) ordered_slide_paths.push_back(std::move(p));
+    }
 
-    if (ppt_slides.empty()) {
-        rep.message = "No text slides found inside .pptx presentation.";
+    // Deterministic media extraction folder for embedded slide graphics
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : pptx_path) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    std::ostringstream hash_oss;
+    hash_oss << std::hex << hash;
+    const fs::path media_cache_dir = fs::temp_directory_path() / "prezent_pptx_media" / hash_oss.str();
+
+    std::vector<db::SlideInput> slides;
+    int extracted_images_count = 0;
+    int notes_slides_count = 0;
+
+    for (size_t idx = 0; idx < ordered_slide_paths.size(); ++idx) {
+        const std::string& slide_path = ordered_slide_paths[idx];
+        const auto slide_xml = read_entry_str(slide_path);
+        if (slide_xml.empty()) continue;
+
+        const std::string stext = extract_drawingml_paragraphs(slide_xml, false);
+
+        // Inspect per-slide relationships for speaker notes & embedded slide images
+        const std::string slide_filename = fs::path(slide_path).filename().string();
+        const std::string rels_path = "ppt/slides/_rels/" + slide_filename + ".rels";
+        std::string slide_notes;
+        std::string slide_media_path;
+
+        if (const auto srels_xml = read_entry_str(rels_path); !srels_xml.empty()) {
+            const auto srels = parse_ooxml_rels(srels_xml);
+            // Prefer largest image linked by this slide (full-slide visual/photo over tiny bullet icon)
+            size_t best_img_bytes = 0;
+            const bundle::ZipEntry* best_img_entry = nullptr;
+            std::string best_img_name;
+
+            for (const auto& [_, pair_tt] : srels) {
+                const auto& [rel_type, rel_target] = pair_tt;
+                const std::string resolved = normalize_ooxml_target("ppt/slides", rel_target);
+                if (rel_type.find("notesSlide") != std::string::npos) {
+                    const auto notes_xml = read_entry_str(resolved);
+                    if (!notes_xml.empty()) {
+                        slide_notes = extract_drawingml_paragraphs(notes_xml, true);
+                    }
+                } else if (rel_type.find("/image") != std::string::npos || is_supported_ppt_image_ext(resolved)) {
+                    auto mit = by_name.find(resolved);
+                    if (mit != by_name.end() && is_supported_ppt_image_ext(resolved) && mit->second->data.size() > best_img_bytes) {
+                        best_img_bytes = mit->second->data.size();
+                        best_img_entry = mit->second;
+                        best_img_name = fs::path(resolved).filename().string();
+                    }
+                }
+            }
+
+            if (best_img_entry && !best_img_name.empty()) {
+                std::error_code ec;
+                fs::create_directories(media_cache_dir, ec);
+                const fs::path dest = media_cache_dir / ("slide_" + std::to_string(idx + 1) + "_" + best_img_name);
+                std::ofstream out(dest, std::ios::binary);
+                if (out) {
+                    out.write(reinterpret_cast<const char*>(best_img_entry->data.data()),
+                              static_cast<std::streamsize>(best_img_entry->data.size()));
+                    out.close();
+                    slide_media_path = dest.string();
+                    ++extracted_images_count;
+                }
+            }
+        }
+
+        if (!slide_notes.empty()) ++notes_slides_count;
+        // Include EVERY slide with either text OR an embedded visual image!
+        if (stext.empty() && slide_media_path.empty()) continue;
+
+        const bool graphic_only = stext.empty() && !slide_media_path.empty();
+        const std::string label = graphic_only
+            ? ("Slide " + std::to_string(idx + 1) + " · Graphic")
+            : ("Slide " + std::to_string(idx + 1));
+        const std::string color = graphic_only ? "#7C3AED" : "#0284C7";
+        slides.push_back(db::SlideInput{label, color, stext, slide_notes, slide_media_path});
+    }
+
+    if (slides.empty()) {
+        rep.message = "No text or graphic slides found inside .pptx presentation.";
         return rep;
     }
 
-    std::vector<db::SlideInput> slides;
-    for (const auto& ps : ppt_slides) {
-        slides.push_back(db::SlideInput{"Slide " + std::to_string(ps.slide_num), "#0284C7", ps.text, "", ""});
-    }
-
-    const std::string title = std::filesystem::path(pptx_path).stem().string();
-    if (auto id = db.import_song_item("Imported Presentations", title.empty() ? "PowerPoint Deck" : title,
-                                      "", "", "", "pptx", slides)) {
+    const std::string final_title = deck_title.empty() ? "PowerPoint Deck" : deck_title;
+    if (auto id = db.import_song_item("Imported Presentations", final_title,
+                                      deck_author, "", "", "pptx", slides)) {
         rep.ok = true;
         rep.items_imported = 1;
         rep.slides_imported = static_cast<int32_t>(slides.size());
         rep.first_item_id = *id;
-        rep.message = "Imported PowerPoint deck '" + title + "' (" + std::to_string(slides.size()) + " slides).";
+        std::ostringstream msg;
+        msg << "Imported PowerPoint '" << final_title << "' (" << slides.size() << " slides";
+        if (extracted_images_count > 0) msg << ", " << extracted_images_count << " visual graphics";
+        if (notes_slides_count > 0) msg << ", " << notes_slides_count << " speaker notes";
+        msg << ").";
+        rep.message = msg.str();
     }
     return rep;
 }

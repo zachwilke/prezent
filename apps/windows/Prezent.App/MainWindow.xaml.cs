@@ -450,7 +450,94 @@ public sealed partial class MainWindow : Window
         netPanel.Children.Add(new TextBlock { Text = "Endpoints: /stage (Confidence) • /remote (Web Control) • /v1/* (Companion / Stream Deck)", FontSize = 11 });
         pivot.Items.Add(new PivotItem { Header = "Audio & Network", Content = netPanel });
 
-        // 4. GPU & Advanced
+        // 4. MIDI & Blackmagic Design (ProPresenter-Compatible MIDI + DeckLink SDI Key&Fill + ATEM)
+        var midiCfg = _vm.GetMidiConfig();
+        var midiEnableToggle = new ToggleSwitch { Header = "Enable MIDI Engine (WinMM / loopMIDI / rtpMIDI)", IsOn = midiCfg.Enabled != 0 };
+        var midiChanBox = new ComboBox { Header = "MIDI Input Channel (0 = Omni / All)", Width = 220 };
+        midiChanBox.Items.Add("Omni (All Channels 1–16)");
+        for (int ch = 1; ch <= 16; ch++) midiChanBox.Items.Add($"Channel {ch}");
+        midiChanBox.SelectedIndex = Math.Clamp(midiCfg.InputChannel, 0, 16);
+
+        var midiOffsetBox = new ComboBox { Header = "MIDI Note Offset", Width = 220 };
+        midiOffsetBox.Items.Add("0 (ProPresenter Standard C-2)");
+        midiOffsetBox.Items.Add("+12 (Ableton C-1)");
+        midiOffsetBox.Items.Add("-12 (Octave Down)");
+        midiOffsetBox.SelectedIndex = midiCfg.NoteOffset == 12 ? 1 : (midiCfg.NoteOffset == -12 ? 2 : 0);
+
+        void ApplyMidi()
+        {
+            var c = _vm.GetMidiConfig();
+            c.Enabled = (byte)(midiEnableToggle.IsOn ? 1 : 0);
+            c.InputChannel = Math.Max(0, midiChanBox.SelectedIndex);
+            c.NoteOffset = midiOffsetBox.SelectedIndex switch { 1 => 12, 2 => -12, _ => 0 };
+            _vm.SetMidiConfig(c);
+        }
+        midiEnableToggle.Toggled += (_, _) => ApplyMidi();
+        midiChanBox.SelectionChanged += (_, _) => ApplyMidi();
+        midiOffsetBox.SelectionChanged += (_, _) => ApplyMidi();
+
+        var midiTestBtn = new Button { Content = "Send Outbound Test Cue (Ch 1 · Note 60)" };
+        midiTestBtn.Click += (_, _) => _vm.SendMidiMessage(0, 1, 60, 127);
+
+        var dlCfg = _vm.GetDeckLinkConfig();
+        var dlToggle = new ToggleSwitch
+        {
+            Header = $"Blackmagic DeckLink / UltraStudio SDI Output ({(dlCfg.RuntimeAvailable != 0 ? "Driver Detected" : "Install Desktop Video")})",
+            IsOn = dlCfg.Enabled != 0
+        };
+        var dlModeBox = new ComboBox { Header = "SDI Video Mode", Width = 220 };
+        string[] sdiModes = { "1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p30", "2160p59.94", "2160p60" };
+        foreach (var sm in sdiModes) dlModeBox.Items.Add(sm);
+        dlModeBox.SelectedIndex = Math.Max(0, Array.IndexOf(sdiModes, dlCfg.GetVideoMode()));
+
+        var dlKeyBox = new ComboBox { Header = "Alpha Keying Mode", Width = 340 };
+        dlKeyBox.Items.Add("Standard Single-Link SDI Program");
+        dlKeyBox.Items.Add("External Key + Fill (Dual-Link SDI for ATEM)");
+        dlKeyBox.Items.Add("Internal Hardware Keyer (DSK over SDI In)");
+        dlKeyBox.SelectedIndex = Math.Clamp((int)dlCfg.KeyingMode, 0, 2);
+
+        void ApplyDeckLink()
+        {
+            var c = _vm.GetDeckLinkConfig();
+            c.Enabled = (byte)(dlToggle.IsOn ? 1 : 0);
+            if (dlModeBox.SelectedIndex >= 0) c.SetVideoMode(sdiModes[dlModeBox.SelectedIndex]);
+            c.KeyingMode = (byte)Math.Clamp(dlKeyBox.SelectedIndex, 0, 2);
+            _vm.SetDeckLinkConfig(c);
+        }
+        dlToggle.Toggled += (_, _) => ApplyDeckLink();
+        dlModeBox.SelectionChanged += (_, _) => ApplyDeckLink();
+        dlKeyBox.SelectionChanged += (_, _) => ApplyDeckLink();
+
+        var atemCfg = _vm.GetAtemConfig();
+        var atemIpBox = new TextBox { Header = "Blackmagic ATEM Switcher IP (UDP 9910)", Text = atemCfg.GetIpAddress(), Width = 220 };
+        atemIpBox.TextChanged += (_, _) =>
+        {
+            var c = _vm.GetAtemConfig();
+            c.Enabled = 1;
+            c.SetIpAddress(atemIpBox.Text);
+            _vm.SetAtemConfig(c);
+        };
+        var atemCutBtn = new Button { Content = "ATEM Cut" };
+        atemCutBtn.Click += (_, _) => _vm.SendAtemCommand("cut", 0);
+        var atemDskBtn = new Button { Content = "Toggle ATEM DSK 1" };
+        atemDskBtn.Click += (_, _) => _vm.SendAtemCommand("dsk1", _vm.GetAtemConfig().Dsk1OnAir == 0 ? 1 : 0);
+        var atemBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        atemBtns.Children.Add(atemCutBtn);
+        atemBtns.Children.Add(atemDskBtn);
+
+        var devicesPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        devicesPanel.Children.Add(midiEnableToggle);
+        devicesPanel.Children.Add(midiChanBox);
+        devicesPanel.Children.Add(midiOffsetBox);
+        devicesPanel.Children.Add(midiTestBtn);
+        devicesPanel.Children.Add(dlToggle);
+        devicesPanel.Children.Add(dlModeBox);
+        devicesPanel.Children.Add(dlKeyBox);
+        devicesPanel.Children.Add(atemIpBox);
+        devicesPanel.Children.Add(atemBtns);
+        pivot.Items.Add(new PivotItem { Header = "MIDI & Blackmagic", Content = new ScrollViewer { Content = devicesPanel } });
+
+        // 5. GPU & High-Refresh Video Engine
         _vm.RefreshGpuAdapters();
         var gpuCombo = new ComboBox { Header = "Active Direct3D 11 GPU Adapter (NVIDIA / AMD / Intel)", Width = 460 };
         foreach (var adp in _vm.GpuAdapters)
@@ -469,10 +556,39 @@ public sealed partial class MainWindow : Window
             }
         };
 
+        var vcfg = _vm.GetVideoConfig();
+        var vtel = _vm.GetPlaybackTelemetry();
+        var hzCombo = new ComboBox { Header = $"Target Refresh Rate (Detected Display: {Math.Round(vtel.DisplayRefreshHz)} Hz)", Width = 340 };
+        uint[] hzOpts = { 0, 60, 120, 144, 240 };
+        hzCombo.Items.Add("Auto (Match Display 60 / 120 / 144 / 240 Hz)");
+        hzCombo.Items.Add("60 Hz (Broadcast Standard)");
+        hzCombo.Items.Add("120 Hz (High-FPS / LED Wall)");
+        hzCombo.Items.Add("144 Hz (High-Refresh Monitor)");
+        hzCombo.Items.Add("240 Hz (Ultra-Low-Latency VRR)");
+        hzCombo.SelectedIndex = Math.Max(0, Array.IndexOf(hzOpts, vcfg.TargetRefreshHz));
+
+        var hdr10Toggle = new ToggleSwitch { Header = "10-Bit HDR Video Pipeline (P010 / HEVC Main10)", IsOn = vcfg.HighQuality10Bit != 0 };
+        var vsyncToggle = new ToggleSwitch { Header = "Tear-Free VSync Lock (DXGI Flip-Discard)", IsOn = vcfg.VsyncEnabled != 0 };
+        void ApplyVideoCfg()
+        {
+            var c = _vm.GetVideoConfig();
+            c.TargetRefreshHz = hzCombo.SelectedIndex >= 0 ? hzOpts[hzCombo.SelectedIndex] : 0u;
+            c.HighQuality10Bit = (byte)(hdr10Toggle.IsOn ? 1 : 0);
+            c.VsyncEnabled = (byte)(vsyncToggle.IsOn ? 1 : 0);
+            _vm.SetVideoConfig(c);
+        }
+        hzCombo.SelectionChanged += (_, _) => ApplyVideoCfg();
+        hdr10Toggle.Toggled += (_, _) => ApplyVideoCfg();
+        vsyncToggle.Toggled += (_, _) => ApplyVideoCfg();
+
         var advPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
         advPanel.Children.Add(gpuCombo);
-        advPanel.Children.Add(new TextBlock { Text = "Prezent v1.3 • Core ABI v9 • Direct3D 11.1 HLSL Hardware Acceleration", FontSize = 11 });
-        pivot.Items.Add(new PivotItem { Header = "GPU & Advanced", Content = advPanel });
+        advPanel.Children.Add(hzCombo);
+        advPanel.Children.Add(hdr10Toggle);
+        advPanel.Children.Add(vsyncToggle);
+        advPanel.Children.Add(new TextBlock { Text = $"Live Pipeline: {vtel.GetPixelFormat()} • {vtel.GetPacerMode()} • Dropped: {vtel.DroppedFrames}", FontSize = 11 });
+        advPanel.Children.Add(new TextBlock { Text = "Prezent v1.4 • Core ABI v10 • Direct3D 11.1 + CoreMIDI/WinMM + Blackmagic DeckLink/ATEM", FontSize = 11 });
+        pivot.Items.Add(new PivotItem { Header = "GPU & Video", Content = new ScrollViewer { Content = advPanel } });
 
         var dlg = new ContentDialog
         {
@@ -554,7 +670,20 @@ public sealed partial class MainWindow : Window
         await dlg.ShowAsync();
     }
 
-    private async void OnOpenGpuSelector(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(3);
+    private async void OnOpenGpuSelector(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(4);
+
+    private async void OnImportPowerPoint(object sender, RoutedEventArgs e)
+    {
+        var picker = new Windows.Storage.Pickers.FileOpenPicker();
+        picker.FileTypeFilter.Add(".pptx");
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+        var file = await picker.PickSingleFileAsync();
+        if (file is not null)
+        {
+            _vm.ImportPowerPoint(file.Path, addToSchedule: true);
+        }
+    }
 
     private void OnToggleAudienceOutput(object sender, RoutedEventArgs e)
     {

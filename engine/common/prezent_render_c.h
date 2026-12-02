@@ -73,6 +73,43 @@ PREZENT_ENGINE_API PrezentStatus prezent_render_open_audience_output(
 PREZENT_ENGINE_API PrezentStatus prezent_render_close_audience_output(
     PrezentRenderer* renderer);
 
+typedef struct PrezentVideoPlaybackConfig {
+    uint32_t target_refresh_hz;        /* 0 = Auto (Match Display: 60/120/144/240 Hz), or explicit 60/120/144/240 */
+    uint8_t high_quality_10bit;        /* 1 = Enable 10-bit P010 HDR / Wide-Color video pipeline when supported */
+    uint8_t vsync_enabled;             /* 1 = Tear-free VSync lock; 0 = Ultra-low-latency VRR/AllowTearing */
+    uint8_t hw_video_decode;           /* 1 = Apple Media Engine / NVIDIA NVDEC / AMD VCN / Intel Quick Sync */
+    uint8_t low_latency_triple_buffer; /* 1 = 3-in-flight GPU swapchain drawables */
+} PrezentVideoPlaybackConfig;
+
+typedef struct PrezentPlaybackTelemetry {
+    double display_refresh_hz;         /* Detected monitor max refresh rate (e.g. 60, 120, 144, 240 Hz) */
+    double target_refresh_hz;          /* Effective target frame rate */
+    double measured_fps;               /* Live rolling presented FPS */
+    double video_fps;                  /* Active video asset nominal FPS */
+    uint32_t video_width;
+    uint32_t video_height;
+    uint64_t total_frames;
+    uint64_t dropped_frames;
+    uint8_t vsync_locked;
+    uint8_t is_10bit_pipeline;
+    uint8_t hw_decode_active;
+    char pixel_format[32];             /* e.g. "P010 10-bit HDR", "NV12 Zero-Copy", "HAP Q GPU", "BGRA8" */
+    char pacer_mode[48];               /* e.g. "CVDisplayLink VSync", "DXGI Flip-Discard Waitable" */
+} PrezentPlaybackTelemetry;
+
+/* High-Quality / High-Refresh-Rate Video Engine Config & Live Telemetry */
+PREZENT_ENGINE_API PrezentStatus prezent_render_set_video_config(
+    PrezentRenderer* renderer,
+    const PrezentVideoPlaybackConfig* config);
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_video_config(
+    const PrezentRenderer* renderer,
+    PrezentVideoPlaybackConfig* out_config);
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_playback_telemetry(
+    const PrezentRenderer* renderer,
+    PrezentPlaybackTelemetry* out_telemetry);
+
 /* Render one composited frame from prezent-core's current RenderSnapshot */
 PREZENT_ENGINE_API PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer);
 

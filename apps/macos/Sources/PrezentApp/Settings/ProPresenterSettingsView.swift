@@ -677,9 +677,97 @@ public struct ProPresenterSettingsView: View {
         }
     }
 
-    // MARK: - 6. Media
+    // MARK: - 6. Media (High-Refresh Video Engine + Asset Management)
     private var mediaTab: some View {
         VStack(alignment: .leading, spacing: 14) {
+            settingsCard("High-Refresh-Rate GPU Video Playback (60 / 120 / 144 / 240 Hz)", icon: "gauge.with.dots.needle.67percent") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Display Refresh")
+                            .font(.system(size: 10))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                        Text("\(Int(round(store.playbackTelemetry.displayRefreshHz))) Hz")
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                    }
+                    Divider().frame(height: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Live FPS")
+                            .font(.system(size: 10))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                        Text(String(format: "%.1f fps", store.playbackTelemetry.measuredFps))
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                    }
+                    Divider().frame(height: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dropped")
+                            .font(.system(size: 10))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                        Text("\(store.playbackTelemetry.droppedFrames)")
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(store.playbackTelemetry.droppedFrames == 0 ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    }
+                    Divider().frame(height: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Color / Decode Pipeline")
+                            .font(.system(size: 10))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                        Text("\(store.playbackTelemetry.pixelFormat) · \(store.playbackTelemetry.pacerMode)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(8)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                .cornerRadius(6)
+
+                HStack {
+                    Text("Target Output Refresh Rate")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { store.videoConfig.targetRefreshHz },
+                        set: { val in
+                            var c = store.videoConfig
+                            c.targetRefreshHz = val
+                            store.updateVideoConfig(c)
+                        }
+                    )) {
+                        Text("Auto (Match Display · \(Int(round(store.playbackTelemetry.displayRefreshHz))) Hz)").tag(0)
+                        Text("60 Hz (Broadcast Standard)").tag(60)
+                        Text("120 Hz (ProMotion / High-FPS LED)").tag(120)
+                        Text("144 Hz (High-Refresh Monitor)").tag(144)
+                        Text("240 Hz (Ultra-Low-Latency)").tag(240)
+                    }
+                    .labelsHidden()
+                    .frame(width: 245)
+                }
+
+                Toggle("10-Bit HDR / Wide-Color Video Pipeline (P010 / ProRes / HEVC Main10)", isOn: Binding(
+                    get: { store.videoConfig.highQuality10Bit },
+                    set: { val in var c = store.videoConfig; c.highQuality10Bit = val; store.updateVideoConfig(c) }
+                ))
+                .toggleStyle(.switch)
+                .font(.system(size: 12))
+
+                Toggle("Tear-Free VSync Lock (CVDisplayLink + Triple-Buffered Swapchain)", isOn: Binding(
+                    get: { store.videoConfig.vsyncEnabled },
+                    set: { val in var c = store.videoConfig; c.vsyncEnabled = val; store.updateVideoConfig(c) }
+                ))
+                .toggleStyle(.switch)
+                .font(.system(size: 12))
+
+                Toggle("Hardware Zero-Copy Video Decode (Apple Media Engine / NVDEC / VCN / Quick Sync)", isOn: Binding(
+                    get: { store.videoConfig.hwVideoDecode },
+                    set: { val in var c = store.videoConfig; c.hwVideoDecode = val; store.updateVideoConfig(c) }
+                ))
+                .toggleStyle(.switch)
+                .font(.system(size: 12))
+            }
+
             settingsCard("Media Management", icon: "film.stack") {
                 Toggle("Manage Media Automatically (copy imported files into Prezent workspace)", isOn: $store.manageMediaAutomatically)
                     .toggleStyle(.switch)
@@ -834,9 +922,295 @@ public struct ProPresenterSettingsView: View {
         }
     }
 
-    // MARK: - 9. Devices (OSC / Art-Net DMX / MIDI / RossTalk / Timecode)
+    // MARK: - 9. Devices (ProPresenter MIDI, Blackmagic DeckLink Key+Fill & ATEM, OSC, Art-Net DMX)
     private var devicesTab: some View {
         VStack(alignment: .leading, spacing: 14) {
+            // 1. ProPresenter-Exact MIDI Engine (CoreMIDI Virtual + Hardware + Network RTP-MIDI)
+            settingsCard("MIDI — Ableton Live / MultiTracks / Lighting Control", icon: "pianokeys.inverse") {
+                HStack(spacing: 10) {
+                    Toggle("Enable MIDI Engine (CoreMIDI)", isOn: Binding(
+                        get: { store.midiConfig.enabled },
+                        set: { val in var c = store.midiConfig; c.enabled = val; store.updateMidiConfig(c) }
+                    ))
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12, weight: .semibold))
+
+                    Spacer()
+
+                    protocolBadge(
+                        "Virtual Ports",
+                        status: store.midiConfig.osBackendActive ? "Prezent MIDI In / Out" : "Offline",
+                        ready: store.midiConfig.osBackendActive
+                    )
+                    BoothIconButton(systemImage: "arrow.clockwise", tooltip: "Refresh MIDI Ports") {
+                        store.refreshMidi()
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Text("Channel").font(.system(size: 11.5)).foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        Picker("", selection: Binding(
+                            get: { store.midiConfig.inputChannel },
+                            set: { val in var c = store.midiConfig; c.inputChannel = val; store.updateMidiConfig(c) }
+                        )) {
+                            Text("Omni (All)").tag(0)
+                            ForEach(1...16, id: \.self) { ch in
+                                Text("Ch \(ch)").tag(ch)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 96)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("Note Offset").font(.system(size: 11.5)).foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        Picker("", selection: Binding(
+                            get: { store.midiConfig.noteOffset },
+                            set: { val in var c = store.midiConfig; c.noteOffset = val; store.updateMidiConfig(c) }
+                        )) {
+                            Text("0 (ProPresenter C-2)").tag(0)
+                            Text("+12 (Ableton C-1)").tag(12)
+                            Text("-12 (Octave Down)").tag(-12)
+                        }
+                        .labelsHidden()
+                        .frame(width: 165)
+                    }
+
+                    Spacer()
+
+                    BoothIconButton(systemImage: "paperplane.fill", label: "Send Cue", tooltip: "Send Outbound MIDI Note On (Ch 1 · Note 60 · Vel 127)", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
+                        store.sendMidiTestCue(kind: 0, channel: 1, data1: 60, data2: 127)
+                    }
+                    BoothIconButton(systemImage: "arrow.counterclockwise", tooltip: "Reset ProPresenter Standard MIDI Map") {
+                        store.resetMidiDefaults()
+                    }
+                }
+
+                if !store.midiDevices.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Active MIDI Ports (\(store.midiDevices.count))")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        ForEach(store.midiDevices.prefix(6)) { dev in
+                            HStack(spacing: 6) {
+                                Image(systemName: dev.isInput ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(dev.isInput ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                                Text(dev.name)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(dev.isVirtual ? "Virtual" : (dev.isConnected ? "Connected" : "Available"))
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                    .cornerRadius(6)
+                }
+
+                // ProPresenter Standard MIDI Map + 1-Click MIDI Learn
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("ProPresenter Standard MIDI Map (Velocity = Slide / Macro / Look #)")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        Spacer()
+                        if !store.armedMidiLearnAction.isEmpty {
+                            Text("Listening for MIDI note -> \(store.armedMidiLearnAction)…")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        }
+                    }
+                    ScrollView {
+                        VStack(spacing: 3) {
+                            ForEach(store.midiMappings) { m in
+                                let learning = store.armedMidiLearnAction == m.actionId
+                                HStack(spacing: 8) {
+                                    Text("Note \(m.noteOrCC)")
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                                        .frame(width: 62, alignment: .leading)
+                                    Text(m.label)
+                                        .font(.system(size: 11))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Button(learning ? "Listening…" : "Learn") {
+                                        store.armMidiLearn(actionId: learning ? "" : m.actionId)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
+                                .cornerRadius(4)
+                            }
+                        }
+                    }
+                    .frame(height: 120)
+                }
+                .padding(8)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                .cornerRadius(6)
+
+                // Real-Time MIDI Monitor
+                if !store.midiLog.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Live MIDI Monitor")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        ForEach(store.midiLog.prefix(5)) { ev in
+                            HStack(spacing: 8) {
+                                Text(ev.isOutbound ? "OUT" : "IN")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(ev.isOutbound ? BrandTokens.BrandAccents.prismCoral.swiftUIColor : BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                                    .frame(width: 28, alignment: .leading)
+                                Text("Ch \(ev.channel) · D1:\(ev.data1) · D2:\(ev.data2)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                Spacer()
+                                Text(ev.resolvedAction)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                    .cornerRadius(6)
+                }
+            }
+
+            // 2. Blackmagic Design DeckLink / UltraStudio SDI (Key & Fill / Internal Keyer) & ATEM Switcher
+            settingsCard("Blackmagic Design — DeckLink / UltraStudio SDI & ATEM", icon: "tv.and.mediabox") {
+                HStack(spacing: 10) {
+                    Toggle("Enable Blackmagic SDI Output", isOn: Binding(
+                        get: { store.deckLinkConfig.enabled },
+                        set: { val in var c = store.deckLinkConfig; c.enabled = val; store.updateDeckLinkConfig(c) }
+                    ))
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12, weight: .semibold))
+
+                    Spacer()
+
+                    protocolBadge(
+                        "Desktop Video",
+                        status: store.deckLinkConfig.runtimeAvailable
+                            ? "\(store.deckLinkDevices.count) Card(s) Ready"
+                            : "Install Blackmagic Driver",
+                        ready: store.deckLinkConfig.runtimeAvailable
+                    )
+                    BoothIconButton(systemImage: "arrow.clockwise", tooltip: "Re-scan DeckLink / UltraStudio Hardware") {
+                        store.refreshBlackmagic()
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Text("SDI Video Mode").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { store.deckLinkConfig.videoMode },
+                        set: { val in var c = store.deckLinkConfig; c.videoMode = val; store.updateDeckLinkConfig(c) }
+                    )) {
+                        ForEach(["1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p29.97", "2160p30", "2160p59.94", "2160p60"], id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+
+                    Spacer()
+
+                    Text("Color").font(.system(size: 11.5))
+                    Picker("", selection: Binding(
+                        get: { store.deckLinkConfig.pixelFormat },
+                        set: { val in var c = store.deckLinkConfig; c.pixelFormat = val; store.updateDeckLinkConfig(c) }
+                    )) {
+                        Text("8-bit BGRA (Alpha)").tag(0)
+                        Text("10-bit YUV (v210)").tag(1)
+                        Text("10-bit RGB (r210)").tag(2)
+                    }
+                    .labelsHidden()
+                    .frame(width: 155)
+                }
+
+                HStack(spacing: 10) {
+                    Text("Alpha Keying").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { store.deckLinkConfig.keyingMode },
+                        set: { val in var c = store.deckLinkConfig; c.keyingMode = val; store.updateDeckLinkConfig(c) }
+                    )) {
+                        Text("Standard Single-Link SDI Program").tag(0)
+                        Text("External Key + Fill (Dual-Link SDI for ATEM)").tag(1)
+                        Text("Internal Hardware Keyer (DSK over SDI In)").tag(2)
+                    }
+                    .labelsHidden()
+                }
+
+                HStack(spacing: 14) {
+                    Toggle("Premultiplied Alpha", isOn: Binding(
+                        get: { store.deckLinkConfig.premultipliedAlpha },
+                        set: { val in var c = store.deckLinkConfig; c.premultipliedAlpha = val; store.updateDeckLinkConfig(c) }
+                    ))
+                    .toggleStyle(.switch)
+                    .font(.system(size: 11.5))
+
+                    Toggle("Genlock / Reference Sync", isOn: Binding(
+                        get: { store.deckLinkConfig.referenceSyncEnabled },
+                        set: { val in var c = store.deckLinkConfig; c.referenceSyncEnabled = val; store.updateDeckLinkConfig(c) }
+                    ))
+                    .toggleStyle(.switch)
+                    .font(.system(size: 11.5))
+
+                    Spacer()
+                    if store.deckLinkConfig.framesSubmitted > 0 {
+                        Text("SDI Frames: \(store.deckLinkConfig.framesSubmitted)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                    }
+                }
+
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
+
+                // Blackmagic ATEM Switcher Direct Control
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("ATEM Switcher IP")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        TextField("192.168.10.240", text: Binding(
+                            get: { store.atemConfig.ipAddress },
+                            set: { val in var c = store.atemConfig; c.ipAddress = val; c.enabled = true; store.updateAtemConfig(c) }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 145)
+
+                        Spacer()
+                        BoothIconButton(systemImage: "scissors", label: "Cut", tooltip: "Send ATEM M/E 1 Cut") {
+                            store.sendAtemCommand("cut", param: 0)
+                        }
+                        BoothIconButton(systemImage: "arrow.left.arrow.right", label: "Auto", tooltip: "Send ATEM M/E 1 Auto Transition") {
+                            store.sendAtemCommand("auto", param: 0)
+                        }
+                        BoothIconButton(
+                            systemImage: "rectangle.stack.fill",
+                            label: "DSK 1",
+                            tooltip: "Toggle ATEM Downstream Keyer 1 (Key+Fill Lower-Thirds)",
+                            tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                            isActive: store.atemConfig.dsk1OnAir
+                        ) {
+                            store.sendAtemCommand("dsk1", param: store.atemConfig.dsk1OnAir ? 0 : 1)
+                        }
+                    }
+
+                    Text("ATEM Status: \(store.atemConfig.lastStatus) · Commands Sent: \(store.atemConfig.commandsSent)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                }
+            }
+
             settingsCard("OSC (Open Sound Control)", icon: "waveform.path.ecg") {
                 HStack(spacing: 8) {
                     TextField("IPv4 Host", text: $store.oscTargetHost)
@@ -869,8 +1243,8 @@ public struct ProPresenterSettingsView: View {
             settingsCard("External Protocol Bridges", icon: "cable.connector") {
                 HStack(spacing: 12) {
                     protocolBadge("Stream Deck / Companion", status: store.stageServerRunning ? "Active /v1/*" : "Enable LAN", ready: store.stageServerRunning)
-                    protocolBadge("MIDI / RossTalk", status: "Ready", ready: true)
-                    protocolBadge("LTC Timecode", status: "Standby", ready: false)
+                    protocolBadge("CoreMIDI / RTP-MIDI", status: store.midiConfig.osBackendActive ? "Active" : "Standby", ready: store.midiConfig.osBackendActive)
+                    protocolBadge("Blackmagic DeckLink", status: store.deckLinkConfig.runtimeAvailable ? "Detected" : "Driver Ready", ready: store.deckLinkConfig.runtimeAvailable)
                 }
             }
         }

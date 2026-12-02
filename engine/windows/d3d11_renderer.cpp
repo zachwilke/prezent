@@ -494,9 +494,10 @@ struct D3D11VideoSurface {
 
         if (FAILED(device->CreateTexture2D(&desc, nullptr, &gpu_tex))) return false;
 
-        if (fmt == DXGI_FORMAT_NV12) {
+        if (fmt == DXGI_FORMAT_NV12 || fmt == DXGI_FORMAT_P010) {
+            const bool is_10bit = (fmt == DXGI_FORMAT_P010);
             D3D11_SHADER_RESOURCE_VIEW_DESC y_desc{};
-            y_desc.Format = DXGI_FORMAT_R8_UNORM;
+            y_desc.Format = is_10bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
             y_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             y_desc.Texture2D.MipLevels = 1;
             if (FAILED(device->CreateShaderResourceView(gpu_tex.Get(), &y_desc, &y_or_bgra_srv))) {
@@ -504,7 +505,7 @@ struct D3D11VideoSurface {
                 return false;
             }
             D3D11_SHADER_RESOURCE_VIEW_DESC uv_desc{};
-            uv_desc.Format = DXGI_FORMAT_R8G8_UNORM;
+            uv_desc.Format = is_10bit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
             uv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             uv_desc.Texture2D.MipLevels = 1;
             if (FAILED(device->CreateShaderResourceView(gpu_tex.Get(), &uv_desc, &uv_srv))) {
@@ -546,7 +547,10 @@ struct D3D11VideoSurface {
                 SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres))) {
                 D3D11_TEXTURE2D_DESC src_desc{};
                 src_tex->GetDesc(&src_desc);
-                const DXGI_FORMAT target_fmt = (src_desc.Format == DXGI_FORMAT_NV12) ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
+                const DXGI_FORMAT target_fmt =
+                    (src_desc.Format == DXGI_FORMAT_P010) ? DXGI_FORMAT_P010 :
+                    (src_desc.Format == DXGI_FORMAT_NV12) ? DXGI_FORMAT_NV12 :
+                    DXGI_FORMAT_B8G8R8A8_UNORM;
                 if (ensure_allocated(device, src_desc.Width, src_desc.Height, target_fmt)) {
                     ctx->CopySubresourceRegion(gpu_tex.Get(), 0, 0, 0, 0, src_tex.Get(), subres, nullptr);
                     has_frame = true;
@@ -584,8 +588,17 @@ struct MediaFoundationVideoPlayer {
     UINT reset_token = 0;
     uint32_t video_w = 0;
     uint32_t video_h = 0;
+    double video_fps = 0.0;
     bool using_nv12 = false;
+    bool using_p010 = false;
     bool mf_started = false;
+    bool pts_clock_started = false;
+    std::chrono::steady_clock::time_point playback_start{};
+    LONGLONG first_sample_pts_100ns = 0;
+    LONGLONG last_presented_pts_100ns = 0;
+    LONGLONG frame_duration_100ns = 166667; // default 60fps
+    uint64_t dropped_video_frames = 0;
+    std::string active_path;
 
     bool init(ID3D11Device* device) {
         if (!mf_started) {
@@ -604,19 +617,25 @@ struct MediaFoundationVideoPlayer {
         surface.reset();
         video_w = 0;
         video_h = 0;
+        video_fps = 0.0;
         using_nv12 = false;
+        using_p010 = false;
+        pts_clock_started = false;
+        first_sample_pts_100ns = 0;
+        last_presented_pts_100ns = 0;
+        active_path.clear();
     }
 
-    bool load_looping_video(const std::string& path) {
+    bool load_looping_video(const std::string& path, bool prefer_10bit = true, bool hw_decode = true) {
         stop();
         const std::wstring wpath = utf8_to_wide(path.c_str());
         if (wpath.empty()) return false;
 
         ComPtr<IMFAttributes> attrs;
         if (FAILED(MFCreateAttributes(&attrs, 4))) return false;
-        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw_decode ? TRUE : FALSE);
         attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-        if (dxgi_manager) {
+        if (hw_decode && dxgi_manager) {
             attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgi_manager.Get());
         }
 
@@ -624,13 +643,33 @@ struct MediaFoundationVideoPlayer {
             return false;
         }
 
-        // Prefer native hardware NV12 (fastest zero-copy path on NVIDIA NVDEC, AMD VCN, Intel Quick Sync)
-        ComPtr<IMFMediaType> nv12_type;
-        if (SUCCEEDED(MFCreateMediaType(&nv12_type))) {
-            nv12_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            nv12_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-            if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, nv12_type.Get()))) {
-                using_nv12 = true;
+        // Prefer 10-bit P010 for 10-bit HDR sources when enabled, then hardware NV12, then RGB32
+        if (prefer_10bit) {
+            ComPtr<IMFMediaType> native_type;
+            if (SUCCEEDED(reader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &native_type))) {
+                GUID nsub{};
+                if (SUCCEEDED(native_type->GetGUID(MF_MT_SUBTYPE, &nsub)) &&
+                    (nsub == MFVideoFormat_HEVC || nsub == MFVideoFormat_P010)) {
+                    ComPtr<IMFMediaType> p010_type;
+                    if (SUCCEEDED(MFCreateMediaType(&p010_type))) {
+                        p010_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                        p010_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_P010);
+                        if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, p010_type.Get()))) {
+                            using_p010 = true;
+                            using_nv12 = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!using_nv12) {
+            ComPtr<IMFMediaType> nv12_type;
+            if (SUCCEEDED(MFCreateMediaType(&nv12_type))) {
+                nv12_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                nv12_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, nv12_type.Get()))) {
+                    using_nv12 = true;
+                }
             }
         }
         if (!using_nv12) {
@@ -649,33 +688,79 @@ struct MediaFoundationVideoPlayer {
                 video_w = w;
                 video_h = h;
             }
+            UINT32 fps_n = 60, fps_d = 1;
+            if (SUCCEEDED(MFGetAttributeRatio(actual.Get(), MF_MT_FRAME_RATE, &fps_n, &fps_d)) && fps_n > 0 && fps_d > 0) {
+                video_fps = static_cast<double>(fps_n) / static_cast<double>(fps_d);
+                frame_duration_100ns = std::max<LONGLONG>(41666, static_cast<LONGLONG>(10000000.0 / video_fps));
+            } else {
+                video_fps = 60.0;
+                frame_duration_100ns = 166667;
+            }
             GUID sub{};
             if (SUCCEEDED(actual->GetGUID(MF_MT_SUBTYPE, &sub))) {
-                using_nv12 = (sub == MFVideoFormat_NV12);
+                using_p010 = (sub == MFVideoFormat_P010);
+                using_nv12 = (sub == MFVideoFormat_NV12 || using_p010);
             }
         }
+        active_path = path;
         return video_w > 0 && video_h > 0;
     }
 
+    // Wall-clock PTS-synced video reader: plays 24/30/60/120fps videos at exact 1.0x speed
+    // even when the display & GPU transitions run at 120 Hz, 144 Hz, or 240 Hz!
     bool read_next_frame(ID3D11Device* device, ID3D11DeviceContext* ctx) {
         if (!reader || video_w == 0 || video_h == 0) return false;
-        DWORD flags = 0;
-        LONGLONG ts = 0;
-        ComPtr<IMFSample> sample;
-        HRESULT hr = reader->ReadSample(
-            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-            0, nullptr, &flags, &ts, &sample);
 
-        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-            PROPVARIANT zero{};
-            zero.vt = VT_I8;
-            zero.hVal.QuadPart = 0;
-            reader->SetCurrentPosition(GUID_NULL, zero);
-            PropVariantClear(&zero);
-            return surface.has_frame;
+        const auto now = std::chrono::steady_clock::now();
+        if (pts_clock_started && surface.has_frame) {
+            const LONGLONG elapsed_100ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - playback_start).count() / 100;
+            const LONGLONG next_due_pts = (last_presented_pts_100ns - first_sample_pts_100ns) + frame_duration_100ns;
+            if (elapsed_100ns + (frame_duration_100ns / 8) < next_due_pts) {
+                // Display is refreshing faster than the video cadence (e.g. 144Hz/240Hz display, 60fps video) — hold crisp frame!
+                return true;
+            }
         }
-        if (!sample) return surface.has_frame;
-        return surface.update_from_mf_sample(device, ctx, sample.Get(), video_w, video_h, using_nv12);
+
+        for (int tries = 0; tries < 4; ++tries) {
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            ComPtr<IMFSample> sample;
+            HRESULT hr = reader->ReadSample(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                0, nullptr, &flags, &ts, &sample);
+
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                PROPVARIANT zero{};
+                zero.vt = VT_I8;
+                zero.hVal.QuadPart = 0;
+                reader->SetCurrentPosition(GUID_NULL, zero);
+                PropVariantClear(&zero);
+                pts_clock_started = false;
+                return surface.has_frame;
+            }
+            if (!sample) return surface.has_frame;
+
+            if (!pts_clock_started) {
+                pts_clock_started = true;
+                playback_start = now;
+                first_sample_pts_100ns = ts;
+            }
+
+            const LONGLONG elapsed_100ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - playback_start).count() / 100;
+            const LONGLONG sample_rel_100ns = ts - first_sample_pts_100ns;
+
+            // Catch up cleanly if we fell behind by >2 frames during a system spike
+            if (tries < 3 && sample_rel_100ns + (frame_duration_100ns * 2) < elapsed_100ns) {
+                ++dropped_video_frames;
+                continue;
+            }
+
+            last_presented_pts_100ns = ts;
+            return surface.update_from_mf_sample(device, ctx, sample.Get(), video_w, video_h, using_nv12);
+        }
+        return surface.has_frame;
     }
 
     ~MediaFoundationVideoPlayer() {
@@ -922,6 +1007,46 @@ struct PrezentRenderer {
     uint32_t slide_w = 1920;
     uint32_t slide_h = 1080;
 
+    // High-Refresh-Rate Video Config & Live Telemetry
+    PrezentVideoPlaybackConfig video_config{0, 1, 1, 1, 1};
+    double display_refresh_hz = 60.0;
+    double measured_fps = 60.0;
+    uint64_t total_frames = 0;
+    uint64_t dropped_frames = 0;
+    uint64_t fps_window_frames = 0;
+    std::chrono::steady_clock::time_point fps_window_start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_frame_time{};
+
+    static double detect_windows_refresh_hz() {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 480) {
+            return static_cast<double>(dm.dmDisplayFrequency);
+        }
+        return 60.0;
+    }
+
+    void record_frame_presented() {
+        const auto now = std::chrono::steady_clock::now();
+        if (total_frames > 0) {
+            const double dt = std::chrono::duration<double>(now - last_frame_time).count();
+            const double target_hz = video_config.target_refresh_hz > 0
+                ? static_cast<double>(video_config.target_refresh_hz)
+                : display_refresh_hz;
+            const double budget = 1.0 / std::max(24.0, target_hz);
+            if (dt > budget * 1.85 && dt < 0.5) ++dropped_frames;
+        }
+        last_frame_time = now;
+        ++total_frames;
+        ++fps_window_frames;
+        const double win_sec = std::chrono::duration<double>(now - fps_window_start).count();
+        if (win_sec >= 0.5) {
+            measured_fps = static_cast<double>(fps_window_frames) / win_sec;
+            fps_window_frames = 0;
+            fps_window_start = now;
+        }
+    }
+
     bool compile_hlsl_pipelines() {
         auto compile = [](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) -> bool {
             ComPtr<ID3DBlob> err;
@@ -1109,6 +1234,7 @@ struct PrezentRenderer {
 
         if (!compile_hlsl_pipelines()) return false;
         video_player.init(device.Get());
+        display_refresh_hz = detect_windows_refresh_hz();
 
         // Allocate DXGI shared texture for Spout2 zero-copy inter-app video sharing
         D3D11_TEXTURE2D_DESC shared_desc{};
@@ -1209,7 +1335,7 @@ struct PrezentRenderer {
                     }
                 }
             } else if (!path.empty() && has_ext(path, {".mp4", ".mov", ".m4v", ".wmv"})) {
-                video_player.load_looping_video(path);
+                video_player.load_looping_video(path, video_config.high_quality_10bit != 0, video_config.hw_video_decode != 0);
             } else if (!path.empty() && has_ext(path, {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff"})) {
                 load_still_image_to_d3d11(device.Get(), path, still_bg_texture, still_bg_srv);
             }
@@ -1262,7 +1388,9 @@ struct PrezentRenderer {
             camera_input.read_frame(device.Get(), context.Get());
         }
 
-        if (bstatus.ndi_sender_active && ndi_pushed_revision != snap.frame_revision) {
+        PrezentDeckLinkConfig dl_cfg{};
+        const bool dl_active = (prezent_decklink_get_config(core, &dl_cfg) == PREZENT_OK && dl_cfg.enabled != 0);
+        if ((bstatus.ndi_sender_active || dl_active) && ndi_pushed_revision != snap.frame_revision) {
             PrezentRenderSnapshot stream_snap{};
             if (prezent_get_screen_render_snapshot(core, "screen_livestream", &stream_snap) == PREZENT_OK &&
                 prezent_has_deterministic_text_engine(core)) {
@@ -1272,7 +1400,12 @@ struct PrezentRenderer {
                 if (prezent_render_styled_overlay_bitmap(
                         core, &stream_snap, kNdiW, kNdiH,
                         ndi_stream_rgba.data(), ndi_stream_rgba.size()) == PREZENT_OK) {
-                    prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                    if (bstatus.ndi_sender_active) {
+                        prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                    }
+                    if (dl_active) {
+                        prezent_decklink_submit_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                    }
                     ndi_pushed_revision = snap.frame_revision;
                 }
             }
@@ -1429,7 +1562,9 @@ struct PrezentRenderer {
             context->CopyResource(spout_shared_texture.Get(), target.back_buffer.Get());
         }
 
-        HRESULT hr = target.swap_chain->Present(1, 0);
+        const UINT sync_interval = video_config.vsync_enabled ? 1u : 0u;
+        const UINT present_flags = (!video_config.vsync_enabled && tearing_supported) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+        HRESULT hr = target.swap_chain->Present(sync_interval, present_flags);
         // Automatic Sunday-morning TDR recovery if NVIDIA/AMD/Intel GPU driver resets mid-service!
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             init_d3d11(active_adapter_index);
@@ -1545,6 +1680,60 @@ PrezentStatus prezent_render_close_audience_output(PrezentRenderer* renderer) {
     return PREZENT_OK;
 }
 
+PrezentStatus prezent_render_set_video_config(
+    PrezentRenderer* renderer,
+    const PrezentVideoPlaybackConfig* config) {
+    if (!renderer || !config) return PREZENT_ERR_INVALID_ARG;
+    PrezentVideoPlaybackConfig clean = *config;
+    if (clean.target_refresh_hz > 0) {
+        clean.target_refresh_hz = std::clamp<uint32_t>(clean.target_refresh_hz, 24, 240);
+    }
+    renderer->video_config = clean;
+    renderer->display_refresh_hz = PrezentRenderer::detect_windows_refresh_hz();
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_render_get_video_config(
+    const PrezentRenderer* renderer,
+    PrezentVideoPlaybackConfig* out_config) {
+    if (!renderer || !out_config) return PREZENT_ERR_INVALID_ARG;
+    *out_config = renderer->video_config;
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_render_get_playback_telemetry(
+    const PrezentRenderer* renderer,
+    PrezentPlaybackTelemetry* out_telemetry) {
+    if (!renderer || !out_telemetry) return PREZENT_ERR_INVALID_ARG;
+    PrezentPlaybackTelemetry t{};
+    t.display_refresh_hz = renderer->display_refresh_hz;
+    t.target_refresh_hz = renderer->video_config.target_refresh_hz > 0
+        ? static_cast<double>(renderer->video_config.target_refresh_hz)
+        : renderer->display_refresh_hz;
+    t.measured_fps = renderer->measured_fps;
+    t.video_fps = renderer->video_player.video_fps;
+    t.video_width = renderer->video_player.video_width;
+    t.video_height = renderer->video_player.video_height;
+    t.total_frames = renderer->total_frames;
+    t.dropped_frames = renderer->dropped_frames + renderer->video_player.dropped_video_frames;
+    t.vsync_locked = renderer->video_config.vsync_enabled ? 1 : 0;
+    t.is_10bit_pipeline = (renderer->video_config.high_quality_10bit && renderer->video_player.using_p010) ? 1 : 0;
+    t.hw_decode_active = (renderer->video_config.hw_video_decode && renderer->active_gpu.supports_hw_video_decode) ? 1 : 0;
+    const char* pix = "BGRA8";
+    if (renderer->hap_srv && renderer->hap_is_ycocg) {
+        pix = "HAP Q GPU";
+    } else if (renderer->video_player.using_p010) {
+        pix = "P010 10-bit HDR";
+    } else if (!renderer->video_player.active_path.empty() && renderer->video_player.using_nv12) {
+        pix = "NV12 Zero-Copy";
+    }
+    write_cstr(t.pixel_format, sizeof(t.pixel_format), pix);
+    write_cstr(t.pacer_mode, sizeof(t.pacer_mode),
+               renderer->video_config.vsync_enabled ? "DXGI Flip-Discard VSync" : "DXGI Flip-Discard VRR/Tearing");
+    *out_telemetry = t;
+    return PREZENT_OK;
+}
+
 PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
     if (!renderer || !renderer->core) return PREZENT_ERR_INVALID_ARG;
     PrezentRenderSnapshot snap{};
@@ -1568,6 +1757,7 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
 
     renderer->render_target(renderer->preview, snap, alpha_t, !renderer->audience.swap_chain);
     renderer->render_target(renderer->audience, snap, alpha_t, true);
+    renderer->record_frame_presented();
     return PREZENT_OK;
 }
 

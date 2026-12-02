@@ -552,6 +552,152 @@ public unsafe struct PrezentRenderSnapshot
     public string GetPreviewSlideText() { fixed (byte* p = PreviewSlideText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentVideoPlaybackConfig
+{
+    public uint TargetRefreshHz;
+    public byte HighQuality10Bit;
+    public byte VsyncEnabled;
+    public byte HwVideoDecode;
+    public byte LowLatencyTripleBuffer;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentPlaybackTelemetry
+{
+    public double DisplayRefreshHz;
+    public double TargetRefreshHz;
+    public double MeasuredFps;
+    public double VideoFps;
+    public uint VideoWidth;
+    public uint VideoHeight;
+    public ulong TotalFrames;
+    public ulong DroppedFrames;
+    public byte VsyncLocked;
+    public byte Is10BitPipeline;
+    public byte HwDecodeActive;
+    public fixed byte PixelFormat[32];
+    public fixed byte PacerMode[48];
+
+    public string GetPixelFormat() { fixed (byte* p = PixelFormat) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetPacerMode() { fixed (byte* p = PacerMode) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct PrezentMidiConfig
+{
+    public byte Enabled;
+    public byte AutoReconnect;
+    public byte OsBackendActive;
+    public int InputChannel;
+    public int NoteOffset;
+    public int InputDeviceIndex;
+    public int OutputDeviceIndex;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentMidiDeviceInfo
+{
+    public int Index;
+    public byte IsInput;
+    public byte IsVirtual;
+    public byte IsConnected;
+    public fixed byte Name[128];
+
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentMidiMappingInfo
+{
+    public int NoteOrCC;
+    public byte MessageKind;
+    public fixed byte ActionId[64];
+    public fixed byte Label[128];
+
+    public string GetActionId() { fixed (byte* p = ActionId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLabel() { fixed (byte* p = Label) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentMidiLogItem
+{
+    public ulong Sequence;
+    public byte IsOutbound;
+    public byte Channel;
+    public byte MessageKind;
+    public byte Data1;
+    public byte Data2;
+    public fixed byte ResolvedAction[96];
+
+    public string GetResolvedAction() { fixed (byte* p = ResolvedAction) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentDeckLinkDeviceInfo
+{
+    public int DeviceIndex;
+    public byte SupportsOutput;
+    public byte SupportsInput;
+    public byte SupportsExternalKeying;
+    public byte SupportsInternalKeying;
+    public byte IsActiveOutput;
+    public fixed byte ModelName[128];
+    public fixed byte DisplayName[128];
+
+    public string GetModelName() { fixed (byte* p = ModelName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetDisplayName() { fixed (byte* p = DisplayName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentDeckLinkConfig
+{
+    public byte Enabled;
+    public byte RuntimeAvailable;
+    public int OutputDeviceIndex;
+    public int InputDeviceIndex;
+    public byte PixelFormat;
+    public byte KeyingMode;
+    public byte KeyLevel;
+    public byte PremultipliedAlpha;
+    public byte ReferenceSyncEnabled;
+    public ulong FramesSubmitted;
+    public fixed byte VideoMode[32];
+    public fixed byte LibraryPath[256];
+
+    public string GetVideoMode() { fixed (byte* p = VideoMode) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLibraryPath() { fixed (byte* p = LibraryPath) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public void SetVideoMode(string mode)
+    {
+        var bytes = Encoding.UTF8.GetBytes(mode ?? "1080p59.94");
+        int n = Math.Min(bytes.Length, 31);
+        for (int i = 0; i < 32; i++) VideoMode[i] = i < n ? bytes[i] : (byte)0;
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentAtemConfig
+{
+    public byte Enabled;
+    public ushort Port;
+    public int LastProgramInput;
+    public int LastPreviewInput;
+    public byte Dsk1OnAir;
+    public byte Dsk2OnAir;
+    public ulong CommandsSent;
+    public fixed byte IpAddress[64];
+    public fixed byte LastStatus[128];
+
+    public string GetIpAddress() { fixed (byte* p = IpAddress) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLastStatus() { fixed (byte* p = LastStatus) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public void SetIpAddress(string ip)
+    {
+        var bytes = Encoding.UTF8.GetBytes(ip ?? "192.168.10.240");
+        int n = Math.Min(bytes.Length, 63);
+        for (int i = 0; i < 64; i++) IpAddress[i] = i < n ? bytes[i] : (byte)0;
+    }
+}
+
 public static partial class PrezentNative
 {
     private const string CoreLib = "prezent_core";
@@ -923,6 +1069,76 @@ public static partial class PrezentNative
 
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_present_frame")]
     public static partial PrezentStatus RenderPresentFrame(nint renderer);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_set_video_config")]
+    public static partial PrezentStatus RenderSetVideoConfig(nint renderer, in PrezentVideoPlaybackConfig config);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_video_config")]
+    public static partial PrezentStatus RenderGetVideoConfig(nint renderer, out PrezentVideoPlaybackConfig outConfig);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_playback_telemetry")]
+    public static partial PrezentStatus RenderGetPlaybackTelemetry(nint renderer, out PrezentPlaybackTelemetry outTelemetry);
+
+    // ABI v10: Per-slide media/notes, ProPresenter MIDI Engine & Blackmagic DeckLink / ATEM
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_item_slide_media_and_notes", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus GetItemSlideMediaAndNotes(
+        nint engine, string itemId, int slideIndex, byte* outMedia, nuint mediaCap, byte* outNotes, nuint notesCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_list_devices")]
+    public static unsafe partial int MidiListDevices(nint engine, PrezentMidiDeviceInfo* outDevices, int maxDevices);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_get_config")]
+    public static partial PrezentStatus MidiGetConfig(nint engine, out PrezentMidiConfig outConfig);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_set_config")]
+    public static partial PrezentStatus MidiSetConfig(nint engine, in PrezentMidiConfig config);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_list_mappings")]
+    public static unsafe partial int MidiListMappings(nint engine, PrezentMidiMappingInfo* outMappings, int maxMappings);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_reset_default_map")]
+    public static partial PrezentStatus MidiResetDefaultMap(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_arm_learn", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus MidiArmLearn(nint engine, string actionId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_get_armed_learn")]
+    public static unsafe partial PrezentStatus MidiGetArmedLearn(nint engine, byte* outActionId, nuint outCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_process_incoming")]
+    public static partial PrezentStatus MidiProcessIncoming(nint engine, byte statusByte, byte data1, byte data2);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_send_message")]
+    public static partial PrezentStatus MidiSendMessage(nint engine, byte messageKind, byte channel1To16, byte data1, byte data2);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_midi_list_log")]
+    public static unsafe partial int MidiListLog(nint engine, PrezentMidiLogItem* outItems, int maxItems);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_decklink_list_devices")]
+    public static unsafe partial int DeckLinkListDevices(nint engine, PrezentDeckLinkDeviceInfo* outDevices, int maxDevices);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_decklink_get_config")]
+    public static partial PrezentStatus DeckLinkGetConfig(nint engine, out PrezentDeckLinkConfig outConfig);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_decklink_set_config")]
+    public static partial PrezentStatus DeckLinkSetConfig(nint engine, in PrezentDeckLinkConfig config);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_decklink_submit_rgba_frame")]
+    public static unsafe partial PrezentStatus DeckLinkSubmitRgbaFrame(nint engine, byte* rgba, uint width, uint height);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_decklink_split_alpha_key_fill")]
+    public static unsafe partial PrezentStatus DeckLinkSplitAlphaKeyFill(
+        byte* rgba, uint width, uint height, [MarshalAs(UnmanagedType.I1)] bool premultipliedAlpha,
+        byte* outFillRgba, nuint fillCap, byte* outKeyRgba, nuint keyCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_atem_get_config")]
+    public static partial PrezentStatus AtemGetConfig(nint engine, out PrezentAtemConfig outConfig);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_atem_set_config")]
+    public static partial PrezentStatus AtemSetConfig(nint engine, in PrezentAtemConfig config);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_atem_send_command", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus AtemSendCommand(nint engine, string commandKind, int param);
 
     public static unsafe string ConvertRtfToPlainText(string rtf)
     {

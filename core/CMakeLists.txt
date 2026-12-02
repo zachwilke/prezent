@@ -20,7 +20,9 @@ set(PREZENT_CORE_SOURCES
     src/layout/text_layout.cpp
     src/network/stage_server.cpp
     src/network/osc_dmx.cpp
+    src/io/midi_engine.cpp
     src/broadcast/ndi_dynamic.cpp
+    src/broadcast/decklink_engine.cpp
     src/db/database.cpp
     src/show/show_engine.cpp
     src/prezent_c_api.cpp
@@ -39,7 +41,9 @@ foreach(tgt IN ITEMS prezent_core prezent_core_static)
     )
     target_link_libraries(${tgt} PRIVATE ${PREZENT_SQLITE_TARGET})
     if(WIN32)
-        target_link_libraries(${tgt} PRIVATE ws2_32)
+        target_link_libraries(${tgt} PRIVATE ws2_32 winmm ole32)
+    elseif(APPLE)
+        target_link_libraries(${tgt} PRIVATE "-framework CoreMIDI" "-framework CoreFoundation")
     endif()
     if(PREZENT_HAS_HARFBUZZ)
         target_compile_definitions(${tgt} PRIVATE PREZENT_HAS_HARFBUZZ=1)
