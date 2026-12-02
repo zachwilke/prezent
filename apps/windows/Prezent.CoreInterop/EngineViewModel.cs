@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 
 namespace Prezent.CoreInterop;
 
-public sealed record ScheduleItemDto(string ItemId, string Title, string Kind);
+public sealed record ScheduleItemDto(string ItemId, string Title, string Kind, int SortOrder = 0);
 public sealed record LibraryItemDto(string ItemId, string LibraryName, string Kind, string Title, string Author, string CcliNumber, string SourceOrigin);
 public sealed record SlideDto(string ItemId, int Index, string GroupLabel, string GroupColorHex, string Text);
 public sealed record ScriptureHitDto(string BibleAbbrev, string Reference, string Text);
@@ -214,6 +214,137 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         if (PrezentNative.RemoveScheduleItem(_core, index) != PrezentStatus.Ok) return false;
         RefreshSchedule();
         return true;
+    }
+
+    /// <summary>
+    /// Computes the exact destination index when moving an item from <paramref name="fromIndex"/>
+    /// to a visual insertion gap <paramref name="insertionSlot"/> in [0..count], eliminating
+    /// off-by-one jumps and no-op self-drops.
+    /// </summary>
+    public static int? ComputeReorderTargetIndex(int fromIndex, int insertionSlot, int count)
+    {
+        if (count <= 1 || fromIndex < 0 || fromIndex >= count) return null;
+        int clampedSlot = Math.Clamp(insertionSlot, 0, count);
+        if (clampedSlot == fromIndex || clampedSlot == fromIndex + 1) return null;
+        return clampedSlot > fromIndex ? clampedSlot - 1 : clampedSlot;
+    }
+
+    /// <summary>
+    /// Parses and applies an internal Prezent drag payload onto the active schedule at <paramref name="insertIndex"/>.
+    /// </summary>
+    public bool HandleScheduleDropText(string payload, int insertIndex = -1)
+    {
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+
+        if (payload.StartsWith("prezent-schedule:", StringComparison.Ordinal))
+        {
+            var body = payload["prezent-schedule:".Length..];
+            var parts = body.Split('|', 2);
+            if (parts.Length >= 1 && int.TryParse(parts[0], out int fromIndex))
+            {
+                int slot = insertIndex < 0 ? ScheduleItems.Count : insertIndex;
+                var target = ComputeReorderTargetIndex(fromIndex, slot, ScheduleItems.Count);
+                return target.HasValue && ReorderScheduleItem(fromIndex, target.Value);
+            }
+            return false;
+        }
+
+        if (payload.StartsWith("prezent-scripture:", StringComparison.Ordinal))
+        {
+            var parts = payload["prezent-scripture:".Length..].Split('|', 2);
+            if (parts.Length == 2)
+            {
+                var id = AddScriptureToSchedule(parts[0], parts[1], insertIndex);
+                return !string.IsNullOrEmpty(id);
+            }
+            return false;
+        }
+
+        if (payload.StartsWith("prezent-item:", StringComparison.Ordinal))
+        {
+            var itemId = payload["prezent-item:".Length..].Trim();
+            if (!string.IsNullOrEmpty(itemId) && AddItemToSchedule(itemId, insertIndex))
+            {
+                SelectScheduleItem(itemId);
+                return true;
+            }
+            return false;
+        }
+
+        if (payload.StartsWith("prezent-media:", StringComparison.Ordinal))
+        {
+            var path = payload["prezent-media:".Length..].Trim();
+            if (!string.IsNullOrEmpty(path))
+            {
+                SetActiveMediaBackground(path);
+                return true;
+            }
+            return false;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Routes a dropped local file from Windows File Explorer to the matching Prezent subsystem
+    /// (live Direct3D 11 background, Audio Bin bus, .pztpkg service bundle, offline Bible, or song/presentation import).
+    /// Returns the handled category ("media", "audio", "bundle", "bible", "item") or null if unsupported/failed.
+    /// </summary>
+    public string? HandleDroppedFile(string filePath, bool preferAudioBus = false, int insertScheduleAt = -1)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return null;
+        var ext = Path.GetExtension(filePath).ToLowerInvariant();
+        var title = Path.GetFileNameWithoutExtension(filePath);
+        if (string.IsNullOrWhiteSpace(title)) title = "Imported Track";
+
+        switch (ext)
+        {
+            case ".mp4" or ".mov" or ".mkv" or ".avi" or ".m4v" or ".webm"
+                or ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" or ".tif" or ".tiff" or ".gif":
+                SetActiveMediaBackground(filePath);
+                return "media";
+
+            case ".mp3" or ".wav" or ".m4a" or ".aac" or ".flac" or ".ogg" or ".aiff" or ".aif":
+                return AddAudioTrack(title, filePath, "bus_foh", loopEnabled: false) is not null ? "audio" : null;
+
+            case ".pztpkg":
+            {
+                var extractDir = Path.Combine(Path.GetTempPath(), "PrezentMedia");
+                Directory.CreateDirectory(extractDir);
+                var res = ImportPztpkg(filePath, extractDir);
+                return res.Ok != 0 ? "bundle" : null;
+            }
+
+            case ".usfm" or ".osis" or ".zefania":
+            {
+                var res = ImportBible(filePath);
+                return res.Ok != 0 ? "bible" : null;
+            }
+
+            case ".pro" or ".pro6" or ".pro7" or ".cho" or ".chopro" or ".chordpro"
+                or ".usr" or ".txt" or ".xml" or ".sng" or ".pptx" or ".ews" or ".ewsx":
+            {
+                var res = ImportFormatFile(filePath);
+                if (res.Ok != 0)
+                {
+                    var itemId = res.GetFirstItemId();
+                    if (!string.IsNullOrEmpty(itemId))
+                    {
+                        AddItemToSchedule(itemId, insertScheduleAt);
+                        SelectScheduleItem(itemId);
+                    }
+                    return "item";
+                }
+                return null;
+            }
+
+            default:
+                if (preferAudioBus)
+                {
+                    return AddAudioTrack(title, filePath, "bus_foh", loopEnabled: false) is not null ? "audio" : null;
+                }
+                return null;
+        }
     }
 
     public unsafe string? CreateSong(string title, string author, string lyrics)
@@ -993,7 +1124,8 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
                     ScheduleItems.Add(new ScheduleItemDto(
                         Marshal.PtrToStringUTF8((nint)idPtr) ?? "",
                         Marshal.PtrToStringUTF8((nint)titlePtr) ?? "",
-                        Marshal.PtrToStringUTF8((nint)kindPtr) ?? ""
+                        Marshal.PtrToStringUTF8((nint)kindPtr) ?? "",
+                        i
                     ));
                 }
             }

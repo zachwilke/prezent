@@ -141,9 +141,11 @@ public struct ShowControlPanel: View {
             }
 
             if store.audioTracks.isEmpty {
-                Text("Add WAV, MP3, or M4A tracks to play directly on your configured audio buses.")
+                Text("Drop WAV, MP3, or M4A tracks from Finder here (or click +) to route to your audio buses.")
                     .font(.system(size: 11))
                     .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
             } else {
                 ForEach(store.audioTracks) { track in
                     HStack(spacing: 8) {
@@ -168,6 +170,10 @@ public struct ShowControlPanel: View {
                 }
             }
         }
+        .onDrop(
+            of: [.fileURL],
+            delegate: AudioFileDropDelegate(store: store, coordinator: PrezentDragCoordinator.shared, busId: selectedAudioBusId)
+        )
     }
 
     // MARK: - 3. Stage Controls

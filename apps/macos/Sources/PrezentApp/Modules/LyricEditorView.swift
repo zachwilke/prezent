@@ -1,6 +1,7 @@
 import AppKit
 import CPrezentCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 private struct EditorSlidePreviewItem: Identifiable {
     let id: Int
@@ -254,6 +255,25 @@ public struct LyricEditorView: View {
                             RoundedRectangle(cornerRadius: 6)
                                 .stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1)
                         )
+                        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                            for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                                    var url: URL?
+                                    if let data = item as? Data { url = URL(dataRepresentation: data, relativeTo: nil) }
+                                    else if let u = item as? URL { url = u }
+                                    guard let fileUrl = url, let raw = try? String(contentsOf: fileUrl, encoding: .utf8) else { return }
+                                    Task { @MainActor in
+                                        store.editorLyrics = raw
+                                        if store.editorTitle.isEmpty {
+                                            store.editorTitle = fileUrl.deletingPathExtension().lastPathComponent
+                                        }
+                                        store.editorSourceOrigin = fileUrl.pathExtension.lowercased()
+                                        store.editorStatusMessage = "Loaded lyrics from \(fileUrl.lastPathComponent)"
+                                    }
+                                }
+                            }
+                            return true
+                        }
                         .padding([.horizontal, .bottom], 10)
                 }
                 .frame(minWidth: 460)

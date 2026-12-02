@@ -4,6 +4,7 @@ import SwiftUI
 /// Left: Library/Playlist Split | Center: Continuous 1-Click Slide Grid | Right: Live Metal Output + Clear Layers | Bottom: Dockable Scripture/Media Bin
 public struct ProStudioShell: View {
     @ObservedObject var store: EngineStore
+    @ObservedObject private var dragCoordinator = PrezentDragCoordinator.shared
     @State private var activeBottomTab: String = "Scriptures"
 
     public var body: some View {
@@ -69,7 +70,16 @@ public struct ProStudioShell: View {
                         .cornerRadius(6)
                         .overlay(
                             RoundedRectangle(cornerRadius: 6)
-                                .stroke(BrandTokens.Semantic.tallyLive.swiftUIColor, lineWidth: 2)
+                                .stroke(
+                                    dragCoordinator.isMonitorTargetHovered
+                                        ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                        : BrandTokens.Semantic.tallyLive.swiftUIColor,
+                                    lineWidth: dragCoordinator.isMonitorTargetHovered ? 3 : 2
+                                )
+                        )
+                        .onDrop(
+                            of: [.fileURL, .plainText],
+                            delegate: MediaFileDropDelegate(store: store, coordinator: dragCoordinator, isMonitor: true)
                         )
 
                     ClearControlStrip(store: store)
@@ -134,6 +144,7 @@ public struct ProStudioShell: View {
 /// Instant V#/C#/# Live Jump Bar, Advance Schedule after Go Live, Alerts, and 5-Tab Resource Area.
 public struct ClassicScheduleShell: View {
     @ObservedObject var store: EngineStore
+    @ObservedObject private var dragCoordinator = PrezentDragCoordinator.shared
     @State private var activeResourceTab: String = "Scriptures"
     @State private var mediaSubFilter: String = "All"
     @State private var liveJumpInput: String = ""
@@ -400,7 +411,16 @@ public struct ClassicScheduleShell: View {
                 .cornerRadius(6)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(BrandTokens.Semantic.tallyLive.swiftUIColor, lineWidth: 2)
+                        .stroke(
+                            dragCoordinator.isMonitorTargetHovered
+                                ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                : BrandTokens.Semantic.tallyLive.swiftUIColor,
+                            lineWidth: dragCoordinator.isMonitorTargetHovered ? 3 : 2
+                        )
+                )
+                .onDrop(
+                    of: [.fileURL, .plainText],
+                    delegate: MediaFileDropDelegate(store: store, coordinator: dragCoordinator, isMonitor: true)
                 )
                 .padding(.horizontal, 10)
 

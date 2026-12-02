@@ -1355,6 +1355,94 @@ void test_web_url_lyric_extractor_and_lyric_editor() {
     prezent_engine_destroy(engine);
 }
 
+void test_schedule_drag_drop_reorder_stress() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    auto read_titles = [&]() -> std::vector<std::string> {
+        const int32_t n = prezent_get_schedule_item_count(engine);
+        std::vector<std::string> out;
+        for (int32_t i = 0; i < n; ++i) {
+            char id[64]{}, title[256]{}, kind[32]{};
+            EXPECT_EQ(prezent_get_schedule_item_summary(engine, i, id, sizeof(id), title, sizeof(title), kind, sizeof(kind)), PREZENT_OK);
+            out.emplace_back(title);
+        }
+        return out;
+    };
+
+    // Baseline seeded order: [Sunday Welcome, Amazing Grace, Be Thou My Vision]
+    auto t0 = read_titles();
+    EXPECT_EQ(t0.size(), 3u);
+    EXPECT_EQ(t0[0], "Sunday Welcome");
+    EXPECT_EQ(t0[1], "Amazing Grace");
+    EXPECT_EQ(t0[2], "Be Thou My Vision");
+
+    // 1. Reorder immediately without prior add (verifies active_schedule_id guard!)
+    // Move last -> first (2 -> 0)
+    EXPECT_EQ(prezent_reorder_schedule_item(engine, 2, 0), PREZENT_OK);
+    auto t1 = read_titles();
+    EXPECT_EQ(t1[0], "Be Thou My Vision");
+    EXPECT_EQ(t1[1], "Sunday Welcome");
+    EXPECT_EQ(t1[2], "Amazing Grace");
+
+    // 2. Move first -> last (0 -> 2)
+    EXPECT_EQ(prezent_reorder_schedule_item(engine, 0, 2), PREZENT_OK);
+    auto t2 = read_titles();
+    EXPECT_EQ(t2[0], "Sunday Welcome");
+    EXPECT_EQ(t2[1], "Amazing Grace");
+    EXPECT_EQ(t2[2], "Be Thou My Vision");
+
+    // 3. No-op move (1 -> 1) succeeds and preserves order
+    EXPECT_EQ(prezent_reorder_schedule_item(engine, 1, 1), PREZENT_OK);
+    EXPECT_EQ(read_titles()[1], "Amazing Grace");
+
+    // 4. Out-of-bounds move fails cleanly without mutating schedule
+    EXPECT_TRUE(prezent_reorder_schedule_item(engine, -1, 0) != PREZENT_OK);
+    EXPECT_TRUE(prezent_reorder_schedule_item(engine, 0, 99) != PREZENT_OK);
+    EXPECT_EQ(read_titles().size(), 3u);
+
+    // 5. Drop Scripture directly into middle slot (index 1)
+    char scr_id[64]{};
+    EXPECT_EQ(prezent_add_scripture_to_schedule(engine, "BSB", "John 3:16", 1, scr_id, sizeof(scr_id)), PREZENT_OK);
+    auto t3 = read_titles();
+    EXPECT_EQ(t3.size(), 4u);
+    EXPECT_EQ(t3[0], "Sunday Welcome");
+    EXPECT_TRUE(t3[1].find("John 3:16") != std::string::npos);
+    EXPECT_EQ(t3[2], "Amazing Grace");
+    EXPECT_EQ(t3[3], "Be Thou My Vision");
+
+    // 6. Drop duplicate song ("Amazing Grace") at index 0 & reorder safely
+    EXPECT_EQ(prezent_add_item_to_schedule(engine, "item_amazing_grace", 0), PREZENT_OK);
+    auto t4 = read_titles();
+    EXPECT_EQ(t4.size(), 5u);
+    EXPECT_EQ(t4[0], "Amazing Grace");
+    EXPECT_EQ(t4[1], "Sunday Welcome");
+    EXPECT_TRUE(t4[2].find("John 3:16") != std::string::npos);
+    EXPECT_EQ(t4[3], "Amazing Grace");
+    EXPECT_EQ(t4[4], "Be Thou My Vision");
+
+    // Move first Amazing Grace (0) -> slot 4 (end) while second Amazing Grace remains untouched
+    EXPECT_EQ(prezent_reorder_schedule_item(engine, 0, 4), PREZENT_OK);
+    auto t5 = read_titles();
+    EXPECT_EQ(t5[0], "Sunday Welcome");
+    EXPECT_TRUE(t5[1].find("John 3:16") != std::string::npos);
+    EXPECT_EQ(t5[2], "Amazing Grace");
+    EXPECT_EQ(t5[3], "Be Thou My Vision");
+    EXPECT_EQ(t5[4], "Amazing Grace");
+
+    // 7. Remove middle item (index 1 = John 3:16) and verify compaction
+    EXPECT_EQ(prezent_remove_schedule_item(engine, 1), PREZENT_OK);
+    auto t6 = read_titles();
+    EXPECT_EQ(t6.size(), 4u);
+    EXPECT_EQ(t6[0], "Sunday Welcome");
+    EXPECT_EQ(t6[1], "Amazing Grace");
+    EXPECT_EQ(t6[2], "Be Thou My Vision");
+    EXPECT_EQ(t6[3], "Amazing Grace");
+
+    prezent_engine_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -1372,6 +1460,7 @@ int main() {
     test_songselect_dropin_lrclib_hymnary_and_offline_hymnal();
     test_first_class_bible_translations_esv_niv_nlt_nasb();
     test_web_url_lyric_extractor_and_lyric_editor();
+    test_schedule_drag_drop_reorder_stress();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";

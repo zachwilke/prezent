@@ -56,7 +56,9 @@ public final class MetalContainerNSView: NSView {
 public struct SchedulePlaylistPanel: View {
     @ObservedObject var store: EngineStore
     let title: String
-    @State private var isDropTargeted = false
+    @ObservedObject private var dragCoordinator = PrezentDragCoordinator.shared
+    @State private var hoveredRowIndex: Int?
+    private let rowHeight: CGFloat = 34
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -75,81 +77,146 @@ public struct SchedulePlaylistPanel: View {
 
             Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
 
-            List {
-                ForEach(store.scheduleItems) { item in
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(item.kind == "scripture"
-                                  ? BrandTokens.Semantic.scriptureAmber.swiftUIColor
-                                  : BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                            .frame(width: 7, height: 7)
-                        Text(item.title)
-                            .font(.system(size: 13, weight: item.itemId == store.selectedItemId ? .semibold : .regular))
-                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
-                        Spacer()
-                        if item.itemId == store.liveItemId {
-                            Text("LIVE")
-                                .font(.system(size: 9, weight: .bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(BrandTokens.Semantic.tallyLive.swiftUIColor)
-                                .foregroundColor(.white)
-                                .cornerRadius(3)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(store.scheduleItems) { item in
+                        VStack(spacing: 0) {
+                            if dragCoordinator.hoveredScheduleSlot == item.index {
+                                ScheduleDropInsertionBar()
+                                    .padding(.vertical, 2)
+                            }
+
+                            scheduleRow(item)
+                                .frame(height: rowHeight)
+                                .onDrag {
+                                    dragCoordinator.beginDrag(.scheduleRow(index: item.index, itemId: item.itemId))
+                                }
+                                .onDrop(
+                                    of: PrezentDragCoordinator.acceptedDropTypes,
+                                    delegate: ScheduleRowDropDelegate(
+                                        rowIndex: item.index,
+                                        rowHeight: rowHeight,
+                                        store: store,
+                                        coordinator: dragCoordinator
+                                    )
+                                )
                         }
                     }
-                    .padding(.vertical, 3)
+
+                    if dragCoordinator.hoveredScheduleSlot == store.scheduleItems.count {
+                        ScheduleDropInsertionBar()
+                            .padding(.vertical, 3)
+                    }
+
+                    // Generous trailing drop zone so dropping anywhere below the last item ALWAYS lands cleanly!
+                    VStack(spacing: 4) {
+                        if store.scheduleItems.isEmpty || dragCoordinator.isScheduleContainerHovered {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.to.line")
+                                    .font(.system(size: 10))
+                                Text("Drop songs, scriptures, or files here")
+                                    .font(.system(size: 10.5))
+                            }
+                            .foregroundColor(dragCoordinator.hoveredScheduleSlot == store.scheduleItems.count
+                                             ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                             : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                            .padding(.top, 12)
+                        }
+                        Spacer(minLength: 100)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 110)
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        store.selectScheduleItem(item.itemId)
-                    }
-                    .contextMenu {
-                        if item.index > 0 {
-                            Button("Move Up") { store.moveScheduleItem(from: item.index, to: item.index - 1) }
-                        }
-                        if item.index + 1 < store.scheduleItems.count {
-                            Button("Move Down") { store.moveScheduleItem(from: item.index, to: item.index + 1) }
-                        }
-                        Divider()
-                        Button("Remove from \(store.workspaceMode.scheduleLabel)", role: .destructive) {
-                            store.removeScheduleItem(at: item.index)
-                        }
-                    }
+                    .onDrop(
+                        of: PrezentDragCoordinator.acceptedDropTypes,
+                        delegate: ScheduleEndDropDelegate(store: store, coordinator: dragCoordinator)
+                    )
                 }
+                .padding(.vertical, 4)
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(isDropTargeted
-                        ? BrandTokens.Semantic.scriptureAmber.swiftUIColor.opacity(0.14)
-                        : BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(BrandTokens.Semantic.scriptureAmber.swiftUIColor, lineWidth: isDropTargeted ? 2 : 0)
-                    .padding(4)
+                    .stroke(
+                        dragCoordinator.isScheduleContainerHovered
+                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.65)
+                            : Color.clear,
+                        lineWidth: 1.5
+                    )
+                    .padding(3)
+                    .allowsHitTesting(false)
             )
-            .onDrop(of: [.plainText], isTargeted: $isDropTargeted) { providers in
-                for provider in providers {
-                    provider.loadObject(ofClass: NSString.self) { obj, _ in
-                        guard let raw = obj as? String else { return }
-                        if raw.hasPrefix("prezent-scripture:") {
-                            let parts = raw.replacingOccurrences(of: "prezent-scripture:", with: "").split(separator: "|", maxSplits: 1)
-                            if parts.count == 2 {
-                                Task { @MainActor in
-                                    store.scriptureTranslation = String(parts[0])
-                                    store.addScriptureToSchedule(query: String(parts[1]))
-                                }
-                            }
-                        } else if raw.hasPrefix("prezent-item:") {
-                            let itemId = raw.replacingOccurrences(of: "prezent-item:", with: "")
-                            Task { @MainActor in
-                                store.addLibraryItemToSchedule(itemId)
-                            }
-                        }
-                    }
-                }
-                return true
-            }
         }
         .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+    }
+
+    private func scheduleRow(_ item: ScheduleItemModel) -> some View {
+        let isSelected = item.itemId == store.selectedItemId
+        let isLive = item.itemId == store.liveItemId
+        let isHovered = hoveredRowIndex == item.index
+
+        return HStack(spacing: 7) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(isHovered ? BrandTokens.BoothDark.textSecondary.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor.opacity(0.45))
+                .frame(width: 12)
+
+            Circle()
+                .fill(item.kind == "scripture"
+                      ? BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                      : BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                .frame(width: 7, height: 7)
+
+            Text(item.title)
+                .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if isLive {
+                Text("LIVE")
+                    .font(.system(size: 9, weight: .bold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(BrandTokens.Semantic.tallyLive.swiftUIColor)
+                    .foregroundColor(.white)
+                    .cornerRadius(3)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 5)
+                .fill(
+                    isSelected
+                        ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor
+                        : (isHovered ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor.opacity(0.45) : Color.clear)
+                )
+                .padding(.horizontal, 4)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            hoveredRowIndex = hovering ? item.index : (hoveredRowIndex == item.index ? nil : hoveredRowIndex)
+        }
+        .onTapGesture {
+            store.selectScheduleItem(item.itemId)
+        }
+        .contextMenu {
+            if item.index > 0 {
+                Button("Move Up") { store.moveScheduleItem(from: item.index, to: item.index - 1) }
+            }
+            if item.index + 1 < store.scheduleItems.count {
+                Button("Move Down") { store.moveScheduleItem(from: item.index, to: item.index + 1) }
+            }
+            Divider()
+            Button("Edit in Reflow / Lyric Editor") {
+                store.openExistingSongInLyricEditor(itemId: item.itemId)
+            }
+            Divider()
+            Button("Remove from \(store.workspaceMode.scheduleLabel)", role: .destructive) {
+                store.removeScheduleItem(at: item.index)
+            }
+        }
     }
 }
 
@@ -646,7 +713,7 @@ public struct ScriptureDockPanel: View {
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
                             .onTapGesture { store.addScriptureToSchedule(query: hit.reference) }
                             .onDrag {
-                                NSItemProvider(object: "prezent-scripture:\(hit.bibleAbbrev)|\(hit.reference)" as NSString)
+                                PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: hit.bibleAbbrev, query: hit.reference))
                             }
                         }
                     }
@@ -674,7 +741,7 @@ public struct ScriptureDockPanel: View {
                 .cornerRadius(6)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
                 .onDrag {
-                    NSItemProvider(object: "prezent-scripture:\(store.scriptureTranslation)|\(store.scriptureQuery)" as NSString)
+                    PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: store.scriptureTranslation, query: store.scriptureQuery))
                 }
             }
         }
@@ -734,7 +801,7 @@ public struct SongsResourcePanel: View {
                         .cornerRadius(6)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
                         .onTapGesture { store.addLibraryItemToSchedule(item.id) }
-                        .onDrag { NSItemProvider(object: "prezent-item:\(item.id)" as NSString) }
+                        .onDrag { PrezentDragCoordinator.shared.beginDrag(.libraryItem(itemId: item.id)) }
                         .contextMenu {
                             Button("Add to \(store.workspaceMode.scheduleLabel)") {
                                 store.addLibraryItemToSchedule(item.id)
@@ -754,10 +821,17 @@ public struct SongsResourcePanel: View {
 
 public struct MediaResourcePanel: View {
     @ObservedObject var store: EngineStore
+    @ObservedObject private var dragCoordinator = PrezentDragCoordinator.shared
 
     public var body: some View {
         HStack(spacing: 12) {
-            Button("Choose Motion Loop / Image Background…") {
+            BoothIconButton(
+                systemImage: "film",
+                label: "Choose Media…",
+                tooltip: "Choose Motion Loop or Image Background (or drop files from Finder)",
+                tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                isProminent: true
+            ) {
                 let panel = NSOpenPanel()
                 panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie, .image, .png, .jpeg]
                 panel.prompt = "Set Live Background"
@@ -765,26 +839,43 @@ public struct MediaResourcePanel: View {
                     store.setActiveMediaBackground(url.path)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
 
             if !store.activeMediaPath.isEmpty {
                 Text("Active: \(URL(fileURLWithPath: store.activeMediaPath).lastPathComponent)")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
-                Button("Clear Media") {
-                    store.clearLayers(UInt32(PREZENT_LAYER_MEDIA.rawValue))
+                    .lineLimit(1)
+                BoothIconButton(systemImage: "xmark.circle", label: "Clear", tooltip: "Clear Media Layer (F3)") {
+                    store.clearMediaLayer()
                 }
-                .buttonStyle(.bordered)
             } else {
-                Text("Select an .mp4 / .mov loop or still image for zero-copy Metal playback.")
+                Text("Drop .mp4 / .mov loops or images from Finder right here (or onto the Live Monitor).")
                     .font(.system(size: 12))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    .foregroundColor(dragCoordinator.isMediaTargetHovered
+                                     ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                     : BrandTokens.BoothDark.textSecondary.swiftUIColor)
             }
             Spacer()
         }
         .padding(12)
-        .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            dragCoordinator.isMediaTargetHovered
+                ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.12)
+                : BrandTokens.BoothDark.surfacePanel.swiftUIColor
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(
+                    dragCoordinator.isMediaTargetHovered ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : Color.clear,
+                    lineWidth: 2
+                )
+                .padding(4)
+        )
+        .onDrop(
+            of: [.fileURL, .plainText],
+            delegate: MediaFileDropDelegate(store: store, coordinator: dragCoordinator, isMonitor: false)
+        )
     }
 }
 

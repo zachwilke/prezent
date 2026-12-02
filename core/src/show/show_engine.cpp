@@ -123,12 +123,14 @@ PrezentStatus ShowEngine::add_item_to_schedule(const std::string& item_id, int32
 
 PrezentStatus ShowEngine::reorder_schedule_item(int32_t from_index, int32_t to_index) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
     return db_.reorder_schedule_item(state_.active_schedule_id, from_index, to_index)
         ? PREZENT_OK : PREZENT_ERR_INVALID_ARG;
 }
 
 PrezentStatus ShowEngine::remove_schedule_item(int32_t index) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
     return db_.remove_schedule_item(state_.active_schedule_id, index)
         ? PREZENT_OK : PREZENT_ERR_NOT_FOUND;
 }

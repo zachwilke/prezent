@@ -269,4 +269,70 @@ using (var gpuVm = new EngineViewModel(":memory:", enableGpuRenderer: true))
     }
 }
 
-Console.WriteLine("All Prezent v1.3 (ABI v9 + Multi-Vendor GPU Acceleration) C# Prezent.CoreInterop P/Invoke tests passed!");
+// Drag-and-Drop Reorder, Exact-Slot Insertion, Duplicate-Item Safety & File Drop Routing Tests
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(0, 0, 4) is null, "Drop before self must be no-op");
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(0, 1, 4) is null, "Drop right after self must be no-op");
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(0, 2, 4) == 1, "Move 0 -> slot 2 must land at index 1");
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(0, 4, 4) == 3, "Move 0 -> end slot must land at index 3");
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(3, 0, 4) == 0, "Move 3 -> top slot must land at index 0");
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(3, 3, 4) is null, "Drop before last self must be no-op");
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(3, 4, 4) is null, "Drop after last self must be no-op");
+AssertTrue(EngineViewModel.ComputeReorderTargetIndex(-1, 0, 4) is null && EngineViewModel.ComputeReorderTargetIndex(0, 0, 1) is null,
+    "Out-of-bounds or single-item reorder must return null");
+
+using (var dndVm = new EngineViewModel(":memory:"))
+{
+    AssertTrue(dndVm.ScheduleItems.Count == 3, $"Fresh seeded schedule must have 3 items, got {dndVm.ScheduleItems.Count}");
+    // Verify unique SortOrder per row
+    AssertTrue(dndVm.ScheduleItems[0].SortOrder == 0 && dndVm.ScheduleItems[2].SortOrder == 2, "ScheduleItemDto SortOrder must be contiguous 0..N-1");
+
+    var id0 = dndVm.ScheduleItems[0].ItemId;
+    var id1 = dndVm.ScheduleItems[1].ItemId;
+    var id2 = dndVm.ScheduleItems[2].ItemId;
+
+    // Immediate drag reorder 2 -> 0 via payload parser (slot 0)
+    AssertTrue(dndVm.HandleScheduleDropText($"prezent-schedule:2|{id2}", insertIndex: 0), "Drag payload 2 -> slot 0 must succeed");
+    AssertTrue(dndVm.ScheduleItems[0].ItemId == id2 && dndVm.ScheduleItems[1].ItemId == id0 && dndVm.ScheduleItems[2].ItemId == id1,
+        "Order after 2 -> 0 must be [id2, id0, id1]");
+
+    // Drag Scripture mid-list at index 1
+    AssertTrue(dndVm.HandleScheduleDropText("prezent-scripture:BSB|jn 3:16", insertIndex: 1), "Mid-list scripture drop at index 1 must succeed");
+    AssertTrue(dndVm.ScheduleItems.Count == 4 && dndVm.ScheduleItems[1].Title.Contains("John 3:16"),
+        $"Scripture must insert at exact slot 1, got '{dndVm.ScheduleItems[1].Title}'");
+
+    // Duplicate item inserted at index 0 (reprise song) must have distinct SortOrder identity and reorder cleanly
+    AssertTrue(dndVm.HandleScheduleDropText($"prezent-item:{id0}", insertIndex: 0), "Duplicate item drop at index 0 must succeed");
+    AssertTrue(dndVm.ScheduleItems.Count == 5 && dndVm.ScheduleItems[0].ItemId == id0 && dndVm.ScheduleItems[0] != dndVm.ScheduleItems[3],
+        "Duplicate schedule entries must remain distinct via SortOrder");
+    AssertTrue(dndVm.ReorderScheduleItem(0, 4), "Reordering duplicate song from 0 -> 4 must succeed");
+    AssertTrue(dndVm.ScheduleItems[4].ItemId == id0 && dndVm.ScheduleItems[0].ItemId == id2,
+        "Duplicate reorder 0 -> 4 must place item at end cleanly");
+
+    // Dropped Explorer file routing: media, audio, and song file at exact slot 0
+    AssertTrue(dndVm.HandleDroppedFile("/tmp/motion_loop.mp4") == "media", "Dropped MP4 must route to live media background");
+    AssertTrue(dndVm.ActiveMediaPath == "/tmp/motion_loop.mp4", "ActiveMediaPath must update from dropped MP4");
+    AssertTrue(dndVm.HandleDroppedFile("/tmp/worship_pad.mp3") == "audio", "Dropped MP3 must route to audio bin");
+
+    var tempCho = Path.Combine(Path.GetTempPath(), $"prezent_dnd_{Guid.NewGuid():N}.cho");
+    try
+    {
+        File.WriteAllText(tempCho, "{title: Dragged Song}\n{artist: Booth Test}\n[C]Sing to the [G]Lord\n");
+        AssertTrue(dndVm.HandleDroppedFile(tempCho, insertScheduleAt: 0) == "item", "Dropped .cho song must import and insert at slot 0");
+        AssertTrue(dndVm.ScheduleItems[0].Title == "Dragged Song", $"Expected 'Dragged Song' at slot 0, got '{dndVm.ScheduleItems[0].Title}'");
+    }
+    finally
+    {
+        try { File.Delete(tempCho); } catch { }
+    }
+
+    // Mid-list removal must compact SortOrder 0..N-1 cleanly
+    int countBeforeRemove = dndVm.ScheduleItems.Count;
+    AssertTrue(dndVm.RemoveScheduleItem(1), "Mid-list remove must succeed");
+    AssertTrue(dndVm.ScheduleItems.Count == countBeforeRemove - 1, "Count must decrement by 1 after remove");
+    for (int i = 0; i < dndVm.ScheduleItems.Count; i++)
+    {
+        AssertTrue(dndVm.ScheduleItems[i].SortOrder == i, $"SortOrder must stay contiguous after remove at {i}");
+    }
+}
+
+Console.WriteLine("All Prezent v1.3 (ABI v9 + Multi-Vendor GPU Acceleration + Rock-Solid Drag & Drop) C# Prezent.CoreInterop P/Invoke tests passed!");

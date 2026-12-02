@@ -708,6 +708,69 @@ public final class EngineStore: ObservableObject {
         }
     }
 
+    public func handleScheduleDrop(payloads: [PrezentDragPayload], fileUrls: [URL], insertAt slot: Int) {
+        var nextSlot = max(0, min(slot, scheduleItems.count))
+        for payload in payloads {
+            switch payload {
+            case let .scheduleRow(fromIndex, _):
+                if let target = PrezentDragCoordinator.targetReorderIndex(
+                    from: fromIndex,
+                    insertionSlot: nextSlot,
+                    count: scheduleItems.count
+                ) {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        moveScheduleItem(from: fromIndex, to: target)
+                    }
+                }
+            case let .libraryItem(itemId):
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    addLibraryItemToSchedule(itemId, at: nextSlot)
+                }
+                nextSlot += 1
+            case let .scripture(abbrev, query):
+                scriptureTranslation = abbrev
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    addScriptureToSchedule(query: query, at: nextSlot)
+                }
+                nextSlot += 1
+            case let .mediaFile(path):
+                setActiveMediaBackground(path)
+            case .theme:
+                break
+            }
+        }
+        for url in fileUrls {
+            handleDroppedFileUrl(url, preferAudioBus: nil, insertScheduleAt: nextSlot)
+            nextSlot = min(nextSlot + 1, scheduleItems.count)
+        }
+    }
+
+    public func handleDroppedFileUrl(_ url: URL, preferAudioBus: String?, insertScheduleAt slot: Int?) {
+        let ext = url.pathExtension.lowercased()
+        let videoAndImageExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "png", "jpg", "jpeg", "webp", "heic", "gif", "bmp"]
+        let audioExts: Set<String> = ["wav", "mp3", "m4a", "aac", "aiff", "flac", "ogg"]
+        let bibleExts: Set<String> = ["usfm", "sfm", "osis", "zefania"]
+
+        if videoAndImageExts.contains(ext) {
+            setActiveMediaBackground(url.path)
+            statusBanner = "Background loaded: \(url.lastPathComponent)"
+        } else if audioExts.contains(ext) {
+            let title = url.deletingPathExtension().lastPathComponent
+            addAudioTrack(title: title, filePath: url.path, busId: preferAudioBus ?? "bus_foh", loopEnabled: false)
+            statusBanner = "Audio track added: \(url.lastPathComponent)"
+        } else if ext == "pztpkg" {
+            importServiceBundle(from: url.path)
+        } else if bibleExts.contains(ext) {
+            importBibleFile(path: url.path)
+        } else {
+            let previousIds = Set(libraryItems.map(\.id))
+            importEcosystemFile(path: url.path)
+            if let slot, let added = libraryItems.first(where: { !previousIds.contains($0.id) }) {
+                addLibraryItemToSchedule(added.id, at: slot)
+            }
+        }
+    }
+
     public func createSong(title: String, author: String, lyrics: String) {
         guard let core else { return }
         var idBuf = [CChar](repeating: 0, count: 64)

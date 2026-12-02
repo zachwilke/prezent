@@ -22,10 +22,35 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <TextBlock Text="PLAYLIST • SUNDAY MORNING" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" Margin="0,0,0,8" />
-            <ListView x:Name="PlaylistView" Grid.Row="1" SelectionChanged="OnPlaylistSelectionChanged" AllowDrop="True" DragOver="OnScheduleDragOver" Drop="OnScheduleDrop">
+            <ListView
+                x:Name="PlaylistView"
+                Grid.Row="1"
+                SelectionChanged="OnPlaylistSelectionChanged"
+                CanDragItems="True"
+                CanReorderItems="True"
+                AllowDrop="True"
+                DragItemsStarting="OnScheduleDragItemsStarting"
+                DragItemsCompleted="OnScheduleDragItemsCompleted"
+                DragOver="OnScheduleDragOver"
+                Drop="OnScheduleDrop">
                 <ListView.ItemTemplate>
                     <DataTemplate>
-                        <TextBlock Text="{Binding Title}" FontSize="13" />
+                        <Grid Padding="2,4" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.ContextFlyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem Text="Move Up" Click="OnScheduleRowMoveUp" />
+                                    <MenuFlyoutItem Text="Move Down" Click="OnScheduleRowMoveDown" />
+                                    <MenuFlyoutSeparator />
+                                    <MenuFlyoutItem Text="Remove from Playlist" Click="OnScheduleRowRemove" />
+                                </MenuFlyout>
+                            </Grid.ContextFlyout>
+                            <TextBlock Grid.Column="0" Text="≡" FontSize="13" Foreground="#64748B" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="13" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        </Grid>
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
@@ -55,7 +80,18 @@
         <!-- Right Rail: Live Output Preview + Clear Layer Strip -->
         <StackPanel Grid.Row="0" Grid.Column="2" Background="{StaticResource BoothPanelBrush}" Padding="12" Spacing="10">
             <TextBlock Text="LIVE AUDIENCE • DIRECT3D 11" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" />
-            <Border Height="186" Background="{StaticResource BoothCanvasBrush}" BorderBrush="{StaticResource TallyLiveBrush}" BorderThickness="2" CornerRadius="6" Padding="14">
+            <Border
+                x:Name="LiveMonitorBorder"
+                Height="186"
+                Background="{StaticResource BoothCanvasBrush}"
+                BorderBrush="{StaticResource TallyLiveBrush}"
+                BorderThickness="2"
+                CornerRadius="6"
+                Padding="14"
+                AllowDrop="True"
+                DragOver="OnMonitorDragOver"
+                DragLeave="OnMonitorDragLeave"
+                Drop="OnMonitorDrop">
                 <TextBlock x:Name="LiveMonitorText" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" />
             </Border>
             <StackPanel Orientation="Horizontal" Spacing="6">

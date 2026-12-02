@@ -589,13 +589,6 @@ bool Database::add_item_to_schedule(const std::string& schedule_id, const std::s
     int32_t target = static_cast<int32_t>(entries.size());
     if (insert_index >= 0 && insert_index < target) {
         target = insert_index;
-        sqlite3_stmt* shift = nullptr;
-        if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = sort_order + 1 WHERE schedule_id = ?1 AND sort_order >= ?2;", -1, &shift, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(shift, 1, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int(shift, 2, target);
-            sqlite3_step(shift);
-            sqlite3_finalize(shift);
-        }
     }
 
     const std::string sid = make_uid("si");
@@ -616,7 +609,32 @@ bool Database::add_item_to_schedule(const std::string& schedule_id, const std::s
         ok = sqlite3_step(stmt) == SQLITE_DONE;
         sqlite3_finalize(stmt);
     }
-    return ok ? exec_sql("COMMIT;") : (exec_sql("ROLLBACK;"), false);
+    if (!ok) {
+        exec_sql("ROLLBACK;");
+        return false;
+    }
+
+    // Re-number strictly contiguous 0..N sort_order values to guarantee zero gaps or collisions
+    ScheduleEntry inserted;
+    inserted.id = sid;
+    entries.insert(entries.begin() + target, std::move(inserted));
+    sqlite3_stmt* upd = nullptr;
+    if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", -1, &upd, nullptr) != SQLITE_OK) {
+        exec_sql("ROLLBACK;");
+        return false;
+    }
+    for (int32_t i = 0; i < static_cast<int32_t>(entries.size()); ++i) {
+        sqlite3_reset(upd);
+        sqlite3_bind_int(upd, 1, i);
+        sqlite3_bind_text(upd, 2, entries[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(upd) != SQLITE_DONE) {
+            sqlite3_finalize(upd);
+            exec_sql("ROLLBACK;");
+            return false;
+        }
+    }
+    sqlite3_finalize(upd);
+    return exec_sql("COMMIT;");
 }
 
 bool Database::reorder_schedule_item(const std::string& schedule_id, int32_t from_index, int32_t to_index) {
@@ -1132,19 +1150,6 @@ std::optional<std::string> Database::insert_scripture_into_schedule(
     int32_t target_order = static_cast<int32_t>(current.size());
     if (insert_index >= 0 && insert_index < target_order) {
         target_order = insert_index;
-        if (sqlite3_prepare_v2(
-                db_,
-                "UPDATE schedule_items SET sort_order = sort_order + 1 WHERE schedule_id = ?1 AND sort_order >= ?2;",
-                -1,
-                &stmt,
-                nullptr) != SQLITE_OK) {
-            exec_sql("ROLLBACK;");
-            return std::nullopt;
-        }
-        sqlite3_bind_text(stmt, 1, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, 2, target_order);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
     }
 
     if (sqlite3_prepare_v2(
@@ -1164,8 +1169,33 @@ std::optional<std::string> Database::insert_scripture_into_schedule(
     sqlite3_bind_int(stmt, 5, target_order);
     const bool ok_si = sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
+    if (!ok_si) {
+        exec_sql("ROLLBACK;");
+        return std::nullopt;
+    }
 
-    if (!ok_si || !exec_sql("COMMIT;")) {
+    // Re-number contiguous 0..N sort_order values atomically
+    ScheduleEntry inserted;
+    inserted.id = sched_item_id;
+    current.insert(current.begin() + target_order, std::move(inserted));
+    sqlite3_stmt* upd = nullptr;
+    if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", -1, &upd, nullptr) != SQLITE_OK) {
+        exec_sql("ROLLBACK;");
+        return std::nullopt;
+    }
+    for (int32_t i = 0; i < static_cast<int32_t>(current.size()); ++i) {
+        sqlite3_reset(upd);
+        sqlite3_bind_int(upd, 1, i);
+        sqlite3_bind_text(upd, 2, current[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(upd) != SQLITE_DONE) {
+            sqlite3_finalize(upd);
+            exec_sql("ROLLBACK;");
+            return std::nullopt;
+        }
+    }
+    sqlite3_finalize(upd);
+
+    if (!exec_sql("COMMIT;")) {
         exec_sql("ROLLBACK;");
         return std::nullopt;
     }

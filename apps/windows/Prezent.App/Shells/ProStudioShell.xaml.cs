@@ -1,7 +1,10 @@
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Prezent.CoreInterop;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 
 namespace Prezent.App.Shells;
 
@@ -10,6 +13,8 @@ public sealed partial class ProStudioShell : UserControl
     private readonly EngineViewModel _vm;
     private bool _blackout;
     private bool _logo;
+    private int _draggedScheduleIndex = -1;
+    private readonly SolidColorBrush _dropHighlightBrush = new(ColorHelper.FromArgb(255, 34, 211, 238));
 
     public ProStudioShell(EngineViewModel vm)
     {
@@ -76,28 +81,195 @@ public sealed partial class ProStudioShell : UserControl
     private void OnAddScripture(object sender, RoutedEventArgs e) =>
         _vm.AddScriptureToSchedule(ActiveBibleAbbrev, ScriptureBox.Text);
 
+    private int FindScheduleRowIndex(ScheduleItemDto item)
+    {
+        for (int i = 0; i < _vm.ScheduleItems.Count; i++)
+        {
+            if (ReferenceEquals(_vm.ScheduleItems[i], item)) return i;
+        }
+        return _vm.ScheduleItems.IndexOf(item);
+    }
+
+    private static int GetDropInsertionIndex(ListView listView, DragEventArgs e)
+    {
+        int count = listView.Items.Count;
+        for (int i = 0; i < count; i++)
+        {
+            if (listView.ContainerFromIndex(i) is ListViewItem container && container.ActualHeight > 0)
+            {
+                var pos = e.GetPosition(container);
+                if (pos.Y < container.ActualHeight * 0.5) return i;
+                if (pos.Y <= container.ActualHeight) return i + 1;
+            }
+        }
+        return count;
+    }
+
     private void OnScriptureDragStarting(UIElement sender, DragStartingEventArgs args)
     {
         args.Data.SetText($"prezent-scripture:{ActiveBibleAbbrev}|{ScriptureBox.Text}");
         args.Data.RequestedOperation = DataPackageOperation.Copy;
     }
 
+    private void OnScheduleDragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    {
+        if (e.Items.FirstOrDefault() is ScheduleItemDto item)
+        {
+            _draggedScheduleIndex = FindScheduleRowIndex(item);
+            e.Data.RequestedOperation = DataPackageOperation.Move;
+            e.Data.SetText($"prezent-schedule:{_draggedScheduleIndex}|{item.ItemId}");
+        }
+    }
+
+    private void OnScheduleDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        int fromIndex = _draggedScheduleIndex;
+        _draggedScheduleIndex = -1;
+        if (args.DropResult != DataPackageOperation.Move || fromIndex < 0) return;
+
+        if (args.Items.FirstOrDefault() is ScheduleItemDto moved)
+        {
+            int toIndex = FindScheduleRowIndex(moved);
+            if (toIndex >= 0 && toIndex != fromIndex)
+            {
+                _vm.ReorderScheduleItem(fromIndex, toIndex);
+            }
+        }
+    }
+
     private void OnScheduleDragOver(object sender, DragEventArgs e)
     {
-        e.AcceptedOperation = DataPackageOperation.Copy;
+        if (_draggedScheduleIndex >= 0)
+        {
+            e.AcceptedOperation = DataPackageOperation.Move;
+            e.DragUIOverride.Caption = "Move";
+            e.DragUIOverride.IsCaptionVisible = true;
+            e.DragUIOverride.IsGlyphVisible = true;
+            return;
+        }
+
+        if (e.DataView.Contains(StandardDataFormats.StorageItems) || e.DataView.Contains(StandardDataFormats.Text))
+        {
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            e.DragUIOverride.Caption = "Insert into Playlist";
+            e.DragUIOverride.IsCaptionVisible = true;
+            e.DragUIOverride.IsGlyphVisible = true;
+        }
+        else
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+        }
     }
 
     private async void OnScheduleDrop(object sender, DragEventArgs e)
     {
-        if (!e.DataView.Contains(StandardDataFormats.Text)) return;
-        var payload = await e.DataView.GetTextAsync();
-        if (payload.StartsWith("prezent-scripture:"))
+        // Internal ListView reorder is finalized cleanly in OnScheduleDragItemsCompleted.
+        if (_draggedScheduleIndex >= 0) return;
+
+        int insertIndex = GetDropInsertionIndex(PlaylistView, e);
+        var deferral = e.GetDeferral();
+        try
         {
-            var parts = payload["prezent-scripture:".Length..].Split('|', 2);
-            if (parts.Length == 2)
+            if (e.DataView.Contains(StandardDataFormats.StorageItems))
             {
-                _vm.AddScriptureToSchedule(parts[0], parts[1]);
+                var items = await e.DataView.GetStorageItemsAsync();
+                int offset = 0;
+                foreach (var storageItem in items)
+                {
+                    if (storageItem is StorageFile file)
+                    {
+                        var handled = _vm.HandleDroppedFile(file.Path, preferAudioBus: false, insertScheduleAt: insertIndex + offset);
+                        if (handled == "item") offset++;
+                    }
+                }
             }
+            else if (e.DataView.Contains(StandardDataFormats.Text))
+            {
+                var payload = await e.DataView.GetTextAsync();
+                _vm.HandleScheduleDropText(payload, insertIndex);
+            }
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private void OnScheduleRowMoveUp(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is ScheduleItemDto item)
+        {
+            int idx = FindScheduleRowIndex(item);
+            if (idx > 0) _vm.ReorderScheduleItem(idx, idx - 1);
+        }
+    }
+
+    private void OnScheduleRowMoveDown(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is ScheduleItemDto item)
+        {
+            int idx = FindScheduleRowIndex(item);
+            if (idx >= 0 && idx + 1 < _vm.ScheduleItems.Count) _vm.ReorderScheduleItem(idx, idx + 1);
+        }
+    }
+
+    private void OnScheduleRowRemove(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is ScheduleItemDto item)
+        {
+            int idx = FindScheduleRowIndex(item);
+            if (idx >= 0) _vm.RemoveScheduleItem(idx);
+        }
+    }
+
+    private void OnMonitorDragOver(object sender, DragEventArgs e)
+    {
+        if (e.DataView.Contains(StandardDataFormats.StorageItems) || e.DataView.Contains(StandardDataFormats.Text))
+        {
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            e.DragUIOverride.Caption = "Set Live Background";
+            LiveMonitorBorder.BorderBrush = _dropHighlightBrush;
+        }
+        else
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+        }
+    }
+
+    private void OnMonitorDragLeave(object sender, DragEventArgs e)
+    {
+        if (Application.Current.Resources.TryGetValue("TallyLiveBrush", out var brush) && brush is Brush liveBrush)
+        {
+            LiveMonitorBorder.BorderBrush = liveBrush;
+        }
+    }
+
+    private async void OnMonitorDrop(object sender, DragEventArgs e)
+    {
+        OnMonitorDragLeave(sender, e);
+        var deferral = e.GetDeferral();
+        try
+        {
+            if (e.DataView.Contains(StandardDataFormats.StorageItems))
+            {
+                var items = await e.DataView.GetStorageItemsAsync();
+                foreach (var storageItem in items)
+                {
+                    if (storageItem is StorageFile file)
+                    {
+                        _vm.HandleDroppedFile(file.Path);
+                    }
+                }
+            }
+            else if (e.DataView.Contains(StandardDataFormats.Text))
+            {
+                var payload = await e.DataView.GetTextAsync();
+                _vm.HandleScheduleDropText(payload);
+            }
+        }
+        finally
+        {
+            deferral.Complete();
         }
     }
 
