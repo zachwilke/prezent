@@ -298,8 +298,143 @@ public final class EngineStore: ObservableObject {
     @Published public var showOnboarding: Bool = false
     @Published public var showSongSelect: Bool = false
     @Published public var showLyricEditor: Bool = false
+    @Published public var showSettingsSheet: Bool = false
+    @Published public var selectedSettingsTab: PrezentSettingsTab = .general
+    @Published public var showConfigureScreens: Bool = false
+    @Published public var showEditLooks: Bool = false
+    @Published public var showCaptureSettings: Bool = false
+    @Published public var showTestPatterns: Bool = false
+    @Published public var showQuickSearch: Bool = false
+    @Published public var showKeyMappings: Bool = false
+    @Published public var activeShowControlTab: String = "Macros"
     @Published public var migrationScan: MigrationScanModel?
     @Published public var migrationStatusMessage: String = ""
+
+    // ProPresenter Documentation Parity Settings (persisted locally via UserDefaults)
+    @Published public var showHouseOfWorshipIntegrations: Bool = UserDefaults.standard.object(forKey: "prezent.general.how") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showHouseOfWorshipIntegrations, forKey: "prezent.general.how") }
+    }
+    @Published public var enableCopyrightDisplay: Bool = UserDefaults.standard.object(forKey: "prezent.general.copyright") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(enableCopyrightDisplay, forKey: "prezent.general.copyright") }
+    }
+    @Published public var ccliLicenseNumber: String = UserDefaults.standard.string(forKey: "prezent.general.ccliLicense") ?? "" {
+        didSet { UserDefaults.standard.set(ccliLicenseNumber, forKey: "prezent.general.ccliLicense") }
+    }
+    @Published public var copyrightSlideTarget: String = UserDefaults.standard.string(forKey: "prezent.general.copyrightTarget") ?? "first" {
+        didSet { UserDefaults.standard.set(copyrightSlideTarget, forKey: "prezent.general.copyrightTarget") }
+    }
+    @Published public var supportFilesScope: String = UserDefaults.standard.string(forKey: "prezent.general.supportScope") ?? "this_user" {
+        didSet { UserDefaults.standard.set(supportFilesScope, forKey: "prezent.general.supportScope") }
+    }
+
+    // Import & Media Management Presets (Settings > Import & Settings > Media)
+    @Published public var bgScalingMode: String = UserDefaults.standard.string(forKey: "prezent.import.bgScale") ?? "fill" {
+        didSet { UserDefaults.standard.set(bgScalingMode, forKey: "prezent.import.bgScale") }
+    }
+    @Published public var fgScalingMode: String = UserDefaults.standard.string(forKey: "prezent.import.fgScale") ?? "fit" {
+        didSet { UserDefaults.standard.set(fgScalingMode, forKey: "prezent.import.fgScale") }
+    }
+    @Published public var defaultImageLayer: String = UserDefaults.standard.string(forKey: "prezent.import.imgLayer") ?? "background" {
+        didSet { UserDefaults.standard.set(defaultImageLayer, forKey: "prezent.import.imgLayer") }
+    }
+    @Published public var defaultVideoPlayback: String = UserDefaults.standard.string(forKey: "prezent.import.vidPlay") ?? "loop" {
+        didSet { UserDefaults.standard.set(defaultVideoPlayback, forKey: "prezent.import.vidPlay") }
+    }
+    @Published public var defaultAudioPlayback: String = UserDefaults.standard.string(forKey: "prezent.import.audPlay") ?? "stop" {
+        didSet { UserDefaults.standard.set(defaultAudioPlayback, forKey: "prezent.import.audPlay") }
+    }
+    @Published public var manageMediaAutomatically: Bool = UserDefaults.standard.object(forKey: "prezent.media.autoManage") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(manageMediaAutomatically, forKey: "prezent.media.autoManage") }
+    }
+    @Published public var mediaSearchPaths: [String] = UserDefaults.standard.stringArray(forKey: "prezent.media.searchPaths") ?? [] {
+        didSet { UserDefaults.standard.set(mediaSearchPaths, forKey: "prezent.media.searchPaths") }
+    }
+
+    // Audio & Inputs Settings (Settings > Audio & Settings > Inputs)
+    @Published public var audioChannelCount: Int = UserDefaults.standard.object(forKey: "prezent.audio.channels") as? Int ?? 4 {
+        didSet { UserDefaults.standard.set(audioChannelCount, forKey: "prezent.audio.channels") }
+    }
+    @Published public var audioMainOutputDelayMs: Int = UserDefaults.standard.integer(forKey: "prezent.audio.mainDelayMs") {
+        didSet { UserDefaults.standard.set(audioMainOutputDelayMs, forKey: "prezent.audio.mainDelayMs") }
+    }
+    @Published public var audioSdiNdiEnabled: Bool = UserDefaults.standard.bool(forKey: "prezent.audio.sdiNdi") {
+        didSet { UserDefaults.standard.set(audioSdiNdiEnabled, forKey: "prezent.audio.sdiNdi") }
+    }
+    @Published public var audioInspectorListenOnMain: Bool = UserDefaults.standard.object(forKey: "prezent.audio.inspectMain") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(audioInspectorListenOnMain, forKey: "prezent.audio.inspectMain") }
+    }
+    @Published public var audioRoutingMatrix: [String: Bool] = ["1_1": true, "2_2": true, "3_3": true, "4_4": true]
+    @Published public var audioInputMode: String = UserDefaults.standard.string(forKey: "prezent.inputs.audioMode") ?? "auto_off" {
+        didSet { UserDefaults.standard.set(audioInputMode, forKey: "prezent.inputs.audioMode") }
+    }
+    @Published public var audioInputDelayMs: Int = UserDefaults.standard.integer(forKey: "prezent.inputs.audioDelayMs") {
+        didSet { UserDefaults.standard.set(audioInputDelayMs, forKey: "prezent.inputs.audioDelayMs") }
+    }
+
+    // Screens, Looks, Capture & Test Patterns (Screens Menu)
+    @Published public var isStageOutputEnabled: Bool = false
+    @Published public var slideDestinationStageOnly: Bool = false
+    @Published public var alphaKeyMode: String = UserDefaults.standard.string(forKey: "prezent.screens.alphaKey") ?? "premultiplied" {
+        didSet { UserDefaults.standard.set(alphaKeyMode, forKey: "prezent.screens.alphaKey") }
+    }
+    @Published public var screenTopology: [String: String] = ["screen_main": "Single", "screen_stream": "Single", "screen_lobby": "Single"]
+    @Published public var lookLayerMatrix: [String: UInt32] = [
+        "look_worship_screen_main": 0xEF,
+        "look_worship_screen_stream": 0xE8,
+        "look_worship_screen_lobby": 0x10,
+        "look_sermon_screen_main": 0xEF,
+        "look_sermon_screen_stream": 0xEF,
+        "look_sermon_screen_lobby": 0x10
+    ]
+    @Published public var lookTransitionSeconds: Double = 0.4
+    @Published public var activeTestPattern: String = "Color Bars"
+
+    @Published public var captureSourceScreenId: String = "screen_main"
+    @Published public var captureDestination: String = "disk"
+    @Published public var captureCodec: String = "h264"
+    @Published public var captureResolution: String = "1920x1080"
+    @Published public var captureFrameRate: Int = 30
+    @Published public var captureBitrateKbps: Int = 6000
+    @Published public var captureSaveLocalCopy: Bool = true
+    @Published public var captureRtmpUrl: String = UserDefaults.standard.string(forKey: "prezent.capture.rtmpUrl") ?? "rtmp://a.rtmp.youtube.com/live2" {
+        didSet { UserDefaults.standard.set(captureRtmpUrl, forKey: "prezent.capture.rtmpUrl") }
+    }
+    @Published public var captureRtmpKey: String = ""
+
+    // Show Canvas View Options, Group Labels & Bible Options
+    @Published public var slideViewMode: SlideViewMode = .grid
+    @Published public var slidesByGroup: Bool = false
+    @Published public var continuousPlaylist: Bool = false
+    @Published public var groupLabels: [GroupLabelModel] = GroupLabelModel.defaults
+    @Published public var keyMappings: [KeyMappingEntry] = KeyMappingEntry.proPresenterDefaults
+
+    @Published public var bibleShowVerseNumbers: Bool = UserDefaults.standard.object(forKey: "prezent.bible.showNumbers") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(bibleShowVerseNumbers, forKey: "prezent.bible.showNumbers") }
+    }
+    @Published public var bibleBreakOnNewVerse: Bool = UserDefaults.standard.bool(forKey: "prezent.bible.breakVerse") {
+        didSet { UserDefaults.standard.set(bibleBreakOnNewVerse, forKey: "prezent.bible.breakVerse") }
+    }
+    @Published public var bibleReferenceMode: String = UserDefaults.standard.string(forKey: "prezent.bible.refMode") ?? "each" {
+        didSet { UserDefaults.standard.set(bibleReferenceMode, forKey: "prezent.bible.refMode") }
+    }
+    @Published public var bibleParallelTranslation: String = UserDefaults.standard.string(forKey: "prezent.bible.parallel") ?? "" {
+        didSet { UserDefaults.standard.set(bibleParallelTranslation, forKey: "prezent.bible.parallel") }
+    }
+
+    // Network, Devices (OSC/DMX/MIDI/RossTalk) & Integrations (PCO)
+    @Published public var networkPassword: String = UserDefaults.standard.string(forKey: "prezent.net.password") ?? "" {
+        didSet { UserDefaults.standard.set(networkPassword, forKey: "prezent.net.password") }
+    }
+    @Published public var networkLinkEnabled: Bool = false
+    @Published public var networkLinkGroup: String = "Sanctuary Main"
+    @Published public var oscTargetHost: String = "127.0.0.1"
+    @Published public var oscTargetPort: Int = 8000
+    @Published public var dmxTargetHost: String = "127.0.0.1"
+    @Published public var dmxUniverse: Int = 0
+    @Published public var pcoClientId: String = UserDefaults.standard.string(forKey: "prezent.pco.clientId") ?? "" {
+        didSet { UserDefaults.standard.set(pcoClientId, forKey: "prezent.pco.clientId") }
+    }
+    @Published public var pcoStatusMessage: String = ""
 
     // Web URL Lyric Importer & Interactive Lyric Editor state
     @Published public var editorUrlInput: String = ""
@@ -577,6 +712,131 @@ public final class EngineStore: ObservableObject {
         } else if prezent_render_open_audience_output(renderer, -1) == PREZENT_OK {
             isAudienceOutputOpen = true
         }
+    }
+
+    // ProPresenter F1–F7 Clear Group & Screen Actions
+    public func clearAllLayers() {
+        clearLayers(UInt32(PREZENT_LAYER_ALL.rawValue))
+        stopAudio()
+    }
+
+    public func clearSlideLayer() {
+        clearLayers(UInt32(PREZENT_LAYER_SLIDE.rawValue))
+    }
+
+    public func clearMediaLayer() {
+        clearLayers(UInt32(PREZENT_LAYER_MEDIA.rawValue | PREZENT_LAYER_VIDEO_INPUT.rawValue))
+    }
+
+    public func clearPropsLayer() {
+        clearLayers(UInt32(PREZENT_LAYER_PROPS.rawValue))
+        refreshPhase2Controls()
+    }
+
+    public func clearAudioLayer() {
+        stopAudio()
+    }
+
+    public func clearMessageLayer() {
+        clearMessage()
+        clearLayers(UInt32(PREZENT_LAYER_MESSAGES.rawValue))
+    }
+
+    public func clearAnnouncementsLayer() {
+        setAnnouncementText("")
+        clearLayers(UInt32(PREZENT_LAYER_ANNOUNCEMENTS.rawValue))
+    }
+
+    public func clearToLogo() {
+        clearLayers(UInt32(PREZENT_LAYER_ALL.rawValue))
+        if let core {
+            _ = prezent_set_logo(core, true)
+            syncSnapshot()
+            presentGPUFrame()
+        }
+    }
+
+    public func toggleStageOutput() {
+        isStageOutputEnabled.toggle()
+        if isStageOutputEnabled && !stageServerRunning {
+            toggleStageServer()
+        }
+    }
+
+    public func openSettings(tab: PrezentSettingsTab = .general) {
+        selectedSettingsTab = tab
+        showSettingsSheet = true
+    }
+
+    public func toggleCaptureFromSettings() {
+        if captureDestination == "rtmp" {
+            let fullUrl = captureRtmpKey.isEmpty ? captureRtmpUrl : "\(captureRtmpUrl)/\(captureRtmpKey)"
+            toggleRtmpStream(url: fullUrl)
+            if captureSaveLocalCopy && productionStatus.isStreamingRtmp && !productionStatus.isRecording {
+                toggleProgramRecording()
+            } else if !productionStatus.isStreamingRtmp && productionStatus.isRecording {
+                toggleProgramRecording()
+            }
+        } else {
+            toggleProgramRecording()
+        }
+    }
+
+    public func sendTestOsc(address: String = "/prezent/cue", value: Int32 = 1) {
+        _ = prezent_send_osc_int(oscTargetHost, UInt16(clamping: oscTargetPort), address, value)
+        statusBanner = "Sent OSC \(address)=\(value) → \(oscTargetHost):\(oscTargetPort)"
+    }
+
+    public func sendTestDmx(channel: UInt16 = 1, value: UInt8 = 255) {
+        _ = prezent_send_artnet_dmx_channel(dmxTargetHost, UInt16(clamping: dmxUniverse), channel, value)
+        statusBanner = "Sent Art-Net DMX U\(dmxUniverse) Ch \(channel)=\(value) → \(dmxTargetHost)"
+    }
+
+    public func buildPcoLoginUrl() -> String {
+        guard !pcoClientId.isEmpty else {
+            pcoStatusMessage = "Enter your Planning Center OAuth Client ID first."
+            return ""
+        }
+        var buf = [CChar](repeating: 0, count: 1024)
+        let st = prezent_build_pco_oauth_url(
+            pcoClientId,
+            "prezent://pco-callback",
+            "prezent_pkce_challenge",
+            "prezent_state",
+            &buf,
+            buf.count
+        )
+        if st == PREZENT_OK {
+            let url = String(cString: buf)
+            pcoStatusMessage = "OAuth PKCE URL ready"
+            return url
+        }
+        pcoStatusMessage = "Failed to build PCO OAuth URL."
+        return ""
+    }
+
+    public func lookLayerEnabled(lookId: String, screenId: String, flag: UInt32) -> Bool {
+        let key = "\(lookId)_\(screenId)"
+        let mask = lookLayerMatrix[key] ?? 0xEF
+        return (mask & flag) != 0
+    }
+
+    public func toggleLookLayer(lookId: String, screenId: String, flag: UInt32) {
+        let key = "\(lookId)_\(screenId)"
+        let current = lookLayerMatrix[key] ?? 0xEF
+        lookLayerMatrix[key] = (current & flag) != 0 ? (current & ~flag) : (current | flag)
+    }
+
+    public func autoMapAudioRouting() {
+        var m: [String: Bool] = [:]
+        for ch in 1...audioChannelCount {
+            m["\(ch)_\(ch)"] = true
+        }
+        audioRoutingMatrix = m
+    }
+
+    public func clearAudioRouting() {
+        audioRoutingMatrix = [:]
     }
 
     // Phase 2 Show Control actions

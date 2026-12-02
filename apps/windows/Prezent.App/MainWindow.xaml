@@ -6,12 +6,109 @@
 
     <Grid Background="{StaticResource BoothCanvasBrush}">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="48" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
+        <!-- ProPresenter-Mirrored Native Windows MenuBar (File · Edit · Presentation · Screens · View) -->
+        <MenuBar Grid.Row="0" Background="{StaticResource BoothCanvasBrush}">
+            <MenuBarItem Title="File">
+                <MenuFlyoutItem Text="New Song / Presentation…" Click="OnOpenUrlLyricEditor">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="N" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Export Service Bundle (.pztpkg)…" Click="OnExportBundle" />
+                <MenuFlyoutItem Text="Export CCLI Usage Report (CSV)…" Click="OnExportCcli" />
+            </MenuBarItem>
+
+            <MenuBarItem Title="Edit">
+                <MenuFlyoutItem Text="Settings…" Click="OnOpenSettings">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="OemComma" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Key Mappings…" Click="OnOpenKeyMappings" />
+            </MenuBarItem>
+
+            <MenuBarItem Title="Presentation">
+                <MenuFlyoutItem Text="Next Slide" Click="OnNextSlide" />
+                <MenuFlyoutItem Text="Previous Slide" Click="OnPreviousSlide" />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Clear All Layers" Click="OnClearAll">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F1" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Clear Slide Layer" Click="OnClearSlide">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F2" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Clear Media Layer" Click="OnClearMedia">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F3" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Clear Props Layer" Click="OnClearProps">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F4" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Clear Audio Layer" Click="OnClearAudio">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F5" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Clear Message Layer" Click="OnClearMessage">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F6" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Clear Announcements Layer" Click="OnClearAnnouncements">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F7" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Clear to Logo" Click="OnClearToLogo" />
+            </MenuBarItem>
+
+            <MenuBarItem Title="Screens">
+                <MenuFlyoutItem Text="Toggle Audience Output Screens" Click="OnToggleAudienceOutput">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="Number1" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Toggle Stage Server" Click="OnToggleStageServer">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="Number2" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Configure Screens &amp; Edge Blend…" Click="OnOpenSettingsScreens">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control,Menu" Key="Number1" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Capture Settings (Disk &amp; RTMP)…" Click="OnOpenCaptureSettings" />
+            </MenuBarItem>
+
+            <MenuBarItem Title="View">
+                <MenuFlyoutItem Text="Studio Mode (Pro-Style)" Click="OnStudioModeChecked" />
+                <MenuFlyoutItem Text="Classic Mode (EasyWorship-Style)" Click="OnClassicModeChecked" />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Reflow / URL Lyric Editor" Click="OnOpenUrlLyricEditor">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="R" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+            </MenuBarItem>
+        </MenuBar>
+
         <!-- Brand Bar + Luminous Prism Mark + Live Studio <-> Classic Familiarity Switcher -->
-        <Grid Grid.Row="0" Background="{StaticResource BoothPanelBrush}" Padding="14,0">
+        <Grid Grid.Row="1" Background="{StaticResource BoothPanelBrush}" Padding="14,0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
                 <RowDefinition Height="2" />
@@ -46,17 +143,23 @@
             </StackPanel>
 
             <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                <Button Click="OnOpenUrlLyricEditor" ToolTipService.ToolTip="Import Lyrics from Public Website URL &amp; Lyric Editor">
+                <Button Click="OnOpenUrlLyricEditor" ToolTipService.ToolTip="Reflow / Public URL Lyric Importer &amp; Editor (Ctrl+R)">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <SymbolIcon Symbol="Globe" />
-                        <TextBlock Text="URL" />
+                        <TextBlock Text="Reflow" />
                     </StackPanel>
                 </Button>
-                <Button x:Name="AudienceOutputButton" Click="OnToggleAudienceOutput" ToolTipService.ToolTip="Toggle Fullscreen Direct3D 11 Audience Output">
+                <Button Click="OnOpenCaptureSettings" ToolTipService.ToolTip="Capture Settings (Disk Recording &amp; RTMP Streaming)">
+                    <SymbolIcon Symbol="Camera" />
+                </Button>
+                <Button x:Name="AudienceOutputButton" Click="OnToggleAudienceOutput" ToolTipService.ToolTip="Toggle Fullscreen Direct3D 11 Audience Output (Ctrl+1)">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <SymbolIcon Symbol="Video" />
                         <TextBlock x:Name="AudienceOutputLabel" Text="Output" />
                     </StackPanel>
+                </Button>
+                <Button Click="OnOpenSettings" ToolTipService.ToolTip="Prezent Settings (Ctrl+,)">
+                    <SymbolIcon Symbol="Setting" />
                 </Button>
             </StackPanel>
 
@@ -73,6 +176,6 @@
         </Grid>
 
         <!-- Hot-Swappable Workspace Shell Host (re-parents without touching live D3D11 Win32 outputs) -->
-        <ContentPresenter x:Name="WorkspaceShellHost" Grid.Row="1" />
+        <ContentPresenter x:Name="WorkspaceShellHost" Grid.Row="2" />
     </Grid>
 </Window>

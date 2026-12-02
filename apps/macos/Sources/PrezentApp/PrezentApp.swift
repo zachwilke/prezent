@@ -1,4 +1,7 @@
+import AppKit
+import CPrezentCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct PrezentMacApp: App {
@@ -9,26 +12,186 @@ struct PrezentMacApp: App {
             PrezentMainWindowContent(store: store)
         }
         .windowStyle(.titleBar)
-
-        Settings {
-            Form {
-                Section("Workspace Familiarity Layer") {
-                    Picker("Operator Interface Mode", selection: Binding(
-                        get: { store.workspaceMode },
-                        set: { store.setWorkspaceMode($0) }
-                    )) {
-                        ForEach(WorkspaceMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.radioGroup)
-                    Text("Switches layouts, terminology, and click-to-live semantics instantaneously without interrupting live outputs.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                Button("Key Mappings…") {
+                    store.showKeyMappings = true
                 }
             }
-            .padding(20)
-            .frame(width: 440)
+
+            CommandGroup(replacing: .newItem) {
+                Button("New Song / Presentation…") {
+                    store.openLyricEditor()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Divider()
+
+                Button("Import File (SongSelect, ChordPro, OpenLyrics, PPTX)…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true
+                    if panel.runModal() == .OK, let url = panel.url {
+                        store.importEcosystemFile(path: url.path)
+                    }
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+
+                Button("Import ProPresenter / EasyWorship Workspace…") {
+                    store.showOnboarding = true
+                }
+
+                Divider()
+
+                Button("Export Service Bundle (.pztpkg)…") {
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = "SundayService.pztpkg"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        store.exportServiceBundle(to: url.path, includeMedia: true)
+                    }
+                }
+
+                Button("Import Service Bundle (.pztpkg)…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true
+                    if panel.runModal() == .OK, let url = panel.url {
+                        store.importServiceBundle(from: url.path)
+                    }
+                }
+
+                if store.showHouseOfWorshipIntegrations {
+                    Divider()
+                    Button("Export CCLI Usage Report (CSV)…") {
+                        let panel = NSSavePanel()
+                        panel.nameFieldStringValue = "Prezent_CCLI_Report.csv"
+                        if panel.runModal() == .OK, let url = panel.url {
+                            store.exportCcliReport(to: url.path, format: "csv")
+                        }
+                    }
+                }
+            }
+
+            CommandGroup(after: .textEditing) {
+                Divider()
+                Button("Quick Search / Find…") {
+                    store.showQuickSearch = true
+                }
+                .keyboardShortcut("f", modifiers: .command)
+            }
+
+            CommandMenu("Presentation") {
+                Button("Next Slide") { store.nextSlide() }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+                Button("Previous Slide") { store.previousSlide() }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+
+                Divider()
+
+                Button("Clear All Layers") { store.clearAllLayers() }
+                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF1FunctionKey)!)), modifiers: [])
+                Button("Clear Slide Layer") { store.clearSlideLayer() }
+                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
+                Button("Clear Media Layer") { store.clearMediaLayer() }
+                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF3FunctionKey)!)), modifiers: [])
+                Button("Clear Props Layer") { store.clearPropsLayer() }
+                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF4FunctionKey)!)), modifiers: [])
+                Button("Clear Audio Layer") { store.clearAudioLayer() }
+                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)), modifiers: [])
+                Button("Clear Message Layer") { store.clearMessageLayer() }
+                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [])
+                Button("Clear Announcements Layer") { store.clearAnnouncementsLayer() }
+                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF7FunctionKey)!)), modifiers: [])
+                Button("Clear to Logo") { store.clearToLogo() }
+
+                Divider()
+
+                Toggle("Show Slide on Stage Screens Only", isOn: $store.slideDestinationStageOnly)
+                    .keyboardShortcut("0", modifiers: .command)
+            }
+
+            CommandMenu("Screens") {
+                Button(store.isAudienceOutputOpen ? "Disable Audience Output Screens" : "Enable Audience Output Screens") {
+                    store.toggleAudienceOutput()
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button("Edit Looks…") {
+                    store.showEditLooks = true
+                }
+                .keyboardShortcut("1", modifiers: [.command, .shift])
+
+                Button(store.isStageOutputEnabled ? "Disable Stage Display Screens" : "Enable Stage Display Screens") {
+                    store.toggleStageOutput()
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Divider()
+
+                Button("Configure Screens…") {
+                    store.showConfigureScreens = true
+                }
+                .keyboardShortcut("1", modifiers: [.command, .option])
+
+                Button("Capture Settings…") {
+                    store.showCaptureSettings = true
+                }
+
+                Button(store.productionStatus.isRecording || store.productionStatus.isStreamingRtmp ? "Stop Capture" : "Start Capture") {
+                    store.toggleCaptureFromSettings()
+                }
+            }
+
+            CommandMenu("View") {
+                Button("Show Mode") {
+                    store.showLyricEditor = false
+                    store.showSongSelect = false
+                }
+                .keyboardShortcut("s", modifiers: .control)
+
+                Button("Reflow / URL Lyric Editor") {
+                    store.openLyricEditor()
+                }
+                .keyboardShortcut("r", modifiers: .control)
+
+                if store.showHouseOfWorshipIntegrations {
+                    Button("SongSelect & Hymnal") {
+                        store.showSongSelect = true
+                    }
+                    .keyboardShortcut("b", modifiers: .control)
+                }
+
+                Divider()
+
+                Button("Macros") { store.activeShowControlTab = "Macros" }
+                Button("Audio") { store.activeShowControlTab = "Audio" }
+                Button("Timers") { store.activeShowControlTab = "Timers" }
+                    .keyboardShortcut("c", modifiers: .control)
+                Button("Messages") { store.activeShowControlTab = "Messages" }
+                    .keyboardShortcut("m", modifiers: .control)
+                Button("Props") { store.activeShowControlTab = "Props" }
+                    .keyboardShortcut("p", modifiers: .control)
+                Button("Stage Controls") { store.activeShowControlTab = "Stage" }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+
+                Divider()
+
+                Picker("Slide View", selection: $store.slideViewMode) {
+                    ForEach(SlideViewMode.allCases) { mode in
+                        Text("\(mode.rawValue) View").tag(mode)
+                    }
+                }
+                Toggle("Slides by Group", isOn: $store.slidesByGroup)
+                Toggle("Continuous Playlist", isOn: $store.continuousPlaylist)
+
+                Divider()
+
+                Button("Test Patterns…") {
+                    store.showTestPatterns = true
+                }
+            }
+        }
+
+        Settings {
+            ProPresenterSettingsView(store: store, isStandaloneWindow: true)
         }
     }
 }
@@ -36,6 +199,10 @@ struct PrezentMacApp: App {
 struct PrezentMainWindowContent: View {
     @ObservedObject var store: EngineStore
     @State private var showGpuPopover = false
+
+    private var isCaptureActive: Bool {
+        store.productionStatus.isRecording || store.productionStatus.isStreamingRtmp
+    }
 
     private func shortGpuLabel(_ name: String) -> String {
         name.replacingOccurrences(of: "Apple ", with: "")
@@ -45,8 +212,8 @@ struct PrezentMainWindowContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top Brand Bar: Luminous Prism Lockup | Compact Studio/Classic Mode Pill | Icon-First Actions
-            HStack(spacing: 12) {
+            // Top Brand Bar: Luminous Prism Lockup | Studio/Classic Pill | Calm Icon-First ProPresenter Toolbar
+            HStack(spacing: 10) {
                 HStack(spacing: 10) {
                     PrezentWordmarkLockup(iconSize: 30, fontSize: 16.5)
 
@@ -129,32 +296,76 @@ struct PrezentMainWindowContent: View {
 
                 Spacer()
 
-                // Icon-First Top-Bar Actions (zero word clutter!)
-                HStack(spacing: 7) {
+                // ProPresenter-Mirrored Icon-First Top Toolbar Actions
+                HStack(spacing: 6) {
+                    BoothIconButton(
+                        systemImage: "magnifyingglass",
+                        tooltip: "Quick Search Library & SongSelect (⌘F)"
+                    ) {
+                        store.showQuickSearch = true
+                    }
+
                     BoothIconButton(
                         systemImage: "globe",
-                        label: "URL",
-                        tooltip: "Import Lyrics from Public Website URL & Lyric Editor",
+                        label: "Reflow",
+                        tooltip: "Reflow / Public URL Lyric Importer & Editor (⌃R)",
                         tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor
                     ) {
                         store.openLyricEditor()
                     }
 
-                    BoothIconButton(
-                        systemImage: "music.note.list",
-                        label: "Songs",
-                        tooltip: "SongSelect, Online Search & Offline Public-Domain Hymnal",
-                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                        isProminent: true
-                    ) {
-                        store.showSongSelect = true
+                    if store.showHouseOfWorshipIntegrations {
+                        BoothIconButton(
+                            systemImage: "music.note.list",
+                            label: "Songs",
+                            tooltip: "SongSelect, Online Search & Offline Hymnal (⌃B)",
+                            tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                            isProminent: true
+                        ) {
+                            store.showSongSelect = true
+                        }
                     }
 
                     BoothIconButton(
-                        systemImage: "square.and.arrow.down",
-                        tooltip: "Import ProPresenter / EasyWorship Library"
+                        systemImage: "record.circle",
+                        label: isCaptureActive ? "Live" : nil,
+                        tooltip: "Capture Settings (Disk Recording & RTMP Streaming)",
+                        tint: isCaptureActive ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor,
+                        isActive: isCaptureActive
                     ) {
-                        store.showOnboarding = true
+                        store.showCaptureSettings = true
+                    }
+
+                    Menu {
+                        Button("Configure Screens… (⌥⌘1)") { store.showConfigureScreens = true }
+                        Button("Edit Looks… (⇧⌘1)") { store.showEditLooks = true }
+                        Button("Test Patterns…") { store.showTestPatterns = true }
+                        Divider()
+                        Button(store.isAudienceOutputOpen ? "Disable Audience Output (⌘1)" : "Enable Audience Output (⌘1)") {
+                            store.toggleAudienceOutput()
+                        }
+                        Button(store.isStageOutputEnabled ? "Disable Stage Output (⌘2)" : "Enable Stage Output (⌘2)") {
+                            store.toggleStageOutput()
+                        }
+                    } label: {
+                        Image(systemName: "display.2")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                            .frame(width: 28, height: 26)
+                            .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                            .cornerRadius(6)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 28, height: 26)
+                    .help("Screens, Looks & Test Patterns")
+
+                    BoothIconButton(
+                        systemImage: "gearshape.fill",
+                        tooltip: "Prezent Settings (⌘,)"
+                    ) {
+                        store.openSettings(tab: .general)
                     }
                 }
             }
@@ -185,6 +396,27 @@ struct PrezentMainWindowContent: View {
         }
         .sheet(isPresented: $store.showLyricEditor) {
             LyricEditorView(store: store)
+        }
+        .sheet(isPresented: $store.showSettingsSheet) {
+            ProPresenterSettingsView(store: store)
+        }
+        .sheet(isPresented: $store.showConfigureScreens) {
+            ConfigureScreensView(store: store)
+        }
+        .sheet(isPresented: $store.showEditLooks) {
+            EditLooksView(store: store)
+        }
+        .sheet(isPresented: $store.showCaptureSettings) {
+            CaptureSettingsView(store: store)
+        }
+        .sheet(isPresented: $store.showTestPatterns) {
+            TestPatternsView(store: store)
+        }
+        .sheet(isPresented: $store.showQuickSearch) {
+            QuickSearchPaletteView(store: store)
+        }
+        .sheet(isPresented: $store.showKeyMappings) {
+            KeyMappingsView(store: store)
         }
     }
 

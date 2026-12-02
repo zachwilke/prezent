@@ -10,6 +10,10 @@ public sealed partial class MainWindow : Window
     private readonly EngineViewModel _vm;
     private readonly ProStudioShell _studioShell;
     private readonly ClassicScheduleShell _classicShell;
+    private bool _stageServerRunning;
+    private bool _showHouseOfWorship = true;
+    private string _ccliLicenseNumber = "";
+    private string _rtmpUrl = "rtmp://a.rtmp.youtube.com/live2";
 
     public MainWindow()
     {
@@ -41,51 +45,220 @@ public sealed partial class MainWindow : Window
             : "D3D11";
     }
 
-    private async void OnOpenGpuSelector(object sender, RoutedEventArgs e)
+    // MARK: - ProPresenter MenuBar Actions & F1–F7 Clear Shortcuts
+    private void OnNextSlide(object sender, RoutedEventArgs e) => _vm.NextSlide();
+    private void OnPreviousSlide(object sender, RoutedEventArgs e) => _vm.PreviousSlide();
+    private void OnClearAll(object sender, RoutedEventArgs e)
     {
+        _vm.ClearLayers(PrezentLayerFlags.All);
+        _vm.StopAudio();
+    }
+    private void OnClearSlide(object sender, RoutedEventArgs e) => _vm.ClearLayers(PrezentLayerFlags.Slide);
+    private void OnClearMedia(object sender, RoutedEventArgs e) => _vm.ClearLayers(PrezentLayerFlags.Media | PrezentLayerFlags.VideoInput);
+    private void OnClearProps(object sender, RoutedEventArgs e) => _vm.ClearLayers(PrezentLayerFlags.Props);
+    private void OnClearAudio(object sender, RoutedEventArgs e) => _vm.StopAudio();
+    private void OnClearMessage(object sender, RoutedEventArgs e) => _vm.ClearLayers(PrezentLayerFlags.Messages);
+    private void OnClearAnnouncements(object sender, RoutedEventArgs e) => _vm.ClearLayers(PrezentLayerFlags.Announcements);
+    private void OnClearToLogo(object sender, RoutedEventArgs e)
+    {
+        _vm.ClearLayers(PrezentLayerFlags.All);
+        _vm.SetLogo(true);
+    }
+
+    private void OnToggleStageServer(object sender, RoutedEventArgs e)
+    {
+        if (_stageServerRunning)
+        {
+            _vm.StopStageServer();
+            _stageServerRunning = false;
+        }
+        else
+        {
+            _vm.StartStageServer(50050);
+            _stageServerRunning = true;
+        }
+    }
+
+    private void OnExportBundle(object sender, RoutedEventArgs e)
+    {
+        var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "SundayService.pztpkg");
+        _vm.ExportPztpkg(dest, includeMedia: true);
+    }
+
+    private void OnExportCcli(object sender, RoutedEventArgs e)
+    {
+        var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Prezent_CCLI_Report.csv");
+        _vm.ExportCcliReport(dest, "csv");
+    }
+
+    private async void OnOpenSettings(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(0);
+    private async void OnOpenSettingsScreens(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(1);
+
+    private async Task ShowSettingsDialogAsync(int initialPivotIndex)
+    {
+        var pivot = new Pivot { SelectedIndex = initialPivotIndex, Width = 640, Height = 400 };
+
+        // 1. General
+        var howToggle = new ToggleSwitch { Header = "Show House of Worship Integrations (Bibles, SongSelect, PCO, Copyright)", IsOn = _showHouseOfWorship };
+        howToggle.Toggled += (_, _) => _showHouseOfWorship = howToggle.IsOn;
+
+        var localeBox = new ComboBox { Header = "Preferred Language", Width = 220 };
+        string[] locales = { "en", "es", "pt", "fr", "de", "ko", "ar", "he" };
+        foreach (var l in locales) localeBox.Items.Add(l.ToUpperInvariant());
+        localeBox.SelectedIndex = 0;
+        localeBox.SelectionChanged += (_, _) =>
+        {
+            if (localeBox.SelectedIndex >= 0) _vm.SetLocale(locales[localeBox.SelectedIndex]);
+        };
+
+        var ccliBox = new TextBox { Header = "Organization CCLI License #", Text = _ccliLicenseNumber, PlaceholderText = "e.g. 1234567", Width = 220 };
+        ccliBox.TextChanged += (_, _) => _ccliLicenseNumber = ccliBox.Text;
+
+        var generalPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        generalPanel.Children.Add(howToggle);
+        generalPanel.Children.Add(localeBox);
+        generalPanel.Children.Add(ccliBox);
+        pivot.Items.Add(new PivotItem { Header = "General", Content = generalPanel });
+
+        // 2. Screens & Edge Blend
+        var warp = _vm.GetScreenWarp("screen_main");
+        var leftBlend = new Slider { Header = "Left Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.EdgeBlendLeft * 100 };
+        var rightBlend = new Slider { Header = "Right Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.EdgeBlendRight * 100 };
+        void ApplyBlend()
+        {
+            var cfg = _vm.GetScreenWarp("screen_main");
+            cfg.EdgeBlendLeft = (float)(leftBlend.Value / 100.0);
+            cfg.EdgeBlendRight = (float)(rightBlend.Value / 100.0);
+            _vm.SetScreenWarp(cfg);
+        }
+        leftBlend.ValueChanged += (_, _) => ApplyBlend();
+        rightBlend.ValueChanged += (_, _) => ApplyBlend();
+
+        var videoInToggle = new ToggleSwitch { Header = "Enable Live Camera / Video Input (Layer 2)", IsOn = _vm.GetBroadcastStatus().LiveVideoInputEnabled != 0 };
+        videoInToggle.Toggled += (_, _) => _vm.SetLiveVideoInputEnabled(videoInToggle.IsOn);
+
+        var screensPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        screensPanel.Children.Add(leftBlend);
+        screensPanel.Children.Add(rightBlend);
+        screensPanel.Children.Add(videoInToggle);
+        pivot.Items.Add(new PivotItem { Header = "Screens & Inputs", Content = screensPanel });
+
+        // 3. Audio & Network
+        var stageBtn = new Button { Content = _stageServerRunning ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)" };
+        stageBtn.Click += (_, _) =>
+        {
+            OnToggleStageServer(this, new RoutedEventArgs());
+            stageBtn.Content = _stageServerRunning ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)";
+        };
+        var netPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        netPanel.Children.Add(new TextBlock { Text = "Internal Audio Engine: 16-Channel Multi-Bus Routing (FOH / Stream / Stage)", FontSize = 12 });
+        netPanel.Children.Add(stageBtn);
+        netPanel.Children.Add(new TextBlock { Text = "Endpoints: /stage (Confidence) • /remote (Web Control) • /v1/* (Companion / Stream Deck)", FontSize = 11 });
+        pivot.Items.Add(new PivotItem { Header = "Audio & Network", Content = netPanel });
+
+        // 4. GPU & Advanced
         _vm.RefreshGpuAdapters();
-        var combo = new ComboBox { Width = 440 };
+        var gpuCombo = new ComboBox { Header = "Active Direct3D 11 GPU Adapter (NVIDIA / AMD / Intel)", Width = 460 };
         foreach (var adp in _vm.GpuAdapters)
         {
             var mem = adp.IsUnifiedMemory ? $"{adp.SharedMemoryMb} MB Shared" : $"{adp.DedicatedVramMb} MB VRAM";
-            var tag = adp.IsHardwareAccelerated ? "HW" : "SW";
-            combo.Items.Add($"[{tag}] {adp.Vendor} — {adp.Name} ({mem})");
+            gpuCombo.Items.Add($"[{(adp.IsHardwareAccelerated ? "HW" : "SW")}] {adp.Vendor} — {adp.Name} ({mem})");
         }
-        if (_vm.ActiveGpu is not null && _vm.ActiveGpu.AdapterIndex >= 0 && _vm.ActiveGpu.AdapterIndex < combo.Items.Count)
+        if (_vm.ActiveGpu is not null && _vm.ActiveGpu.AdapterIndex >= 0 && _vm.ActiveGpu.AdapterIndex < gpuCombo.Items.Count)
+            gpuCombo.SelectedIndex = _vm.ActiveGpu.AdapterIndex;
+        gpuCombo.SelectionChanged += (_, _) =>
         {
-            combo.SelectedIndex = _vm.ActiveGpu.AdapterIndex;
-        }
-
-        var g = _vm.ActiveGpu;
-        var details = new TextBlock
-        {
-            Text = g is not null
-                ? $"Family: {g.GpuFamily}\nHardware Decode/Encode (DXVA/NVDEC/VCN/QSV): {(g.SupportsHwVideoDecode ? "Enabled" : "Unavailable")}\nZero-Copy NV12 Shader: {(g.SupportsNv12ZeroCopy ? "Enabled" : "Unavailable")}  •  HAP BC1/BC3 GPU Textures: {(g.SupportsBcHapTextures ? "Enabled" : "Unavailable")}"
-                : "No GPU adapter detected.",
-            TextWrapping = TextWrapping.Wrap,
-            FontSize = 12
+            if (gpuCombo.SelectedIndex >= 0)
+            {
+                _vm.SelectGpuAdapter(gpuCombo.SelectedIndex);
+                UpdateGpuBadge();
+            }
         };
 
-        var stack = new StackPanel { Spacing = 10 };
-        stack.Children.Add(details);
-        stack.Children.Add(new TextBlock { Text = "Select Active Graphics Adapter (NVIDIA / AMD / Intel):", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 12 });
-        stack.Children.Add(combo);
+        var advPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        advPanel.Children.Add(gpuCombo);
+        advPanel.Children.Add(new TextBlock { Text = "Prezent v1.3 • Core ABI v9 • Direct3D 11.1 HLSL Hardware Acceleration", FontSize = 11 });
+        pivot.Items.Add(new PivotItem { Header = "GPU & Advanced", Content = advPanel });
 
         var dlg = new ContentDialog
         {
             XamlRoot = Content.XamlRoot,
-            Title = "GPU Hardware Acceleration",
-            Content = stack,
-            PrimaryButtonText = "Apply GPU",
-            CloseButtonText = "Close",
-            DefaultButton = ContentDialogButton.Primary
+            Title = "Prezent Settings",
+            Content = pivot,
+            CloseButtonText = "Done"
         };
-        if (await dlg.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0)
-        {
-            _vm.SelectGpuAdapter(combo.SelectedIndex);
-            UpdateGpuBadge();
-        }
+        await dlg.ShowAsync();
     }
+
+    private async void OnOpenCaptureSettings(object sender, RoutedEventArgs e)
+    {
+        var prod = _vm.GetProductionStatus();
+        var rtmpBox = new TextBox { Header = "RTMP / RTMPS Server URL", Text = _rtmpUrl, Width = 440 };
+        rtmpBox.TextChanged += (_, _) => _rtmpUrl = rtmpBox.Text;
+
+        var recBtn = new Button { Content = prod.IsRecording != 0 ? "Stop Local MP4 Recording" : "Start Hardware MP4 Recording (Desktop)" };
+        recBtn.Click += (_, _) =>
+        {
+            if (_vm.GetProductionStatus().IsRecording != 0)
+            {
+                _vm.StopProgramRecording();
+                recBtn.Content = "Start Hardware MP4 Recording (Desktop)";
+            }
+            else
+            {
+                var outPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Prezent_Program.mp4");
+                _vm.StartProgramRecording(outPath, 8000, useHevc: false);
+                recBtn.Content = "Stop Local MP4 Recording";
+            }
+        };
+
+        var streamBtn = new Button { Content = prod.IsStreamingRtmp != 0 ? "Stop RTMP Live Stream" : "Start RTMP Live Stream" };
+        streamBtn.Click += (_, _) =>
+        {
+            var running = _vm.GetProductionStatus().IsStreamingRtmp != 0;
+            _vm.SetRtmpStream(!running, _rtmpUrl, 6000);
+            streamBtn.Content = !running ? "Stop RTMP Live Stream" : "Start RTMP Live Stream";
+        };
+
+        var stack = new StackPanel { Spacing = 10 };
+        stack.Children.Add(rtmpBox);
+        stack.Children.Add(recBtn);
+        stack.Children.Add(streamBtn);
+
+        var dlg = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Capture Settings (Disk & RTMP)",
+            Content = stack,
+            CloseButtonText = "Close"
+        };
+        await dlg.ShowAsync();
+    }
+
+    private async void OnOpenKeyMappings(object sender, RoutedEventArgs e)
+    {
+        var txt = new TextBlock
+        {
+            Text = "F1 — Clear All   |   F2 — Clear Slide   |   F3 — Clear Media\n" +
+                   "F4 — Clear Props |   F5 — Clear Audio   |   F6 — Clear Message\n" +
+                   "F7 — Clear Announcements\n\n" +
+                   "Ctrl+1 — Toggle Audience Output   |   Ctrl+2 — Toggle Stage Server\n" +
+                   "Ctrl+Alt+1 — Configure Screens    |   Ctrl+R — Reflow / Lyric Editor\n" +
+                   "Ctrl+, — Open Settings            |   Ctrl+N — New Song",
+            FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
+            FontSize = 12
+        };
+        var dlg = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "ProPresenter-Mirrored Key Mappings",
+            Content = txt,
+            CloseButtonText = "Close"
+        };
+        await dlg.ShowAsync();
+    }
+
+    private async void OnOpenGpuSelector(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(3);
 
     private void OnStudioModeChecked(object sender, RoutedEventArgs e)
     {
@@ -189,7 +362,7 @@ public sealed partial class MainWindow : Window
         var dialog = new ContentDialog
         {
             XamlRoot = Content.XamlRoot,
-            Title = "URL Lyric Importer & Lyric Editor",
+            Title = "Reflow / URL Lyric Editor",
             Content = panel,
             PrimaryButtonText = "Save & Add to Schedule",
             SecondaryButtonText = "Save to Library",

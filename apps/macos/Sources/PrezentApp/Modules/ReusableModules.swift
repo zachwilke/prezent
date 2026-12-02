@@ -163,11 +163,47 @@ public struct SlideDeckPanel: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(headerTitle.uppercased())
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+
+                if store.slideDestinationStageOnly {
+                    Button(action: { store.slideDestinationStageOnly = false }) {
+                        Text("STAGE ONLY")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(BrandTokens.Semantic.tallyLive.swiftUIColor)
+                            .foregroundColor(.white)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Slide Destination is Stage Only (⌘0) — click to restore Audience + Stage")
+                }
+
                 Spacer()
+
+                // ProPresenter Slide View Mode Switcher (Grid / Table / Easy)
+                HStack(spacing: 2) {
+                    ForEach(SlideViewMode.allCases) { mode in
+                        let active = store.slideViewMode == mode
+                        Button(action: { store.slideViewMode = mode }) {
+                            Image(systemName: mode.icon)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .frame(width: 24, height: 20)
+                                .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                .background(active ? BrandTokens.BoothDark.surfaceCanvas.swiftUIColor : Color.clear)
+                                .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(mode.rawValue) View")
+                    }
+                }
+                .padding(2)
+                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .cornerRadius(5)
+
                 Image(systemName: directFireLive ? "bolt.fill" : "eye.fill")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(directFireLive
@@ -176,72 +212,170 @@ public struct SlideDeckPanel: View {
                     .help(directFireLive ? "1-Click Live Mode" : "Click to Preview Mode")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
             .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
 
             Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
 
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 10) {
-                    ForEach(slides) { slide in
-                        let isLive = slide.itemId == store.liveItemId && slide.index == store.liveSlideIndex
-                        let isPreview = slide.itemId == store.previewItemId && slide.index == store.previewSlideIndex
+                switch store.slideViewMode {
+                case .grid:
+                    LazyVGrid(columns: columns, spacing: 10) {
+                        ForEach(slides) { slide in
+                            slideCard(slide)
+                        }
+                    }
+                    .padding(12)
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
+                case .table:
+                    LazyVStack(spacing: 6) {
+                        ForEach(slides) { slide in
+                            let isLive = slide.itemId == store.liveItemId && slide.index == store.liveSlideIndex
+                            let isPreview = slide.itemId == store.previewItemId && slide.index == store.previewSlideIndex
+                            HStack(spacing: 12) {
                                 Text(slide.groupLabel)
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundColor(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
                                     .background(colorFromHex(slide.groupColorHex))
                                     .cornerRadius(4)
+                                    .frame(width: 78, alignment: .leading)
+                                Text(slide.text.replacingOccurrences(of: "\n", with: " / "))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                    .lineLimit(2)
                                 Spacer()
                                 Text("#\(slide.index + 1)")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
                             }
-                            Text(slide.text)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity, minHeight: 74, alignment: .center)
-                                .padding(.horizontal, 6)
-                        }
-                        .padding(8)
-                        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
-                        .cornerRadius(8)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(
-                                    isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor :
-                                    (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor :
-                                     BrandTokens.BoothDark.borderSubtle.swiftUIColor),
-                                    lineWidth: (isLive || isPreview) ? 2.5 : 1
-                                )
-                        )
-                        .onTapGesture {
-                            if directFireLive {
-                                store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index)
-                            } else {
-                                store.handleSlideClick(itemId: slide.itemId, slideIndex: slide.index)
-                            }
-                        }
-                        .onTapGesture(count: 2) {
-                            store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                            .cornerRadius(6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.BoothDark.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2 : 1)
+                            )
+                            .onTapGesture { triggerSlideTap(slide) }
+                            .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
                         }
                     }
+                    .padding(12)
+
+                case .easy:
+                    LazyVStack(spacing: 10) {
+                        ForEach(slides) { slide in
+                            let isLive = slide.itemId == store.liveItemId && slide.index == store.liveSlideIndex
+                            let isPreview = slide.itemId == store.previewItemId && slide.index == store.previewSlideIndex
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(slide.groupLabel)
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(colorFromHex(slide.groupColorHex))
+                                        .cornerRadius(4)
+                                    Spacer()
+                                    Text("#\(slide.index + 1)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                                }
+                                Text(slide.text)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(12)
+                            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.BoothDark.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2.5 : 1)
+                            )
+                            .onTapGesture { triggerSlideTap(slide) }
+                            .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
+                        }
+                    }
+                    .padding(12)
                 }
-                .padding(12)
             }
         }
         .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+    }
+
+    private func triggerSlideTap(_ slide: SlideModel) {
+        if directFireLive {
+            store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index)
+        } else {
+            store.handleSlideClick(itemId: slide.itemId, slideIndex: slide.index)
+        }
+    }
+
+    private func slideCard(_ slide: SlideModel) -> some View {
+        let isLive = slide.itemId == store.liveItemId && slide.index == store.liveSlideIndex
+        let isPreview = slide.itemId == store.previewItemId && slide.index == store.previewSlideIndex
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(slide.groupLabel)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(colorFromHex(slide.groupColorHex))
+                    .cornerRadius(4)
+                Spacer()
+                Text("#\(slide.index + 1)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+            }
+            Text(slide.text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 74, alignment: .center)
+                .padding(.horizontal, 6)
+        }
+        .padding(8)
+        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor :
+                    (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor :
+                     BrandTokens.BoothDark.borderSubtle.swiftUIColor),
+                    lineWidth: (isLive || isPreview) ? 2.5 : 1
+                )
+        )
+        .onTapGesture { triggerSlideTap(slide) }
+        .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
+        .contextMenu {
+            Button("Fire Slide Live") { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
+            if !store.macros.isEmpty {
+                Menu("Add Action (Attach Macro)") {
+                    ForEach(store.macros) { macro in
+                        Button(macro.name) {
+                            store.attachMacroToSlide(itemId: slide.itemId, slideIndex: slide.index, macroId: macro.id)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Edit in Reflow / Lyric Editor") {
+                store.openExistingSongInLyricEditor(itemId: slide.itemId)
+            }
+        }
     }
 }
 
 public struct ScriptureDockPanel: View {
     @ObservedObject var store: EngineStore
     @State private var showBibleSettingsPopover = false
+    @State private var showBibleOptionsPopover = false
     @State private var pasteRefHint = ""
     @State private var pasteRawText = ""
 
@@ -309,6 +443,58 @@ public struct ScriptureDockPanel: View {
                     disabled: store.scripturePreviewRef.isEmpty
                 ) {
                     store.addScriptureToSchedule()
+                }
+
+                BoothIconButton(
+                    systemImage: "slider.horizontal.3",
+                    tooltip: "Bible Display Options (Verse Numbers, Break on Verse, Reference, Parallel Translation)"
+                ) {
+                    showBibleOptionsPopover = true
+                }
+                .popover(isPresented: $showBibleOptionsPopover, arrowEdge: .top) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("Bible Options", systemImage: "book.closed.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+
+                        Toggle("Show Verse Numbers", isOn: $store.bibleShowVerseNumbers)
+                            .toggleStyle(.switch)
+                            .font(.system(size: 11.5))
+
+                        Toggle("Break on New Verse", isOn: $store.bibleBreakOnNewVerse)
+                            .toggleStyle(.switch)
+                            .font(.system(size: 11.5))
+
+                        HStack {
+                            Text("Reference Display").font(.system(size: 11.5))
+                            Spacer()
+                            Picker("", selection: $store.bibleReferenceMode) {
+                                Text("Each Slide").tag("each")
+                                Text("Last Slide").tag("last")
+                                Text("None").tag("none")
+                            }
+                            .labelsHidden()
+                            .frame(width: 115)
+                        }
+
+                        HStack {
+                            Text("Parallel Translation (+)").font(.system(size: 11.5))
+                            Spacer()
+                            Picker("", selection: $store.bibleParallelTranslation) {
+                                Text("Off").tag("")
+                                Text("BSB").tag("BSB")
+                                Text("ESV").tag("ESV")
+                                Text("NIV").tag("NIV")
+                                Text("NLT").tag("NLT")
+                                Text("NASB").tag("NASB")
+                                Text("KJV").tag("KJV")
+                            }
+                            .labelsHidden()
+                            .frame(width: 90)
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 300)
                 }
 
                 BoothIconButton(
@@ -584,29 +770,39 @@ public struct ClearControlStrip: View {
     @ObservedObject var store: EngineStore
 
     public var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             BoothIconButton(
                 systemImage: "xmark.circle.fill",
                 label: "Clear",
-                tooltip: "Clear All Layers",
+                tooltip: "Clear All Layers (F1)",
                 tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
                 isProminent: true
             ) {
-                store.clearLayers(UInt32(PREZENT_LAYER_ALL.rawValue))
+                store.clearAllLayers()
             }
 
-            BoothIconButton(
-                systemImage: "text.aligncenter",
-                tooltip: "Clear Slide Layer"
-            ) {
-                store.clearLayers(UInt32(PREZENT_LAYER_SLIDE.rawValue))
+            BoothIconButton(systemImage: "text.aligncenter", tooltip: "Clear Slide Layer (F2)") {
+                store.clearSlideLayer()
             }
 
-            BoothIconButton(
-                systemImage: "photo",
-                tooltip: "Clear Media Background"
-            ) {
-                store.clearLayers(UInt32(PREZENT_LAYER_MEDIA.rawValue))
+            BoothIconButton(systemImage: "photo", tooltip: "Clear Media / Video Input (F3)") {
+                store.clearMediaLayer()
+            }
+
+            BoothIconButton(systemImage: "pin.slash", tooltip: "Clear Props (F4)") {
+                store.clearPropsLayer()
+            }
+
+            BoothIconButton(systemImage: "speaker.slash", tooltip: "Clear Audio (F5)") {
+                store.clearAudioLayer()
+            }
+
+            BoothIconButton(systemImage: "bell.slash", tooltip: "Clear Message (F6)") {
+                store.clearMessageLayer()
+            }
+
+            BoothIconButton(systemImage: "megaphone", tooltip: "Clear Announcements (F7)") {
+                store.clearAnnouncementsLayer()
             }
 
             BoothIconButton(
@@ -620,19 +816,18 @@ public struct ClearControlStrip: View {
 
             BoothIconButton(
                 systemImage: "sparkles",
-                tooltip: store.isLogoActive ? "Hide Logo" : "Show Logo",
+                tooltip: store.isLogoActive ? "Hide Logo" : "Clear to Logo",
                 tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
                 isActive: store.isLogoActive
             ) {
-                store.toggleLogo()
+                if store.isLogoActive { store.toggleLogo() } else { store.clearToLogo() }
             }
 
             Spacer()
 
             BoothIconButton(
                 systemImage: store.isAudienceOutputOpen ? "tv.slash.fill" : "tv.fill",
-                label: store.isAudienceOutputOpen ? "Stop" : "Output",
-                tooltip: store.isAudienceOutputOpen ? "Close Audience Display" : "Open Fullscreen Audience Output",
+                tooltip: store.isAudienceOutputOpen ? "Disable Audience Output (⌘1)" : "Enable Audience Output (⌘1)",
                 tint: store.isAudienceOutputOpen
                     ? BrandTokens.Semantic.tallyLive.swiftUIColor
                     : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
