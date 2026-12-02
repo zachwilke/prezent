@@ -96,7 +96,8 @@ fragment float4 prezent_layer_blit_fs(
         c = float4(clamp(float3(y + co - cg, y + cg, y - co - cg), 0.0, 1.0), 1.0);
     }
     float blend = compute_blend_mask(in.uv, u);
-    return float4(c.rgb * u.tint.rgb * blend, c.a * u.opacity * blend);
+    float alpha_scale = u.opacity * blend;
+    return float4(c.rgb * u.tint.rgb * alpha_scale, c.a * alpha_scale);
 }
 
 // Zero-copy Apple Media Engine VideoToolbox Bi-Planar NV12 (420v) -> RGB BT.709 shader
@@ -117,5 +118,6 @@ fragment float4 prezent_nv12_blit_fs(
         y + 2.11240179 * cb
     ), 0.0, 1.0);
     float blend = compute_blend_mask(in.uv, u);
-    return float4(rgb * u.tint.rgb * blend, u.opacity * blend);
+    float alpha_scale = u.opacity * blend;
+    return float4(rgb * u.tint.rgb * alpha_scale, alpha_scale);
 }

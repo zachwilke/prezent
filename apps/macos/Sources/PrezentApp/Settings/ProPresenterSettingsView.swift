@@ -246,6 +246,21 @@ public struct ProPresenterSettingsView: View {
                     .frame(width: 240)
                 }
 
+                HStack {
+                    Text("Slide Transition")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Picker("", selection: $store.slideTransitionMs) {
+                        Text("Cut (Instant · 0 ms)").tag(0)
+                        Text("Fast Dissolve (150 ms)").tag(150)
+                        Text("Smooth Dissolve (220 ms)").tag(220)
+                        Text("Worship Dissolve (400 ms)").tag(400)
+                        Text("Slow Fade (700 ms)").tag(700)
+                    }
+                    .labelsHidden()
+                    .frame(width: 240)
+                }
+
                 Toggle("Show House of Worship Integrations (Bibles, SongSelect, PCO, Copyright)", isOn: $store.showHouseOfWorshipIntegrations)
                     .toggleStyle(.switch)
                     .font(.system(size: 12))

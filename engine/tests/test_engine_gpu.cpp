@@ -143,8 +143,19 @@ int main() {
     EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
     EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 1) == PREZENT_OK);
     EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
-    // Mid-crossfade transition MUST request continuous VSync redraws!
+    // Mid-crossfade transition MUST request continuous VSync redraws, then cleanly finish and return to zero-idle!
     EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(260));
+    EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+
+    // Instant Cut (0 ms transition) MUST switch slides immediately with zero lingering crossfade!
+    EXPECT_TRUE(prezent_set_transition_duration_ms(core, 0) == PREZENT_OK);
+    EXPECT_TRUE(prezent_get_transition_duration_ms(core) == 0u);
+    EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 2) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+    EXPECT_TRUE(prezent_set_transition_duration_ms(core, 220) == PREZENT_OK);
 
     // Verify High-Refresh-Rate Video Config (120/144/240 Hz, 10-bit HDR P010, VSync) & Telemetry
     PrezentVideoPlaybackConfig vcfg{};

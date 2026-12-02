@@ -160,12 +160,23 @@ public struct MetalLiveSurfaceView: NSViewRepresentable {
                 store.attachMetalLayer(layer, size: size)
             }
         }
+        view.onWindowDisplayLinkSource = { hostView in
+            Task { @MainActor in
+                store.bindDisplayLink(to: hostView)
+            }
+        }
         return view
     }
 
     public func updateNSView(_ nsView: MetalContainerNSView, context: Context) {
-        if let metalLayer = nsView.metalLayer {
-            store.attachMetalLayer(metalLayer, size: nsView.bounds.size)
+        // NEVER reconfigure or resize CAMetalLayer on routine SwiftUI state updates (like slide clicks!) —
+        // only attach once if not yet bound, using true Retina pixel dimensions!
+        if !nsView.hasReportedLayer, let metalLayer = nsView.metalLayer, nsView.bounds.width > 0, nsView.bounds.height > 0 {
+            let scale = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let pixelSize = CGSize(width: max(1, nsView.bounds.width * scale), height: max(1, nsView.bounds.height * scale))
+            nsView.hasReportedLayer = true
+            nsView.lastReportedPixelSize = pixelSize
+            store.attachMetalLayer(metalLayer, size: pixelSize)
         }
     }
 }
@@ -173,6 +184,9 @@ public struct MetalLiveSurfaceView: NSViewRepresentable {
 public final class MetalContainerNSView: NSView {
     public var metalLayer: CAMetalLayer?
     public var onLayerReady: ((CAMetalLayer, CGSize) -> Void)?
+    public var onWindowDisplayLinkSource: ((NSView) -> Void)?
+    public var hasReportedLayer: Bool = false
+    public var lastReportedPixelSize: CGSize = .zero
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -189,14 +203,28 @@ public final class MetalContainerNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            onWindowDisplayLinkSource?(self)
+        }
+    }
+
     public override func layout() {
         super.layout()
         guard let metalLayer else { return }
         metalLayer.frame = bounds
-        let scale = window?.backingScaleFactor ?? 2.0
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         metalLayer.contentsScale = scale
-        let pixelSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
-        onLayerReady?(metalLayer, pixelSize)
+        let pixelSize = CGSize(
+            width: max(1, round(bounds.width * scale)),
+            height: max(1, round(bounds.height * scale))
+        )
+        if !hasReportedLayer || pixelSize != lastReportedPixelSize {
+            hasReportedLayer = true
+            lastReportedPixelSize = pixelSize
+            onLayerReady?(metalLayer, pixelSize)
+        }
     }
 }
 
@@ -510,7 +538,6 @@ public struct SlideDeckPanel: View {
                                     .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2.5 : 1)
                             )
                             .onTapGesture { triggerSlideTap(slide) }
-                            .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
                         }
                     }
                     .padding(12)
@@ -521,7 +548,9 @@ public struct SlideDeckPanel: View {
     }
 
     private func triggerSlideTap(_ slide: SlideModel) {
-        if directFireLive {
+        // Immediate 0 ms click handling (no SwiftUI double-tap disambiguation freeze!)
+        let clickCount = NSApp.currentEvent?.clickCount ?? 1
+        if directFireLive || clickCount >= 2 {
             store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index)
         } else {
             store.handleSlideClick(itemId: slide.itemId, slideIndex: slide.index)
@@ -585,7 +614,6 @@ public struct SlideDeckPanel: View {
                 )
         )
         .onTapGesture { triggerSlideTap(slide) }
-        .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
         .contextMenu {
             Button("Fire Slide Live") { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
             if !store.macros.isEmpty {

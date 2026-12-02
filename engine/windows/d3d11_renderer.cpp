@@ -131,7 +131,8 @@ float4 prezent_layer_blit_fs(QuadVertexOut i) : SV_Target {
         c = float4(saturate(float3(y + co - cg, y + cg, y - co - cg)), 1.0);
     }
     float blend = compute_blend_mask(i.uv);
-    return float4(c.rgb * tint.rgb * blend, c.a * opacity * blend);
+    float alpha_scale = opacity * blend;
+    return float4(c.rgb * tint.rgb * alpha_scale, c.a * alpha_scale);
 }
 
 float4 prezent_nv12_blit_fs(QuadVertexOut i) : SV_Target {
@@ -146,7 +147,8 @@ float4 prezent_nv12_blit_fs(QuadVertexOut i) : SV_Target {
         y + 2.11240179 * cb
     ));
     float blend = compute_blend_mask(i.uv);
-    return float4(rgb * tint.rgb * blend, opacity * blend);
+    float alpha_scale = opacity * blend;
+    return float4(rgb * tint.rgb * alpha_scale, alpha_scale);
 }
 )HLSL";
 
@@ -1278,7 +1280,7 @@ struct PrezentRenderer {
         auto compile_or_load = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) -> bool {
             std::wstring cache_file;
             if (!cache_dir.empty()) {
-                cache_file = cache_dir + L"\\v1_" + utf8_to_wide(entry) + L".dxbc";
+                cache_file = cache_dir + L"\\v2_" + utf8_to_wide(entry) + L".dxbc";
                 std::ifstream in(cache_file, std::ios::binary | std::ios::ate);
                 if (in) {
                     const std::streamsize sz = in.tellg();
@@ -1637,13 +1639,21 @@ struct PrezentRenderer {
 
         if (snap.frame_revision != cached_revision) {
             cached_revision = snap.frame_revision;
-            prev_slide_tex = slide_tex;
-            prev_slide_srv = slide_srv;
+            ComPtr<ID3D11Texture2D> previous_tex = slide_tex;
+            ComPtr<ID3D11ShaderResourceView> previous_srv = slide_srv;
             slide_tex.Reset();
             slide_srv.Reset();
             cached_slide_rgba.clear();
-            transition_duration_sec = std::max(0.05f, static_cast<float>(snap.transition_duration_ms) / 1000.0f);
-            transition_start = std::chrono::steady_clock::now();
+            if (snap.transition_duration_ms == 0 || !previous_srv) {
+                prev_slide_tex.Reset();
+                prev_slide_srv.Reset();
+                transition_duration_sec = 0.0f;
+            } else {
+                prev_slide_tex = previous_tex;
+                prev_slide_srv = previous_srv;
+                transition_duration_sec = static_cast<float>(snap.transition_duration_ms) / 1000.0f;
+                transition_start = std::chrono::steady_clock::now();
+            }
 
             if (!snap.is_blackout && core && prezent_has_deterministic_text_engine(core)) {
                 const bool has_any_overlay =
@@ -2052,14 +2062,19 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
     renderer->video_player.read_next_frame(renderer->device.Get(), renderer->context.Get());
 
     float alpha_t = 1.0f;
-    if (renderer->prev_slide_srv) {
+    if (renderer->prev_slide_srv && renderer->transition_duration_sec > 0.001f) {
         const float elapsed = std::chrono::duration<float>(
             std::chrono::steady_clock::now() - renderer->transition_start).count();
-        alpha_t = std::clamp(elapsed / renderer->transition_duration_sec, 0.0f, 1.0f);
-        if (alpha_t >= 1.0f) {
+        const float lin = std::clamp(elapsed / renderer->transition_duration_sec, 0.0f, 1.0f);
+        alpha_t = lin * lin * (3.0f - 2.0f * lin);
+        if (lin >= 1.0f) {
             renderer->prev_slide_srv.Reset();
             renderer->prev_slide_tex.Reset();
+            alpha_t = 1.0f;
         }
+    } else {
+        renderer->prev_slide_srv.Reset();
+        renderer->prev_slide_tex.Reset();
     }
 
     renderer->render_target(renderer->preview, snap, alpha_t, !renderer->audience.swap_chain);

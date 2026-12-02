@@ -965,6 +965,14 @@ PREZENT_API PrezentStatus prezent_atem_send_command(
     const char* command_kind,
     int32_t param);
 
+/* Slide transition timing (0 = instant Cut, 1..5000 = smooth GPU dissolve in ms) */
+PREZENT_API PrezentStatus prezent_set_transition_duration_ms(
+    PrezentEngine* engine,
+    uint32_t duration_ms);
+
+PREZENT_API uint32_t prezent_get_transition_duration_ms(
+    const PrezentEngine* engine);
+
 #ifdef __cplusplus
 }
 #endif

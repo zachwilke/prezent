@@ -287,7 +287,9 @@ fragment float4 prezent_layer_blit_fs(
         c = float4(clamp(float3(y + co - cg, y + cg, y - co - cg), 0.0, 1.0), 1.0);
     }
     float blend = compute_blend_mask(in.uv, u);
-    return float4(c.rgb * u.tint.rgb * blend, c.a * u.opacity * blend);
+    // Premultiplied alpha pipeline (SRC=ONE, DST=ONE_MINUS_SRC_ALPHA): scale BOTH rgb and a by opacity!
+    float alpha_scale = u.opacity * blend;
+    return float4(c.rgb * u.tint.rgb * alpha_scale, c.a * alpha_scale);
 }
 
 fragment float4 prezent_nv12_blit_fs(
@@ -307,7 +309,8 @@ fragment float4 prezent_nv12_blit_fs(
         y + 2.11240179 * cb
     ), 0.0, 1.0);
     float blend = compute_blend_mask(in.uv, u);
-    return float4(rgb * u.tint.rgb * blend, u.opacity * blend);
+    float alpha_scale = u.opacity * blend;
+    return float4(rgb * u.tint.rgb * alpha_scale, alpha_scale);
 }
 )MSL";
 
@@ -1381,7 +1384,7 @@ struct PrezentRenderer {
             if (caches.count > 0) {
                 NSURL* dir = [caches[0] URLByAppendingPathComponent:@"Prezent" isDirectory:YES];
                 [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                archiveUrl = [dir URLByAppendingPathComponent:@"metal_pipelines_v1.binarchive"];
+                archiveUrl = [dir URLByAppendingPathComponent:@"metal_pipelines_v2.binarchive"];
                 MTLBinaryArchiveDescriptor* archDesc = [[MTLBinaryArchiveDescriptor alloc] init];
                 if ([[NSFileManager defaultManager] fileExistsAtPath:archiveUrl.path]) {
                     archDesc.url = archiveUrl;
@@ -1827,13 +1830,19 @@ PrezentStatus prezent_render_attach_preview_surface(
     uint32_t height) {
     if (!renderer || !native_surface_handle) return PREZENT_ERR_INVALID_ARG;
     CAMetalLayer* layer = (__bridge CAMetalLayer*)native_surface_handle;
-    configure_metal_layer(layer, renderer->device, &renderer->video_config);
-    if (width > 0 && height > 0) {
+    CAMetalLayer* existing = renderer->preview_layer;
+    // Only reconfigure CAMetalLayer when layer or device changes — avoids flushing drawables mid-transition!
+    if (existing != layer || layer.device != renderer->device) {
+        configure_metal_layer(layer, renderer->device, &renderer->video_config);
+        renderer->preview_layer = layer;
+    }
+    if (width > 0 && height > 0 && (renderer->preview_w != width || renderer->preview_h != height ||
+                                    static_cast<uint32_t>(layer.drawableSize.width) != width ||
+                                    static_cast<uint32_t>(layer.drawableSize.height) != height)) {
         layer.drawableSize = CGSizeMake(width, height);
         renderer->preview_w = width;
         renderer->preview_h = height;
     }
-    renderer->preview_layer = layer;
     return PREZENT_OK;
 }
 
@@ -1976,21 +1985,32 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
     renderer->sync_broadcast_and_audio(snap);
 
     if (snap.frame_revision != renderer->cached_revision) {
-        renderer->prev_slide_tex = renderer->cached_slide_tex;
+        id<MTLTexture> previous = renderer->cached_slide_tex;
         renderer->cached_slide_tex = rasterize_slide_overlay(renderer->core, renderer->device, snap, 1920, 1080);
         renderer->cached_revision = snap.frame_revision;
-        renderer->transition_duration_sec = std::max(0.05f, static_cast<float>(snap.transition_duration_ms) / 1000.0f);
-        renderer->transition_start = std::chrono::steady_clock::now();
+        if (snap.transition_duration_ms == 0 || previous == nil) {
+            renderer->prev_slide_tex = nil;
+            renderer->transition_duration_sec = 0.0f;
+        } else {
+            renderer->prev_slide_tex = previous;
+            renderer->transition_duration_sec = static_cast<float>(snap.transition_duration_ms) / 1000.0f;
+            renderer->transition_start = std::chrono::steady_clock::now();
+        }
     }
 
     float alpha_t = 1.0f;
-    if (renderer->prev_slide_tex) {
+    if (renderer->prev_slide_tex && renderer->transition_duration_sec > 0.001f) {
         const float elapsed = std::chrono::duration<float>(
             std::chrono::steady_clock::now() - renderer->transition_start).count();
-        alpha_t = std::clamp(elapsed / renderer->transition_duration_sec, 0.0f, 1.0f);
-        if (alpha_t >= 1.0f) {
+        const float lin = std::clamp(elapsed / renderer->transition_duration_sec, 0.0f, 1.0f);
+        // Smoothstep S-curve for silky broadcast dissolve
+        alpha_t = lin * lin * (3.0f - 2.0f * lin);
+        if (lin >= 1.0f) {
             renderer->prev_slide_tex = nil;
+            alpha_t = 1.0f;
         }
+    } else {
+        renderer->prev_slide_tex = nil;
     }
 
     const MetalVideoFrame camera_frame = renderer->camera_active

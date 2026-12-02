@@ -1144,6 +1144,12 @@ public static partial class PrezentNative
     [LibraryImport(CoreLib, EntryPoint = "prezent_atem_send_command", StringMarshalling = StringMarshalling.Utf8)]
     public static partial PrezentStatus AtemSendCommand(nint engine, string commandKind, int param);
 
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_transition_duration_ms")]
+    public static partial PrezentStatus SetTransitionDurationMs(nint engine, uint durationMs);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_transition_duration_ms")]
+    public static partial uint GetTransitionDurationMs(nint engine);
+
     public static unsafe string ConvertRtfToPlainText(string rtf)
     {
         var inputBytes = Encoding.UTF8.GetBytes(rtf);

@@ -197,6 +197,8 @@ public:
 
     PrezentRenderSnapshot render_snapshot() const;
     PrezentRenderSnapshot render_snapshot_for_screen(std::string_view screen_id) const;
+    void set_transition_duration_ms(uint32_t duration_ms);
+    uint32_t transition_duration_ms() const;
 
 private:
     void persist_journal_locked();
@@ -230,6 +232,7 @@ private:
     std::string rtmp_url_;
 
     std::string active_preview_screen_id_ = "screen_main";
+    uint32_t transition_duration_ms_ = 220;
     std::string announcement_text_;
     std::string active_message_text_;
     std::chrono::steady_clock::time_point message_expires_at_{};

@@ -283,6 +283,19 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         private set { if (_isAudienceOutputOpen != value) { _isAudienceOutputOpen = value; OnPropertyChanged(); } }
     }
 
+    public uint TransitionDurationMs
+    {
+        get => _core != 0 ? PrezentNative.GetTransitionDurationMs(_core) : 0;
+        set
+        {
+            if (_core != 0)
+            {
+                PrezentNative.SetTransitionDurationMs(_core, value);
+                OnPropertyChanged();
+            }
+        }
+    }
+
     public bool HasDeterministicTextEngine => PrezentNative.HasDeterministicTextEngine(_core);
 
     public EngineViewModel(string dbPath, bool enableGpuRenderer = false, bool deferSecondaryRefresh = false)

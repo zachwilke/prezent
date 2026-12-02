@@ -89,7 +89,8 @@ float4 prezent_layer_blit_fs(QuadVertexOut i) : SV_Target {
         c = float4(saturate(float3(y + co - cg, y + cg, y - co - cg)), 1.0);
     }
     float blend = compute_blend_mask(i.uv);
-    return float4(c.rgb * tint.rgb * blend, c.a * opacity * blend);
+    float alpha_scale = opacity * blend;
+    return float4(c.rgb * tint.rgb * alpha_scale, c.a * alpha_scale);
 }
 
 // Zero-copy DXVA2/D3D11 NV12 Hardware Video Decoder (NVIDIA NVDEC / AMD VCN / Intel Quick Sync)
@@ -106,5 +107,6 @@ float4 prezent_nv12_blit_fs(QuadVertexOut i) : SV_Target {
         y + 2.11240179 * cb
     ));
     float blend = compute_blend_mask(i.uv);
-    return float4(rgb * tint.rgb * blend, opacity * blend);
+    float alpha_scale = opacity * blend;
+    return float4(rgb * tint.rgb * alpha_scale, alpha_scale);
 }

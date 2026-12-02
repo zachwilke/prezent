@@ -1230,4 +1230,15 @@ PrezentStatus prezent_atem_send_command(PrezentEngine* engine, const char* comma
     return engine->impl->decklink_engine().send_atem_command(command_kind, param) ? PREZENT_OK : PREZENT_ERR_IO;
 }
 
+PrezentStatus prezent_set_transition_duration_ms(PrezentEngine* engine, uint32_t duration_ms) {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->set_transition_duration_ms(duration_ms);
+    return PREZENT_OK;
+}
+
+uint32_t prezent_get_transition_duration_ms(const PrezentEngine* engine) {
+    if (!engine || !engine->impl) return 0;
+    return engine->impl->transition_duration_ms();
+}
+
 } // extern "C"

@@ -1342,7 +1342,7 @@ PrezentRenderSnapshot ShowEngine::build_snapshot_locked(std::string_view screen_
     snap.workspace_mode = state_.workspace_mode;
     snap.is_blackout = state_.is_blackout;
     snap.is_logo_active = state_.is_logo_active;
-    snap.transition_duration_ms = 350;
+    snap.transition_duration_ms = transition_duration_ms_;
     snap.theme_style = theme_style;
     snap.transparent_background = transparent_bg;
     snap.mask_enabled = mask_enabled_;
@@ -1449,6 +1449,16 @@ PrezentRenderSnapshot ShowEngine::render_snapshot() const {
 PrezentRenderSnapshot ShowEngine::render_snapshot_for_screen(std::string_view screen_id) const {
     std::lock_guard<std::mutex> lock(mu_);
     return build_snapshot_locked(screen_id);
+}
+
+void ShowEngine::set_transition_duration_ms(uint32_t duration_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    transition_duration_ms_ = std::min<uint32_t>(duration_ms, 5000u);
+}
+
+uint32_t ShowEngine::transition_duration_ms() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return transition_duration_ms_;
 }
 
 void ShowEngine::persist_journal_locked() {
