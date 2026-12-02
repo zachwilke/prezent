@@ -431,4 +431,17 @@ using (var bigVm = new EngineViewModel(":memory:", enableGpuRenderer: false))
     try { File.Delete(bundlePath); } catch { }
 }
 
+// Keep-Awake / Sleep Prevention Option (Default ON, Toggleable OFF/ON, Released on Dispose)
+using (var powerVm = new EngineViewModel(":memory:", enableGpuRenderer: false))
+{
+    AssertTrue(powerVm.PreventSleepWhileOpen, "PreventSleepWhileOpen must default to ON");
+    AssertTrue(powerVm.IsSleepAssertionActive, "Sleep assertion must be active by default");
+    powerVm.SetPreventSleepWhileOpen(false);
+    AssertTrue(!powerVm.PreventSleepWhileOpen && !powerVm.IsSleepAssertionActive,
+        "Toggling PreventSleepWhileOpen OFF must release sleep assertion");
+    powerVm.PreventSleepWhileOpen = true;
+    AssertTrue(powerVm.PreventSleepWhileOpen && powerVm.IsSleepAssertionActive,
+        "Toggling PreventSleepWhileOpen back ON must re-acquire sleep assertion");
+}
+
 Console.WriteLine("All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");

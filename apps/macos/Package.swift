@@ -45,6 +45,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreMIDI"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("WebKit")

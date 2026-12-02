@@ -230,6 +230,52 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         private set { if (_previewSlideText != value) { _previewSlideText = value; OnPropertyChanged(); } }
     }
 
+    // Native Windows Display & System Sleep Prevention (ON by default — toggleable in Onboarding & Settings)
+    private const uint EsContinuous = 0x80000000;
+    private const uint EsSystemRequired = 0x00000001;
+    private const uint EsDisplayRequired = 0x00000002;
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint esFlags);
+
+    private bool _preventSleepWhileOpen = true;
+    public bool PreventSleepWhileOpen
+    {
+        get => _preventSleepWhileOpen;
+        set => SetPreventSleepWhileOpen(value);
+    }
+
+    private bool _isSleepAssertionActive;
+    public bool IsSleepAssertionActive
+    {
+        get => _isSleepAssertionActive;
+        private set { if (_isSleepAssertionActive != value) { _isSleepAssertionActive = value; OnPropertyChanged(); } }
+    }
+
+    public void SetPreventSleepWhileOpen(bool enabled)
+    {
+        bool changed = (_preventSleepWhileOpen != enabled);
+        _preventSleepWhileOpen = enabled;
+        ApplySleepPrevention();
+        if (changed) OnPropertyChanged(nameof(PreventSleepWhileOpen));
+    }
+
+    private void ApplySleepPrevention()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            uint flags = _preventSleepWhileOpen
+                ? (EsContinuous | EsSystemRequired | EsDisplayRequired)
+                : EsContinuous;
+            uint prev = SetThreadExecutionState(flags);
+            IsSleepAssertionActive = _preventSleepWhileOpen && prev != 0;
+        }
+        else
+        {
+            IsSleepAssertionActive = _preventSleepWhileOpen;
+        }
+    }
+
     private bool _isAudienceOutputOpen;
     public bool IsAudienceOutputOpen
     {
@@ -246,6 +292,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             throw new InvalidOperationException($"Failed to initialize prezent-core database at '{dbPath}'.");
 
         PrezentNative.SeedDemoData(_core);
+        ApplySleepPrevention();
         if (enableGpuRenderer)
         {
             InitializeGpuRenderer();
@@ -1492,6 +1539,11 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (OperatingSystem.IsWindows())
+        {
+            SetThreadExecutionState(EsContinuous);
+        }
+        IsSleepAssertionActive = false;
         if (_renderer != 0) { PrezentNative.RenderDestroy(_renderer); _renderer = 0; }
         if (_core != 0) { PrezentNative.EngineDestroy(_core); _core = 0; }
     }

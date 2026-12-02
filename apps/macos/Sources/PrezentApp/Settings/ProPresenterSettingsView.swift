@@ -207,6 +207,28 @@ public struct ProPresenterSettingsView: View {
                 }
             }
 
+            settingsCard("Power & Sleep Protection", icon: store.preventSleepWhileOpen ? "bolt.shield.fill" : "moon.zzz") {
+                Toggle("Keep computer and displays awake while Prezent is open", isOn: $store.preventSleepWhileOpen)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+
+                HStack(spacing: 6) {
+                    Image(systemName: store.isSleepPreventionActive ? "checkmark.circle.fill" : "moon.fill")
+                        .foregroundColor(
+                            store.isSleepPreventionActive
+                                ? BrandTokens.Semantic.tallyPreview.swiftUIColor
+                                : BrandTokens.Surface.textMuted.swiftUIColor
+                        )
+                    Text(
+                        store.isSleepPreventionActive
+                            ? "Active · Display dimming, screensavers, and idle system sleep are prevented while Prezent is open."
+                            : "Off · macOS Energy / Lock Screen power settings control sleep normally."
+                    )
+                    .font(.system(size: 11))
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                }
+            }
+
             settingsCard("Workspace & Familiarity", icon: "square.grid.2x2") {
                 HStack {
                     Text("Operator Interface Mode")

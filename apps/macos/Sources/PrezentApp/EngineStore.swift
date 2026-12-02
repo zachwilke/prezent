@@ -496,6 +496,21 @@ public final class EngineStore: ObservableObject {
         lowLightDimLevel = min(max(lowLightDimLevel + delta, 0.15), 0.78)
     }
 
+    // Power & Sleep Protection (ON by default — prevents display dimming & system sleep while Prezent is open)
+    private let powerManager = PrezentPowerManager()
+    @Published public var isSleepPreventionActive: Bool = false
+    @Published public var preventSleepWhileOpen: Bool = UserDefaults.standard.object(forKey: "prezent.power.preventSleep") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(preventSleepWhileOpen, forKey: "prezent.power.preventSleep")
+            applySleepPreventionSetting()
+        }
+    }
+
+    public func applySleepPreventionSetting() {
+        powerManager.setPreventSleep(preventSleepWhileOpen)
+        isSleepPreventionActive = powerManager.isAssertionActive
+    }
+
     // EasyWorship Classic Mode Parity Options (persisted via UserDefaults)
     @Published public var classicViewLayout: ClassicViewLayout = .previewAndLive
     @Published public var advanceScheduleAfterGoLive: Bool = UserDefaults.standard.bool(forKey: "prezent.ew.advanceAfterGoLive") {
@@ -840,6 +855,7 @@ public final class EngineStore: ObservableObject {
         refreshMidi()
         refreshBlackmagic()
         startHousekeepingLoop()
+        applySleepPreventionSetting()
         presentGPUFrame()
         if openLiveOnStartup {
             toggleAudienceOutput()
@@ -1139,8 +1155,13 @@ public final class EngineStore: ObservableObject {
         }
     }
 
-    public func completeOnboarding(selectedMode: WorkspaceMode) {
+    public func completeOnboarding(selectedMode: WorkspaceMode, preventSleep: Bool? = nil) {
         setWorkspaceMode(selectedMode)
+        if let preventSleep {
+            preventSleepWhileOpen = preventSleep
+        } else {
+            applySleepPreventionSetting()
+        }
         hasCompletedOnboarding = true
         showOnboarding = false
     }

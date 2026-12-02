@@ -62,6 +62,56 @@ public struct OnboardingView: View {
                     )
                 }
 
+                // Keep Computer & Displays Awake While Open (ON by default, toggleable here or in Settings)
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(
+                                (store.preventSleepWhileOpen
+                                    ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                    : BrandTokens.Surface.textMuted.swiftUIColor
+                                ).opacity(0.14)
+                            )
+                            .frame(width: 34, height: 34)
+                        Image(systemName: store.preventSleepWhileOpen ? "bolt.shield.fill" : "moon.zzz")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(
+                                store.preventSleepWhileOpen
+                                    ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                    : BrandTokens.Surface.textMuted.swiftUIColor
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep Computer & Displays Awake")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                        Text("Prevents system sleep, screen dimming, and screensavers while Prezent is open. Toggle anytime in Settings → General.")
+                            .font(.system(size: 11))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer()
+
+                    Toggle("", isOn: $store.preventSleepWhileOpen)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                }
+                .padding(12)
+                .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
+                .cornerRadius(8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(
+                            store.preventSleepWhileOpen
+                                ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.35)
+                                : BrandTokens.Surface.borderSubtle.swiftUIColor,
+                            lineWidth: 1
+                        )
+                )
+
                 // Optional Non-Destructive Library Migration (Collapsible)
                 VStack(alignment: .leading, spacing: 10) {
                     Button(action: { withAnimation(.easeInOut(duration: 0.15)) { showImportSection.toggle() } }) {
@@ -167,7 +217,7 @@ public struct OnboardingView: View {
                             : BrandTokens.BrandAccents.prismCoral.swiftUIColor,
                         isProminent: true
                     ) {
-                        store.completeOnboarding(selectedMode: chosenMode)
+                        store.completeOnboarding(selectedMode: chosenMode, preventSleep: store.preventSleepWhileOpen)
                         dismiss()
                     }
                 }

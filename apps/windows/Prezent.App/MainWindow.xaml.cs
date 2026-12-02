@@ -12,7 +12,7 @@ namespace Prezent.App;
 
 public sealed partial class MainWindow : Window
 {
-    private sealed record AppearancePrefs(string Mode, double DimLevel, bool WarmFilter);
+    private sealed record AppearancePrefs(string Mode, double DimLevel, bool WarmFilter, bool? PreventSleepWhileOpen = null);
 
     private readonly EngineViewModel _vm;
     private ProStudioShell? _studioShell;
@@ -95,6 +95,10 @@ public sealed partial class MainWindow : Window
             if (prefs is null) return;
             _vm.LowLightDimLevel = prefs.DimLevel;
             _vm.LowLightWarmFilter = prefs.WarmFilter;
+            if (prefs.PreventSleepWhileOpen.HasValue)
+            {
+                _vm.SetPreventSleepWhileOpen(prefs.PreventSleepWhileOpen.Value);
+            }
             var mode = prefs.Mode switch
             {
                 "light" => PrezentAppearanceMode.Light,
@@ -116,7 +120,7 @@ public sealed partial class MainWindow : Window
                 PrezentAppearanceMode.LowLight => "low_light",
                 _ => "dark"
             };
-            var json = JsonSerializer.Serialize(new AppearancePrefs(modeStr, _vm.LowLightDimLevel, _vm.LowLightWarmFilter));
+            var json = JsonSerializer.Serialize(new AppearancePrefs(modeStr, _vm.LowLightDimLevel, _vm.LowLightWarmFilter, _vm.PreventSleepWhileOpen));
             File.WriteAllText(_appearancePrefsPath, json);
         }
         catch { }
@@ -242,16 +246,30 @@ public sealed partial class MainWindow : Window
         modeBox.Items.Add("Studio (ProPresenter-Familiar) — Libraries, Playlists, 1-Click Live Slides & F1–F7 Clear Groups");
         modeBox.Items.Add("Classic (EasyWorship-Familiar) — Schedule, Preview + Go Live, Alerts & V#/C# Instant Jump");
 
+        var keepAwakeToggle = new ToggleSwitch
+        {
+            Header = "Keep computer and displays awake while Prezent is open",
+            OnContent = "On — prevents system sleep, screen dimming & screensavers",
+            OffContent = "Off — Windows power plan controls sleep normally",
+            IsOn = _vm.PreventSleepWhileOpen
+        };
+
+        var onboardingPanel = new StackPanel { Spacing = 14 };
+        onboardingPanel.Children.Add(modeBox);
+        onboardingPanel.Children.Add(keepAwakeToggle);
+
         var dlg = new ContentDialog
         {
             XamlRoot = Content.XamlRoot,
             Title = "Welcome to Prezent",
-            Content = modeBox,
+            Content = onboardingPanel,
             PrimaryButtonText = "Get Started",
             DefaultButton = ContentDialogButton.Primary
         };
         await dlg.ShowAsync();
         ApplyWorkspaceMode(modeBox.SelectedIndex == 1 ? PrezentWorkspaceMode.Classic : PrezentWorkspaceMode.Studio);
+        _vm.SetPreventSleepWhileOpen(keepAwakeToggle.IsOn);
+        SaveAppearancePreferences();
         try { File.WriteAllText(_onboardingMarkerPath, DateTime.UtcNow.ToString("O")); } catch { }
     }
 
@@ -418,7 +436,21 @@ public sealed partial class MainWindow : Window
             ApplyAppearanceVisuals();
         };
 
+        var keepAwakeSettingsToggle = new ToggleSwitch
+        {
+            Header = "Keep computer and displays awake while Prezent is open",
+            OnContent = "Active — prevents display & system sleep",
+            OffContent = "Off — Windows power settings active",
+            IsOn = _vm.PreventSleepWhileOpen
+        };
+        keepAwakeSettingsToggle.Toggled += (_, _) =>
+        {
+            _vm.SetPreventSleepWhileOpen(keepAwakeSettingsToggle.IsOn);
+            SaveAppearancePreferences();
+        };
+
         var generalPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        generalPanel.Children.Add(keepAwakeSettingsToggle);
         generalPanel.Children.Add(appearanceCombo);
         generalPanel.Children.Add(dimSlider);
         generalPanel.Children.Add(warmToggle);
