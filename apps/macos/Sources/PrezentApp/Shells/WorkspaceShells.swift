@@ -30,9 +30,9 @@ public struct ProStudioShell: View {
                     .padding(10)
                     .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
 
-                    SchedulePlaylistPanel(store: store, title: "Playlist: Sunday Morning")
+                    SchedulePlaylistPanel(store: store, title: "Playlist")
                 }
-                .frame(minWidth: 210, idealWidth: 245, maxWidth: 320)
+                .frame(minWidth: 210, idealWidth: 240, maxWidth: 300)
 
                 // Center: Wide 1-Click Direct-Fire Slide Canvas
                 SlideDeckPanel(
@@ -85,23 +85,16 @@ public struct ProStudioShell: View {
                 .frame(minWidth: 320, idealWidth: 380, maxWidth: 480)
             }
 
-            // Collapsible Bottom Dock (Scripture | Songs | Media)
+            // Collapsible Bottom Dock (Icon + 1-Word Tabs)
             VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    ForEach(["Scriptures", "Songs", "Media"], id: \.self) { tab in
-                        Button(tab) { activeBottomTab = tab }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: activeBottomTab == tab ? .bold : .regular))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(activeBottomTab == tab ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
-                            .foregroundColor(activeBottomTab == tab ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor)
-                            .cornerRadius(4)
-                    }
+                HStack(spacing: 4) {
+                    dockTabButton("Scriptures", icon: "book.closed.fill", tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    dockTabButton("Songs", icon: "music.note", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                    dockTabButton("Media", icon: "film", tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor)
                     Spacer()
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 3)
+                .padding(.vertical, 4)
                 .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
 
                 if activeBottomTab == "Scriptures" {
@@ -112,9 +105,27 @@ public struct ProStudioShell: View {
                     MediaResourcePanel(store: store)
                 }
             }
-            .frame(height: 152)
+            .frame(height: 146)
         }
         .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+    }
+
+    private func dockTabButton(_ tab: String, icon: String, tint: Color) -> some View {
+        let active = activeBottomTab == tab
+        return Button(action: { activeBottomTab = tab }) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(tab)
+                    .font(.system(size: 11, weight: active ? .bold : .medium))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+            .foregroundColor(active ? tint : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+            .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -142,18 +153,29 @@ public struct ClassicScheduleShell: View {
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(BrandTokens.Semantic.tallyPreview.swiftUIColor)
                         Spacer()
-                        Button(action: { store.goLiveFromPreview() }) {
-                            Label("Go Live", systemImage: "play.fill")
-                                .font(.system(size: 12, weight: .bold))
+                        BoothIconButton(
+                            systemImage: "play.fill",
+                            label: "Go Live",
+                            tooltip: "Commit Preview Slide to Live Output",
+                            tint: BrandTokens.Semantic.tallyPreview.swiftUIColor,
+                            isProminent: true
+                        ) {
+                            store.goLiveFromPreview()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(BrandTokens.Semantic.tallyPreview.swiftUIColor)
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 8)
 
                     ZStack {
-                        BrandTokens.BoothDark.surfaceCanvas.swiftUIColor
+                        LinearGradient(
+                            colors: [
+                                Color(red: 13/255, green: 21/255, blue: 36/255),
+                                BrandTokens.BoothDark.surfaceCanvas.swiftUIColor,
+                                Color(red: 22/255, green: 19/255, blue: 26/255)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                         Text(store.previewSlideText.isEmpty ? "Select a schedule item to preview" : store.previewSlideText)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
@@ -184,9 +206,19 @@ public struct ClassicScheduleShell: View {
                         Circle()
                             .fill(BrandTokens.Semantic.tallyLive.swiftUIColor)
                             .frame(width: 8, height: 8)
-                        Text("LIVE • \(store.backendName.uppercased())")
+                        Text("LIVE")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(BrandTokens.Semantic.tallyLive.swiftUIColor)
+                        Picker("", selection: Binding(
+                            get: { store.activePreviewScreenId },
+                            set: { store.setActivePreviewScreen($0) }
+                        )) {
+                            ForEach(store.screens) { scr in
+                                Text(scr.name).tag(scr.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
                         Spacer()
                     }
                     .padding(.horizontal, 10)
@@ -215,23 +247,14 @@ public struct ClassicScheduleShell: View {
                 .frame(minWidth: 320)
             }
 
-            // Bottom Persistent Tabbed Resource Area (EasyWorship Signature UX + Broadcast Controls tab)
+            // Bottom Persistent Tabbed Resource Area (Icon + Concise Tabs)
             VStack(spacing: 0) {
                 HStack(spacing: 4) {
-                    ForEach(["Songs", "Scriptures", "Media", "Themes", "Broadcast / Stage"], id: \.self) { tab in
-                        Button(tab) { activeResourceTab = tab }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 12, weight: activeResourceTab == tab ? .bold : .regular))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(activeResourceTab == tab
-                                        ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor
-                                        : Color.clear)
-                            .foregroundColor(activeResourceTab == tab
-                                             ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
-                                             : BrandTokens.BoothDark.textSecondary.swiftUIColor)
-                            .cornerRadius(5)
-                    }
+                    classicTabButton("Songs", icon: "music.note", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                    classicTabButton("Scriptures", icon: "book.closed.fill", tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    classicTabButton("Media", icon: "film", tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor)
+                    classicTabButton("Themes", icon: "paintpalette.fill", tint: BrandTokens.BrandAccents.prismIndigo.swiftUIColor)
+                    classicTabButton("Controls", icon: "slider.horizontal.3", tint: BrandTokens.Semantic.tallyPreview.swiftUIColor)
                     Spacer()
                 }
                 .padding(.horizontal, 10)
@@ -244,12 +267,14 @@ public struct ClassicScheduleShell: View {
                     SongsResourcePanel(store: store)
                 } else if activeResourceTab == "Media" {
                     MediaResourcePanel(store: store)
-                } else if activeResourceTab == "Broadcast / Stage" {
+                } else if activeResourceTab == "Controls" {
                     ShowControlPanel(store: store)
                         .padding(8)
                 } else {
                     HStack {
-                        Text("\(activeResourceTab) Resource Browser — Drag items directly into the Schedule above.")
+                        Image(systemName: "paintpalette.fill")
+                            .foregroundColor(BrandTokens.BrandAccents.prismIndigo.swiftUIColor)
+                        Text("Drag a Theme onto any slide or Schedule item.")
                             .font(.system(size: 12))
                             .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
                         Spacer()
@@ -259,8 +284,26 @@ public struct ClassicScheduleShell: View {
                     .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
                 }
             }
-            .frame(minHeight: 145, idealHeight: 170)
+            .frame(minHeight: 145, idealHeight: 164)
         }
         .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+    }
+
+    private func classicTabButton(_ tab: String, icon: String, tint: Color) -> some View {
+        let active = activeResourceTab == tab
+        return Button(action: { activeResourceTab = tab }) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(tab)
+                    .font(.system(size: 11.5, weight: active ? .bold : .medium))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+            .foregroundColor(active ? tint : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+            .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
     }
 }

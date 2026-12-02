@@ -93,32 +93,34 @@ public struct SongSelectPanel: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Header Bar
+            // Header Bar with Luminous Prism Brand Mark & Compact Icon Tabs
             HStack(spacing: 12) {
-                Image(systemName: "music.note.list")
-                    .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                Text("SongSelect & Online Lyrics Drop-In")
+                PrezentPrismMark(size: 24)
+                Text("Songs")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
 
                 Spacer()
 
-                Picker("Provider", selection: $activeTab) {
-                    Text("SongSelect Browser").tag("SongSelect")
-                    Text("Instant Search (LRCLIB / Hymnary)").tag("OnlineSearch")
-                    Text("Offline PD Hymnal").tag("Hymnal")
-                    Text("Smart Paste").tag("SmartPaste")
+                HStack(spacing: 2) {
+                    songTabPill(id: "SongSelect", title: "SongSelect", icon: "globe")
+                    songTabPill(id: "OnlineSearch", title: "Search", icon: "magnifyingglass")
+                    songTabPill(id: "Hymnal", title: "Hymnal", icon: "book.fill")
+                    songTabPill(id: "SmartPaste", title: "Paste", icon: "doc.on.clipboard")
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 520)
+                .padding(3)
+                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
 
                 Spacer()
 
-                Button("Done") { dismiss() }
-                    .buttonStyle(.bordered)
+                BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
             .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+
+            PrezentBrandAccentLine()
 
             // Live Smart Clipboard Auto-Capture Banner (fires instantly when Copy is clicked on SongSelect!)
             if let detected = store.detectedClipboardSong {
@@ -126,31 +128,31 @@ public struct SongSelectPanel: View {
                     Image(systemName: "sparkles")
                         .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("\(detected.formatKind) Detected on Clipboard: \"\(detected.title)\"")
+                        Text("\(detected.formatKind): \"\(detected.title)\"")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
-                        Text("\(detected.estimatedSlides) slide(s)\(detected.ccliNumber.isEmpty ? "" : " • CCLI #\(detected.ccliNumber)")\(detected.author.isEmpty ? "" : " • \(detected.author)")")
+                        Text("\(detected.estimatedSlides) slides\(detected.ccliNumber.isEmpty ? "" : " • CCLI #\(detected.ccliNumber)")\(detected.author.isEmpty ? "" : " • \(detected.author)")")
                             .font(.system(size: 10.5))
                             .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
                     }
                     Spacer()
-                    Button("Import & Add to Schedule") {
+                    BoothIconButton(
+                        systemImage: "plus.circle.fill",
+                        label: "Import",
+                        tooltip: "Import & Add to Schedule",
+                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        isProminent: true
+                    ) {
                         store.importSmartPaste(store.detectedClipboardRaw, addToSchedule: true)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                    .controlSize(.small)
 
-                    Button("Library Only") {
+                    BoothIconButton(systemImage: "tray.and.arrow.down", tooltip: "Import to Library Only") {
                         store.importSmartPaste(store.detectedClipboardRaw, addToSchedule: false)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
 
-                    Button(action: { store.dismissDetectedClipboardSong() }) {
-                        Image(systemName: "xmark")
+                    BoothIconButton(systemImage: "xmark", tooltip: "Dismiss") {
+                        store.dismissDetectedClipboardSong()
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -287,7 +289,7 @@ public struct SongSelectPanel: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(hit.isPublicDomain ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                             Spacer()
-                            Button("Edit in Lyric Editor") {
+                            BoothIconButton(systemImage: "pencil", label: "Edit", tooltip: "Edit in Lyric Editor") {
                                 dismiss()
                                 store.openLyricEditor(
                                     title: hit.title,
@@ -298,16 +300,18 @@ public struct SongSelectPanel: View {
                                     lyrics: hit.previewLyrics
                                 )
                             }
-                            .buttonStyle(.bordered)
-                            Button("Import to Library") {
+                            BoothIconButton(systemImage: "tray.and.arrow.down", tooltip: "Import to Library") {
                                 store.importOnlineSongHit(hit, ccliOverride: ccliManualInput, addToSchedule: false)
                             }
-                            .buttonStyle(.bordered)
-                            Button("Import & Add to Schedule") {
+                            BoothIconButton(
+                                systemImage: "plus.circle.fill",
+                                label: "Add",
+                                tooltip: "Import & Add to Schedule",
+                                tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                                isProminent: true
+                            ) {
                                 store.importOnlineSongHit(hit, ccliOverride: ccliManualInput, addToSchedule: true)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                         }
                     } else {
                         Text("Search LRCLIB or Hymnary.org above and select a song to preview lyrics and import cleanly formatted slides.")
@@ -329,13 +333,29 @@ public struct SongSelectPanel: View {
         }
         return VStack(spacing: 10) {
             HStack(spacing: 8) {
-                TextField("Filter offline Public-Domain Hymnal…", text: $hymnalFilter)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                TextField("Filter Public-Domain Hymnal…", text: $hymnalFilter)
                     .textFieldStyle(.roundedBorder)
-                Button("Load Built-In Hymnal Pack (25 Classic Hymns)") {
-                    store.seedPublicDomainHymnal()
+                if hymns.isEmpty {
+                    BoothIconButton(
+                        systemImage: "arrow.down.circle.fill",
+                        label: "Load 25",
+                        tooltip: "Seed Built-In 25 Classic Public-Domain Hymns into Offline Library",
+                        tint: BrandTokens.Semantic.tallyPreview.swiftUIColor,
+                        isProminent: true
+                    ) {
+                        store.seedPublicDomainHymnal()
+                    }
+                } else {
+                    BoothIconButton(
+                        systemImage: "arrow.clockwise",
+                        tooltip: "Refresh / Re-seed 25 Public-Domain Hymns (\(hymns.count) loaded)"
+                    ) {
+                        store.seedPublicDomainHymnal()
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.Semantic.tallyPreview.swiftUIColor)
             }
             .padding([.horizontal, .top], 12)
 
@@ -344,21 +364,48 @@ public struct SongSelectPanel: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
                             .font(.system(size: 13, weight: .semibold))
-                        Text("\(item.author) • 100% Public Domain (Offline FTS5)")
+                        Text(item.author)
                             .font(.system(size: 10.5))
                             .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
                     }
                     Spacer()
-                    Button("Add to Schedule") {
+                    BoothIconButton(
+                        systemImage: "pencil",
+                        tooltip: "Open in Lyric Editor"
+                    ) {
+                        dismiss()
+                        store.openExistingSongInLyricEditor(itemId: item.id)
+                    }
+                    BoothIconButton(
+                        systemImage: "plus.circle.fill",
+                        tooltip: "Add to Schedule",
+                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        isProminent: true
+                    ) {
                         store.addLibraryItemToSchedule(item.id)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                    .controlSize(.small)
                 }
                 .padding(.vertical, 3)
             }
         }
+    }
+
+    private func songTabPill(id: String, title: String, icon: String) -> some View {
+        let active = activeTab == id
+        return Button(action: { activeTab = id }) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: active ? .bold : .medium))
+            }
+            .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 4)
+            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
+            .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
     }
 
     private var smartPasteView: some View {

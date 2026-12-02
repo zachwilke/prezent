@@ -10,31 +10,66 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Brand Bar + Live Studio <-> Classic Familiarity Switcher -->
-        <Grid Grid.Row="0" Background="{StaticResource BoothPanelBrush}" BorderBrush="{StaticResource BoothBorderBrush}" BorderThickness="0,0,0,1" Padding="14,0">
+        <!-- Brand Bar + Luminous Prism Mark + Live Studio <-> Classic Familiarity Switcher -->
+        <Grid Grid.Row="0" Background="{StaticResource BoothPanelBrush}" Padding="14,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="2" />
+            </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Border Width="26" Height="26" CornerRadius="6" Background="{StaticResource BoothElevatedBrush}">
-                    <TextBlock Text="P" FontWeight="ExtraBold" Foreground="{StaticResource PrismCyanBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <!-- Authentic Luminous Prism Vector Emblem (exact polygons from prezent-icon-app.svg) -->
+                <Border Width="28" Height="28" CornerRadius="7" Background="#121620" BorderBrush="#252C3D" BorderThickness="1">
+                    <Viewbox Width="22" Height="22">
+                        <Canvas Width="512" Height="512">
+                            <Path Data="M 164,114 L 314,114 L 314,170 L 220,170 L 220,398 L 164,444 Z" Fill="#22D3EE" />
+                            <Path Data="M 412,138 L 412,278 L 310,348 L 224,348 L 280,300 L 354,246 L 354,170 Z" Fill="#FB923C" />
+                            <Polygon Points="98,48 314,48 314,106 154,106" Fill="#FFFFFF" />
+                            <Polygon Points="98,62 154,118 154,292 98,334" Fill="#FFFFFF" />
+                            <Path Data="M 98,350 L 336,172 L 336,232 L 154,368 L 154,414 L 98,460 Z" Fill="#E0F7FA" />
+                            <Polygon Points="314,48 412,138 412,278 314,344" Fill="#5567E8F9" Stroke="#88FFFFFF" StrokeThickness="4" />
+                        </Canvas>
+                    </Viewbox>
                 </Border>
                 <TextBlock Text="Prezent" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <Button x:Name="GpuStatusButton" Content="GPU: Initializing…" FontSize="11" Click="OnOpenGpuSelector" Margin="8,0,0,0" />
+                <Button x:Name="GpuStatusButton" Content="GPU" FontSize="11" Click="OnOpenGpuSelector" Margin="6,0,0,0" ToolTipService.ToolTip="GPU Hardware Acceleration &amp; Adapter Selector" />
             </StackPanel>
 
-            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
-                <RadioButton x:Name="StudioModeButton" Content="Studio (Pro-Style)" GroupName="WorkspaceMode" IsChecked="True" Checked="OnStudioModeChecked" />
-                <RadioButton x:Name="ClassicModeButton" Content="Classic (EasyWorship-Style)" GroupName="WorkspaceMode" Checked="OnClassicModeChecked" />
+            <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
+                <RadioButton x:Name="StudioModeButton" Content="Studio" GroupName="WorkspaceMode" IsChecked="True" Checked="OnStudioModeChecked" ToolTipService.ToolTip="Studio Mode (ProPresenter-Familiar)" />
+                <RadioButton x:Name="ClassicModeButton" Content="Classic" GroupName="WorkspaceMode" Checked="OnClassicModeChecked" ToolTipService.ToolTip="Classic Mode (EasyWorship-Familiar)" />
             </StackPanel>
 
-            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Button Content="URL / Lyric Editor" Click="OnOpenUrlLyricEditor" />
-                <Button x:Name="AudienceOutputButton" Content="Audience Fullscreen (D3D11)" Click="OnToggleAudienceOutput" />
+            <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Button Click="OnOpenUrlLyricEditor" ToolTipService.ToolTip="Import Lyrics from Public Website URL &amp; Lyric Editor">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <SymbolIcon Symbol="Globe" />
+                        <TextBlock Text="URL" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="AudienceOutputButton" Click="OnToggleAudienceOutput" ToolTipService.ToolTip="Toggle Fullscreen Direct3D 11 Audience Output">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <SymbolIcon Symbol="Video" />
+                        <TextBlock x:Name="AudienceOutputLabel" Text="Output" />
+                    </StackPanel>
+                </Button>
             </StackPanel>
+
+            <!-- Signature Luminous Prism Cyan -> Coral Brand Accent Line -->
+            <Rectangle Grid.Row="1" Grid.ColumnSpan="3">
+                <Rectangle.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                        <GradientStop Color="#CC22D3EE" Offset="0.0" />
+                        <GradientStop Color="#776366F1" Offset="0.5" />
+                        <GradientStop Color="#CCFB923C" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Rectangle.Fill>
+            </Rectangle>
         </Grid>
 
         <!-- Hot-Swappable Workspace Shell Host (re-parents without touching live D3D11 Win32 outputs) -->

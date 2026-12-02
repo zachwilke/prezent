@@ -168,11 +168,12 @@ public struct SlideDeckPanel: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
                 Spacer()
-                Text(directFireLive ? "1-Click Live" : "Click to Preview")
-                    .font(.system(size: 10, weight: .medium))
+                Image(systemName: directFireLive ? "bolt.fill" : "eye.fill")
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(directFireLive
                                      ? BrandTokens.Semantic.tallyLive.swiftUIColor
                                      : BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                    .help(directFireLive ? "1-Click Live Mode" : "Click to Preview Mode")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -252,8 +253,8 @@ public struct ScriptureDockPanel: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Label("SCRIPTURE", systemImage: "book.closed.fill")
-                    .font(.system(size: 11, weight: .bold))
+                Image(systemName: "book.closed.fill")
+                    .font(.system(size: 13))
                     .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
 
                 Picker("", selection: $store.scriptureTranslation) {
@@ -272,10 +273,10 @@ public struct ScriptureDockPanel: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 148)
+                .frame(width: 142)
                 .onChange(of: store.scriptureTranslation) { _, _ in store.lookupScripture() }
 
-                TextField("Reference (jn 3:16-17) or keyword (shepherd, patient)", text: $store.scriptureQuery)
+                TextField("Reference (jn 3:16-17) or keyword…", text: $store.scriptureQuery)
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: store.scriptureQuery) { _, _ in store.lookupScripture() }
                     .onSubmit {
@@ -290,25 +291,34 @@ public struct ScriptureDockPanel: View {
                     ProgressView()
                         .controlSize(.small)
                 } else if isRemoteTranslation {
-                    Button("Fetch") {
+                    BoothIconButton(
+                        systemImage: "arrow.down.circle.fill",
+                        tooltip: "Fetch \(store.scriptureTranslation) online & cache locally",
+                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                    ) {
                         store.fetchSelectedOnlineScripture()
                     }
-                    .buttonStyle(.bordered)
-                    .help("Fetch \(store.scriptureTranslation) passage online and cache locally in SQLite")
                 }
 
-                Button("Add to \(store.workspaceMode.scheduleLabel)") {
+                BoothIconButton(
+                    systemImage: "plus.circle.fill",
+                    label: "Add",
+                    tooltip: "Add Scripture to \(store.workspaceMode.scheduleLabel)",
+                    tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor,
+                    isProminent: true,
+                    disabled: store.scripturePreviewRef.isEmpty
+                ) {
                     store.addScriptureToSchedule()
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
-                .disabled(store.scripturePreviewRef.isEmpty)
 
-                Button("Keys / Paste") {
+                BoothIconButton(
+                    systemImage: "key.fill",
+                    tooltip: "Bible API Keys (ESV / NIV / NLT / NASB), Smart Paste & Offline Import",
+                    tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                ) {
                     pasteRefHint = store.scriptureQuery
                     showBibleSettingsPopover = true
                 }
-                .buttonStyle(.bordered)
                 .popover(isPresented: $showBibleSettingsPopover, arrowEdge: .top) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
@@ -470,19 +480,28 @@ public struct SongsResourcePanel: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                TextField("Search songs, lyrics, authors (FTS5)…", text: $store.librarySearchQuery)
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                TextField("Search songs, lyrics, authors…", text: $store.librarySearchQuery)
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: store.librarySearchQuery) { _, _ in store.refreshLibrary() }
-                Button("Import from URL") {
+                BoothIconButton(
+                    systemImage: "globe",
+                    label: "URL",
+                    tooltip: "Import Song Lyrics from Public Website URL",
+                    tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                    isProminent: true
+                ) {
                     store.openLyricEditor()
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                Button("Import ProPresenter / EW") {
+                BoothIconButton(
+                    systemImage: "square.and.arrow.down",
+                    tooltip: "Import ProPresenter / EasyWorship Library"
+                ) {
                     store.showOnboarding = true
                 }
-                .buttonStyle(.bordered)
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -565,32 +584,62 @@ public struct ClearControlStrip: View {
     @ObservedObject var store: EngineStore
 
     public var body: some View {
-        HStack(spacing: 6) {
-            Button("Clear All") { store.clearLayers(UInt32(PREZENT_LAYER_ALL.rawValue)) }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.Semantic.tallyLive.swiftUIColor)
+        HStack(spacing: 5) {
+            BoothIconButton(
+                systemImage: "xmark.circle.fill",
+                label: "Clear",
+                tooltip: "Clear All Layers",
+                tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
+                isProminent: true
+            ) {
+                store.clearLayers(UInt32(PREZENT_LAYER_ALL.rawValue))
+            }
 
-            Button("Slide") { store.clearLayers(UInt32(PREZENT_LAYER_SLIDE.rawValue)) }
-                .buttonStyle(.bordered)
+            BoothIconButton(
+                systemImage: "text.aligncenter",
+                tooltip: "Clear Slide Layer"
+            ) {
+                store.clearLayers(UInt32(PREZENT_LAYER_SLIDE.rawValue))
+            }
 
-            Button("Media") { store.clearLayers(UInt32(PREZENT_LAYER_MEDIA.rawValue)) }
-                .buttonStyle(.bordered)
+            BoothIconButton(
+                systemImage: "photo",
+                tooltip: "Clear Media Background"
+            ) {
+                store.clearLayers(UInt32(PREZENT_LAYER_MEDIA.rawValue))
+            }
 
-            Button(store.isBlackout ? "Unblack" : "Black") { store.toggleBlackout() }
-                .buttonStyle(.bordered)
-                .tint(store.isBlackout ? .red : .secondary)
+            BoothIconButton(
+                systemImage: "moon.fill",
+                tooltip: store.isBlackout ? "Disable Blackout" : "Blackout Screen",
+                tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
+                isActive: store.isBlackout
+            ) {
+                store.toggleBlackout()
+            }
 
-            Button(store.isLogoActive ? "Hide Logo" : "Logo") { store.toggleLogo() }
-                .buttonStyle(.bordered)
-                .tint(store.isLogoActive ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : .secondary)
+            BoothIconButton(
+                systemImage: "sparkles",
+                tooltip: store.isLogoActive ? "Hide Logo" : "Show Logo",
+                tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                isActive: store.isLogoActive
+            ) {
+                store.toggleLogo()
+            }
 
             Spacer()
 
-            Button(store.isAudienceOutputOpen ? "Close Output" : "Audience") {
+            BoothIconButton(
+                systemImage: store.isAudienceOutputOpen ? "tv.slash.fill" : "tv.fill",
+                label: store.isAudienceOutputOpen ? "Stop" : "Output",
+                tooltip: store.isAudienceOutputOpen ? "Close Audience Display" : "Open Fullscreen Audience Output",
+                tint: store.isAudienceOutputOpen
+                    ? BrandTokens.Semantic.tallyLive.swiftUIColor
+                    : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                isActive: store.isAudienceOutputOpen
+            ) {
                 store.toggleAudienceOutput()
             }
-            .buttonStyle(.bordered)
-            .tint(store.isAudienceOutputOpen ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor)
         }
     }
 }

@@ -24,37 +24,41 @@ public struct LyricEditorView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Top Header
+            // Top Header with Luminous Prism Brand Mark
             HStack(spacing: 10) {
-                Image(systemName: "globe.badge.chevron.backward")
-                    .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                Text("URL Lyric Importer & Lyric Editor")
+                PrezentPrismMark(size: 24)
+                Text("Lyric Editor")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
                 Spacer()
-                Text("\(previewSlides.count) slide(s) • \(wordCount) words")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
-                Button("Done") { dismiss() }
-                    .buttonStyle(.bordered)
+                HStack(spacing: 10) {
+                    Label("\(previewSlides.count)", systemImage: "rectangle.stack")
+                        .help("\(previewSlides.count) slides")
+                    Label("\(wordCount)", systemImage: "text.word.spacing")
+                        .help("\(wordCount) words")
+                }
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+
+                BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
             .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
 
-            Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
+            PrezentBrandAccentLine()
 
-            // Public Website URL Grabber Bar
+            // Public Website URL Grabber Bar (Icon-First)
             HStack(spacing: 8) {
-                Image(systemName: "link")
+                Image(systemName: "globe")
                     .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                 TextField(
-                    "Paste public song lyrics URL (e.g. https://hymnary.org/text/... or any lyric page)",
+                    "Paste public song lyrics URL (https://…)",
                     text: $store.editorUrlInput
                 )
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { store.fetchLyricsFromUrl(store.editorUrlInput) }
 
-                Button("Paste URL") {
+                BoothIconButton(systemImage: "doc.on.clipboard", tooltip: "Paste URL from Clipboard & Grab") {
                     if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !str.isEmpty {
                         store.editorUrlInput = str
@@ -63,19 +67,22 @@ public struct LyricEditorView: View {
                         }
                     }
                 }
-                .buttonStyle(.bordered)
 
                 if store.editorFetchingUrl {
                     ProgressView()
                         .controlSize(.small)
                         .padding(.horizontal, 6)
                 } else {
-                    Button(action: { store.fetchLyricsFromUrl(store.editorUrlInput) }) {
-                        Label("Grab Lyrics", systemImage: "arrow.down.doc.fill")
+                    BoothIconButton(
+                        systemImage: "arrow.down.doc.fill",
+                        label: "Grab",
+                        tooltip: "Fetch & Extract Song Lyrics from Public URL",
+                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        isProminent: true,
+                        disabled: store.editorUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ) {
+                        store.fetchLyricsFromUrl(store.editorUrlInput)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                    .disabled(store.editorUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .padding(.horizontal, 12)
@@ -146,65 +153,72 @@ public struct LyricEditorView: View {
             .padding(.vertical, 8)
             .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
 
-            // One-Click Lyric Improvement Toolbar
+            // Icon-First Lyric Improvement Toolbar (clean tooltips, zero word wall)
             HStack(spacing: 6) {
-                Text("IMPROVE:")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
-
-                Button(action: {
+                BoothIconButton(
+                    systemImage: "wand.and.stars",
+                    label: "Auto-Clean",
+                    tooltip: "Normalize Sections, Strip Chords, Clean Punctuation & Reflow Slides",
+                    tint: BrandTokens.Semantic.tallyPreview.swiftUIColor,
+                    isProminent: true
+                ) {
                     store.applyLyricFormatting(flags: UInt32(PREZENT_LYRIC_FMT_CLEAN_ALL.rawValue))
-                }) {
-                    Label("Auto-Clean All", systemImage: "wand.and.stars")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.Semantic.tallyPreview.swiftUIColor)
-                .controlSize(.small)
 
-                Button("Strip Chords") {
+                BoothIconButton(
+                    systemImage: "guitars",
+                    tooltip: "Strip Inline [G] & Overhead Guitar Chords",
+                    tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor
+                ) {
                     store.applyLyricFormatting(flags: UInt32(PREZENT_LYRIC_FMT_STRIP_CHORDS.rawValue))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Button("Normalize Sections") {
+                BoothIconButton(
+                    systemImage: "list.bullet.indent",
+                    tooltip: "Normalize Section Headers (Verse, Chorus, Bridge)"
+                ) {
                     store.applyLyricFormatting(flags: UInt32(PREZENT_LYRIC_FMT_NORMALIZE_SECTIONS.rawValue))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Button("Clean Punctuation") {
+                BoothIconButton(
+                    systemImage: "textformat.abc",
+                    tooltip: "Remove Trailing Punctuation for Clean Projection"
+                ) {
                     store.applyLyricFormatting(flags: UInt32(PREZENT_LYRIC_FMT_STRIP_PUNCTUATION.rawValue))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Button("Reflow Slides") {
+                BoothIconButton(
+                    systemImage: "rectangle.split.1x2",
+                    tooltip: "Reflow Stanzas to \(store.editorMaxLinesPerSlide) Lines per Slide"
+                ) {
                     store.applyLyricFormatting(flags: UInt32(PREZENT_LYRIC_FMT_REFLOW_SLIDES.rawValue))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Menu("+ Insert Tag") {
+                Menu {
                     ForEach(["Verse 1", "Verse 2", "Verse 3", "Pre-Chorus", "Chorus", "Bridge", "Tag", "Ending"], id: \.self) { tag in
                         Button(tag) {
                             let prefix = store.editorLyrics.isEmpty ? "" : "\n\n"
                             store.editorLyrics += "\(prefix)\(tag)\n"
                         }
                     }
+                } label: {
+                    Image(systemName: "tag.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
                 }
-                .controlSize(.small)
-                .frame(width: 112)
+                .menuStyle(.borderlessButton)
+                .frame(width: 30, height: 26)
+                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                .help("Insert Section Tag (Verse, Chorus, Bridge…)")
 
                 Spacer()
 
-                Button("Paste Clipboard") {
+                BoothIconButton(systemImage: "doc.on.clipboard", tooltip: "Paste Lyrics from Clipboard") {
                     if let s = NSPasteboard.general.string(forType: .string) {
                         store.editorLyrics = s
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -215,12 +229,15 @@ public struct LyricEditorView: View {
             // Split Workspace: Left Lyric Editor | Right Live Projection Slide Preview
             HSplitView {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("LYRIC EDITOR (BLANK LINE = NEW SLIDE)")
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.alignleft")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        Text("LYRICS")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
                         Spacer()
-                        Text("Source: \(store.editorSourceOrigin)")
+                        Text(store.editorSourceOrigin)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
                     }
@@ -241,12 +258,15 @@ public struct LyricEditorView: View {
                 .frame(minWidth: 460)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("LIVE SLIDE PREVIEW (\(previewSlides.count))")
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.stack.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                        Text("SLIDES (\(previewSlides.count))")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                         Spacer()
-                        Text("Max \(store.editorMaxLinesPerSlide) lines/slide")
+                        Text("\(store.editorMaxLinesPerSlide) lines max")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
                     }
@@ -304,26 +324,33 @@ public struct LyricEditorView: View {
 
             // Footer Save Bar
             HStack(spacing: 10) {
-                Text("Tip: Only project copyrighted songs covered by your church's active CCLI license.")
+                Label("CCLI license required for copyrighted projection", systemImage: "checkmark.shield")
                     .font(.system(size: 10.5))
                     .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                 Spacer()
-                Button("Save to Library") {
+                BoothIconButton(
+                    systemImage: "tray.and.arrow.down",
+                    label: "Library",
+                    tooltip: "Save Song to Library Only",
+                    disabled: previewSlides.isEmpty
+                ) {
                     if store.saveEditedSong(addToSchedule: false) {
                         dismiss()
                     }
                 }
-                .buttonStyle(.bordered)
-                .disabled(previewSlides.isEmpty)
 
-                Button("Save & Add to \(store.workspaceMode.scheduleLabel)") {
+                BoothIconButton(
+                    systemImage: "plus.circle.fill",
+                    label: "Save & Add",
+                    tooltip: "Save Song & Add to \(store.workspaceMode.scheduleLabel)",
+                    tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                    isProminent: true,
+                    disabled: previewSlides.isEmpty
+                ) {
                     if store.saveEditedSong(addToSchedule: true) {
                         dismiss()
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                .disabled(previewSlides.isEmpty)
             }
             .padding(12)
             .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)

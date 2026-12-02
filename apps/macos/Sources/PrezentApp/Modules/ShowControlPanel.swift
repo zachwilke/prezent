@@ -16,26 +16,44 @@ public struct ShowControlPanel: View {
     @State private var captionInput: String = "Welcome everyone, please open to John 3:16"
     @State private var rtmpUrlInput: String = "rtmp://a.rtmp.youtube.com/live2/YOUR-STREAM-KEY"
 
-    private let tabs = ["Macros", "Looks", "Timers", "Props", "Audio", "Broadcast", "Production", "Ecosystem", "Messages", "Stage"]
+    private let tabSpecs: [(id: String, icon: String, tip: String)] = [
+        ("Macros",     "bolt.fill",                        "Macros & Slide Transport"),
+        ("Looks",      "eye.fill",                         "Audience Looks"),
+        ("Timers",     "timer",                            "Timers & Countdowns"),
+        ("Props",      "pin.fill",                         "Persistent Props"),
+        ("Audio",      "speaker.wave.2.fill",              "Multi-Channel Audio"),
+        ("Broadcast",  "antenna.radiowaves.left.and.right","NDI / Live Camera"),
+        ("Production", "record.circle",                    "Recording, RTMP, Captions & Warp"),
+        ("Ecosystem",  "shippingbox.fill",                 "Bundles, CCLI & Bible APIs"),
+        ("Messages",   "bell.badge.fill",                  "Real-Time Alerts"),
+        ("Stage",      "person.wave.2.fill",               "Stage Display & Wi-Fi Remote")
+    ]
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(tabs, id: \.self) { tab in
-                        Button(tab) { activeTab = tab }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10.5, weight: activeTab == tab ? .bold : .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(activeTab == tab
+            // Crisp 10-icon control strip (zero text overflow or clipping!)
+            HStack(spacing: 3) {
+                ForEach(tabSpecs, id: \.id) { tab in
+                    let active = activeTab == tab.id
+                    Button(action: { activeTab = tab.id }) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(active
                                         ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.22)
                                         : BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
-                            .foregroundColor(activeTab == tab
+                            .foregroundColor(active
                                              ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
                                              : BrandTokens.BoothDark.textSecondary.swiftUIColor)
                             .cornerRadius(5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.6) : Color.clear, lineWidth: 1)
+                            )
                     }
+                    .buttonStyle(.plain)
+                    .help(tab.tip)
                 }
             }
 
@@ -73,52 +91,47 @@ public struct ShowControlPanel: View {
     private var macrosTab: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Button(action: { store.previousSlide() }) {
-                    Label("Prev Slide", systemImage: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button(action: { store.nextSlide() }) {
-                    Label("Next Slide", systemImage: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                .controlSize(.small)
-
+                Text("MACROS")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
                 Spacer()
+                BoothIconButton(systemImage: "chevron.left", tooltip: "Previous Slide") {
+                    store.previousSlide()
+                }
+                BoothIconButton(
+                    systemImage: "chevron.right",
+                    tooltip: "Next Slide",
+                    tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                    isProminent: true
+                ) {
+                    store.nextSlide()
+                }
             }
 
-            Text("ONE-CLICK SHOW MACROS")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
-
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+            VStack(spacing: 5) {
                 ForEach(store.macros) { macro in
                     Button(action: { store.triggerMacro(macro.id) }) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             Circle()
                                 .fill(colorFromHex(macro.colorHex))
-                                .frame(width: 8, height: 8)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(macro.name)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
-                                    .lineLimit(1)
-                                Text("\(macro.actionCount) action\(macro.actionCount == 1 ? "" : "s")")
-                                    .font(.system(size: 9))
-                                    .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
-                            }
+                                .frame(width: 7, height: 7)
+                            Text(macro.name)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                                .lineLimit(1)
                             Spacer()
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(colorFromHex(macro.colorHex).opacity(0.85))
                         }
-                        .padding(6)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
                         .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
-                        .cornerRadius(5)
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(colorFromHex(macro.colorHex).opacity(0.45), lineWidth: 1))
+                        .cornerRadius(6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(colorFromHex(macro.colorHex).opacity(0.4), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
+                    .help("\(macro.name) (\(macro.actionCount) actions)")
                 }
             }
         }

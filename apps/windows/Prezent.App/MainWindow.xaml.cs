@@ -37,8 +37,8 @@ public sealed partial class MainWindow : Window
     {
         var gpu = _vm.ActiveGpu;
         GpuStatusButton.Content = gpu is not null
-            ? $"GPU: {gpu.Vendor} • {gpu.Name} ({gpu.Backend})"
-            : "GPU: Direct3D 11";
+            ? $"{gpu.Vendor} • {gpu.Name}"
+            : "D3D11";
     }
 
     private async void OnOpenGpuSelector(object sender, RoutedEventArgs e)
@@ -104,9 +104,7 @@ public sealed partial class MainWindow : Window
     private void OnToggleAudienceOutput(object sender, RoutedEventArgs e)
     {
         _vm.ToggleAudienceOutput();
-        AudienceOutputButton.Content = _vm.IsAudienceOutputOpen
-            ? "Close Audience Output"
-            : "Audience Fullscreen (D3D11)";
+        AudienceOutputLabel.Text = _vm.IsAudienceOutputOpen ? "Stop" : "Output";
     }
 
     private async void OnOpenUrlLyricEditor(object sender, RoutedEventArgs e)
