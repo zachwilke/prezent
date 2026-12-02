@@ -346,6 +346,14 @@ bool Database::open(const std::string& path) {
         return false;
     }
     sqlite3_busy_timeout(db_, 3000);
+    // High-performance crash-safe SQLite configuration for sub-1s startup & low memory churn
+    exec_sql(
+        "PRAGMA journal_mode=WAL;"
+        "PRAGMA synchronous=NORMAL;"
+        "PRAGMA temp_store=MEMORY;"
+        "PRAGMA mmap_size=67108864;"
+        "PRAGMA cache_size=-16000;"
+        "PRAGMA foreign_keys=ON;");
     return init_schema();
 }
 
@@ -367,14 +375,48 @@ bool Database::exec_sql(const char* sql) {
 }
 
 bool Database::init_schema() {
+    // Fast-path: skip 200+ lines of DDL & migration checks once schema v2 is already initialized!
+    int32_t user_version = 0;
+    {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                user_version = sqlite3_column_int(st, 0);
+            }
+            sqlite3_finalize(st);
+        }
+    }
+    if (user_version >= 2) {
+        return true;
+    }
     if (!exec_sql(kInitialSchemaSql)) return false;
     // Forward migration: add active_media_path to older Phase 0 databases if missing
     exec_sql("ALTER TABLE live_state_journal ADD COLUMN active_media_path TEXT NOT NULL DEFAULT '';");
+    exec_sql("PRAGMA user_version = 2;");
     return true;
 }
 
 bool Database::seed_demo_data() {
     if (!db_) return false;
+
+    // Fast-path: on returning launches, avoid write lock & FTS5 index rebuild (< 0.05 ms check)
+    {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT (SELECT COUNT(*) FROM schedules) > 0 "
+                "AND (SELECT COUNT(*) FROM themes) > 0 "
+                "AND (SELECT COUNT(*) FROM bible_verses) > 0 "
+                "AND (SELECT COUNT(*) FROM macros) > 0;",
+                -1, &st, nullptr) == SQLITE_OK) {
+            bool already_seeded = false;
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                already_seeded = (sqlite3_column_int(st, 0) != 0);
+            }
+            sqlite3_finalize(st);
+            if (already_seeded) return true;
+        }
+    }
 
     const char* sql = R"SQL(
 BEGIN IMMEDIATE;

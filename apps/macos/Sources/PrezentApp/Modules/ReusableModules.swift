@@ -4,6 +4,28 @@ import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Bounded in-memory LRU cache for embedded PowerPoint/slide thumbnails so SwiftUI never hits disk during hover/scroll.
+@MainActor
+private final class PrezentThumbnailCache {
+    static let shared = PrezentThumbnailCache()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 48
+        c.totalCostLimit = 24 * 1024 * 1024
+        return c
+    }()
+
+    func image(forPath path: String) -> NSImage? {
+        guard !path.isEmpty else { return nil }
+        let key = path as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let img = NSImage(contentsOfFile: path) else { return nil }
+        let cost = max(1, Int(img.size.width * img.size.height * 4))
+        cache.setObject(img, forKey: key, cost: cost)
+        return img
+    }
+}
+
 public struct MetalLiveSurfaceView: NSViewRepresentable {
     @ObservedObject var store: EngineStore
 
@@ -413,7 +435,7 @@ public struct SlideDeckPanel: View {
                     .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
             }
             ZStack {
-                if !slide.mediaPath.isEmpty, let nsImg = NSImage(contentsOfFile: slide.mediaPath) {
+                if !slide.mediaPath.isEmpty, let nsImg = PrezentThumbnailCache.shared.image(forPath: slide.mediaPath) {
                     Image(nsImage: nsImg)
                         .resizable()
                         .aspectRatio(contentMode: .fill)

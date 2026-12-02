@@ -25,7 +25,7 @@ public:
     NdiDynamicBridge(const NdiDynamicBridge&) = delete;
     NdiDynamicBridge& operator=(const NdiDynamicBridge&) = delete;
 
-    bool probe();
+    bool probe(bool force = false);
     bool start_sender(const std::string& source_name);
     void stop_sender();
     bool send_rgba_frame(const uint8_t* rgba, uint32_t width, uint32_t height, int32_t fps_n = 60, int32_t fps_d = 1);
@@ -40,6 +40,7 @@ private:
     const void* ndi_vtable_ = nullptr;
     void* sender_ = nullptr;
     bool loaded_ = false;
+    bool probed_ = false;
     std::string library_path_;
     std::string source_name_;
 };

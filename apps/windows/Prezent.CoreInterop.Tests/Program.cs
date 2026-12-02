@@ -403,4 +403,16 @@ using (var proVm = new EngineViewModel(":memory:"))
     AssertTrue(proVm.SendAtemCommand("dsk1", 1) && proVm.GetAtemConfig().Dsk1OnAir == 1, "ATEM DSK 1 command must update state");
 }
 
+// Fast-Launch Deferred Startup Path Verification (Windows Sub-1s Critical Path)
+using (var fastVm = new EngineViewModel(":memory:", enableGpuRenderer: false, deferSecondaryRefresh: true))
+{
+    AssertTrue(fastVm.ScheduleItems.Count == 3 && fastVm.SelectedSlides.Count >= 1,
+        "Deferred startup critical path must immediately populate Schedule & SelectedSlides");
+    AssertTrue(fastVm.LibraryItems.Count == 0 && fastVm.BibleTranslations.Count == 0,
+        "Deferred startup must skip Library/Bible scans before first frame");
+    fastVm.CompleteDeferredRefresh();
+    AssertTrue(fastVm.LibraryItems.Count >= 3 && fastVm.BibleTranslations.Count >= 7,
+        "CompleteDeferredRefresh must hydrate Library and Bible translations cleanly");
+}
+
 Console.WriteLine("All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM) C# tests passed!");

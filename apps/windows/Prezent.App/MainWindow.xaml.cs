@@ -15,8 +15,8 @@ public sealed partial class MainWindow : Window
     private sealed record AppearancePrefs(string Mode, double DimLevel, bool WarmFilter);
 
     private readonly EngineViewModel _vm;
-    private readonly ProStudioShell _studioShell;
-    private readonly ClassicScheduleShell _classicShell;
+    private ProStudioShell? _studioShell;
+    private ClassicScheduleShell? _classicShell;
     private readonly string _onboardingMarkerPath;
     private readonly string _appearancePrefsPath;
     private bool _syncingAppearanceControls;
@@ -38,9 +38,8 @@ public sealed partial class MainWindow : Window
         _onboardingMarkerPath = Path.Combine(appData, "onboarding.done");
         _appearancePrefsPath = Path.Combine(appData, "appearance.json");
 
-        _vm = new EngineViewModel(dbPath, enableGpuRenderer: true);
-        _studioShell = new ProStudioShell(_vm);
-        _classicShell = new ClassicScheduleShell(_vm);
+        // Sub-1s cold launch: load only Schedule + Active Shell synchronously, defer D3D11 & Library/Bibles until first frame!
+        _vm = new EngineViewModel(dbPath, enableGpuRenderer: false, deferSecondaryRefresh: true);
 
         LoadAppearancePreferences();
         ApplyWorkspaceMode(_vm.WorkspaceMode);
@@ -48,18 +47,34 @@ public sealed partial class MainWindow : Window
         UpdateGpuBadge();
         Closed += (_, _) => _vm.Dispose();
 
-        if (!File.Exists(_onboardingMarkerPath) && Content is FrameworkElement root)
+        RootGrid.Loaded += async (_, _) =>
         {
-            root.Loaded += async (_, _) => await ShowOnboardingDialogAsync();
-        }
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                _vm.InitializeGpuRenderer();
+                _vm.CompleteDeferredRefresh();
+                UpdateGpuBadge();
+            });
+            if (!File.Exists(_onboardingMarkerPath))
+            {
+                await ShowOnboardingDialogAsync();
+            }
+        };
     }
 
     private void ApplyWorkspaceMode(PrezentWorkspaceMode mode)
     {
         _vm.SetWorkspaceMode(mode);
-        WorkspaceShellHost.Content = mode == PrezentWorkspaceMode.Classic
-            ? _classicShell
-            : _studioShell;
+        if (mode == PrezentWorkspaceMode.Classic)
+        {
+            _classicShell ??= new ClassicScheduleShell(_vm) { AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive };
+            WorkspaceShellHost.Content = _classicShell;
+        }
+        else
+        {
+            _studioShell ??= new ProStudioShell(_vm);
+            WorkspaceShellHost.Content = _studioShell;
+        }
     }
 
     private void UpdateGpuBadge()
@@ -345,7 +360,7 @@ public sealed partial class MainWindow : Window
         advGoLiveToggle.Toggled += (_, _) =>
         {
             _advanceScheduleAfterGoLive = advGoLiveToggle.IsOn;
-            _classicShell.AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive;
+            if (_classicShell is not null) _classicShell.AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive;
         };
 
         var howToggle = new ToggleSwitch { Header = "Show House of Worship Integrations (Bibles, SongSelect, PCO, Copyright)", IsOn = _showHouseOfWorship };

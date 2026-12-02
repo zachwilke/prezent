@@ -88,8 +88,10 @@ NdiDynamicBridge::~NdiDynamicBridge() {
     }
 }
 
-bool NdiDynamicBridge::probe() {
+bool NdiDynamicBridge::probe(bool force) {
     if (loaded_) return true;
+    if (probed_ && !force) return false;
+    probed_ = true;
 
     std::vector<std::string> candidates;
 #ifdef _WIN32

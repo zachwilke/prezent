@@ -1067,6 +1067,10 @@ public static partial class PrezentNative
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_close_audience_output")]
     public static partial PrezentStatus RenderCloseAudienceOutput(nint renderer);
 
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_needs_continuous_present")]
+    [return: MarshalAs(UnmanagedType.I1)]
+    public static partial bool RenderNeedsContinuousPresent(nint renderer);
+
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_present_frame")]
     public static partial PrezentStatus RenderPresentFrame(nint renderer);
 

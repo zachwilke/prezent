@@ -63,8 +63,8 @@ public:
     DeckLinkEngine(const DeckLinkEngine&) = delete;
     DeckLinkEngine& operator=(const DeckLinkEngine&) = delete;
 
-    // Runtime dynamic probe of Blackmagic Desktop Video (DeckLinkAPI.framework / DeckLinkAPI64.dll)
-    bool probe();
+    // Runtime dynamic probe of Blackmagic Desktop Video (cached unless force=true to avoid per-frame dlopen!)
+    bool probe(bool force = false);
     bool is_runtime_available() const;
     std::string library_path() const;
 
@@ -101,6 +101,7 @@ private:
     mutable std::mutex mu_;
     void* dll_handle_ = nullptr;
     bool loaded_ = false;
+    bool probed_ = false;
     std::string library_path_;
     std::vector<DeckLinkDeviceInfo> devices_;
     DeckLinkOutputConfig config_{};

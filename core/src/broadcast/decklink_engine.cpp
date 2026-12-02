@@ -189,9 +189,11 @@ DeckLinkEngine::~DeckLinkEngine() {
     }
 }
 
-bool DeckLinkEngine::probe() {
+bool DeckLinkEngine::probe(bool force) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!loaded_) {
+        if (probed_ && !force) return false;
+        probed_ = true;
 #ifdef _WIN32
         static constexpr const char* kPaths[] = {"DeckLinkAPI64.dll", "DeckLinkAPI.dll"};
 #elif defined(__APPLE__)
@@ -212,7 +214,7 @@ bool DeckLinkEngine::probe() {
             }
         }
     }
-    if (loaded_) {
+    if (loaded_ && (devices_.empty() || force)) {
         enumerate_devices_locked();
     }
     return loaded_;

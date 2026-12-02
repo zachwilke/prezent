@@ -110,6 +110,11 @@ PREZENT_ENGINE_API PrezentStatus prezent_render_get_playback_telemetry(
     const PrezentRenderer* renderer,
     PrezentPlaybackTelemetry* out_telemetry);
 
+/* Returns true only when video, live camera, active slide crossfade, or recording requires continuous VSync redraws.
+ * When false (static slide / idle booth), host apps can pause continuous display-link ticks for ~0% idle GPU & cool silent fans. */
+PREZENT_ENGINE_API bool prezent_render_needs_continuous_present(
+    const PrezentRenderer* renderer);
+
 /* Render one composited frame from prezent-core's current RenderSnapshot */
 PREZENT_ENGINE_API PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer);
 

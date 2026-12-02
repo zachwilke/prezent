@@ -1101,19 +1101,29 @@ scripture::BibleImportReport ShowEngine::ingest_byok_bible_json(
 
 PrezentScreenWarpConfig ShowEngine::get_screen_warp(const std::string& screen_id) const {
     std::lock_guard<std::mutex> lock(mu_);
-    return db_.get_screen_warp(screen_id.empty() ? active_preview_screen_id_ : screen_id);
+    const std::string key = screen_id.empty() ? active_preview_screen_id_ : screen_id;
+    if (auto it = warp_cache_.find(key); it != warp_cache_.end()) {
+        return it->second;
+    }
+    const auto cfg = db_.get_screen_warp(key);
+    warp_cache_[key] = cfg;
+    return cfg;
 }
 
 PrezentStatus ShowEngine::set_screen_warp(const PrezentScreenWarpConfig& cfg) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_.upsert_screen_warp(cfg)) return PREZENT_ERR_INVALID_ARG;
+    const std::string key = cfg.screen_id[0] ? std::string(cfg.screen_id) : active_preview_screen_id_;
+    warp_cache_[key] = cfg;
     ++revision_;
     return PREZENT_OK;
 }
 
 PrezentStatus ShowEngine::reset_screen_warp(const std::string& screen_id) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_.reset_screen_warp(screen_id.empty() ? active_preview_screen_id_ : screen_id)) return PREZENT_ERR_INVALID_ARG;
+    const std::string key = screen_id.empty() ? active_preview_screen_id_ : screen_id;
+    if (!db_.reset_screen_warp(key)) return PREZENT_ERR_INVALID_ARG;
+    warp_cache_.erase(key);
     ++revision_;
     return PREZENT_OK;
 }

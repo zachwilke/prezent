@@ -239,7 +239,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public bool HasDeterministicTextEngine => PrezentNative.HasDeterministicTextEngine(_core);
 
-    public EngineViewModel(string dbPath, bool enableGpuRenderer = false)
+    public EngineViewModel(string dbPath, bool enableGpuRenderer = false, bool deferSecondaryRefresh = false)
     {
         _core = PrezentNative.EngineCreate(dbPath);
         if (_core == 0)
@@ -248,10 +248,44 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         PrezentNative.SeedDemoData(_core);
         if (enableGpuRenderer)
         {
-            _renderer = PrezentNative.RenderCreate(_core);
-            RefreshGpuAdapters();
+            InitializeGpuRenderer();
         }
-        RefreshAll();
+        if (deferSecondaryRefresh)
+        {
+            RefreshCriticalPath();
+        }
+        else
+        {
+            RefreshAll();
+        }
+    }
+
+    public void InitializeGpuRenderer()
+    {
+        if (_renderer != 0 || _core == 0) return;
+        _renderer = PrezentNative.RenderCreate(_core);
+        RefreshGpuAdapters();
+    }
+
+    public bool NeedsContinuousGpuPresent =>
+        _renderer != 0 && PrezentNative.RenderNeedsContinuousPresent(_renderer);
+
+    public void CompleteDeferredRefresh()
+    {
+        SearchLibrary("");
+        RefreshBibleTranslations();
+        RefreshPhase3();
+    }
+
+    private void RefreshCriticalPath()
+    {
+        WorkspaceMode = PrezentNative.GetWorkspaceMode(_core);
+        RefreshSchedule();
+        SyncSnapshot();
+        if (string.IsNullOrEmpty(SelectedItemId) && ScheduleItems.Count > 0)
+        {
+            SelectScheduleItem(ScheduleItems[0].ItemId);
+        }
     }
 
     public void SetWorkspaceMode(PrezentWorkspaceMode mode)

@@ -1048,7 +1048,32 @@ struct PrezentRenderer {
     }
 
     bool compile_hlsl_pipelines() {
-        auto compile = [](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) -> bool {
+        // Persistent on-disk DXBC bytecode cache (%LocalAppData%\Prezent\shader_cache\) skips D3DCompile on repeat launches!
+        std::wstring cache_dir;
+        if (const wchar_t* local_app = _wgetenv(L"LOCALAPPDATA"); local_app && local_app[0]) {
+            cache_dir = std::wstring(local_app) + L"\\Prezent\\shader_cache";
+            CreateDirectoryW((std::wstring(local_app) + L"\\Prezent").c_str(), nullptr);
+            CreateDirectoryW(cache_dir.c_str(), nullptr);
+        }
+
+        auto compile_or_load = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) -> bool {
+            std::wstring cache_file;
+            if (!cache_dir.empty()) {
+                cache_file = cache_dir + L"\\v1_" + utf8_to_wide(entry) + L".dxbc";
+                std::ifstream in(cache_file, std::ios::binary | std::ios::ate);
+                if (in) {
+                    const std::streamsize sz = in.tellg();
+                    if (sz > 16 && sz < 1024 * 1024) {
+                        in.seekg(0, std::ios::beg);
+                        if (SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(sz), &blob)) && blob) {
+                            if (in.read(static_cast<char*>(blob->GetBufferPointer()), sz)) {
+                                return true;
+                            }
+                            blob.Reset();
+                        }
+                    }
+                }
+            }
             ComPtr<ID3DBlob> err;
             HRESULT hr = D3DCompile(
                 kEmbeddedHlslShader,
@@ -1059,14 +1084,22 @@ struct PrezentRenderer {
                 D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &blob, &err);
-            return SUCCEEDED(hr) && blob != nullptr;
+            if (FAILED(hr) || !blob) return false;
+            if (!cache_file.empty()) {
+                std::ofstream out(cache_file, std::ios::binary);
+                if (out) {
+                    out.write(static_cast<const char*>(blob->GetBufferPointer()),
+                              static_cast<std::streamsize>(blob->GetBufferSize()));
+                }
+            }
+            return true;
         };
 
         ComPtr<ID3DBlob> vs_blob, bg_blob, blit_blob, nv12_blob;
-        if (!compile("prezent_fullscreen_vs", "vs_5_0", vs_blob)) return false;
-        if (!compile("prezent_backdrop_fs",   "ps_5_0", bg_blob)) return false;
-        if (!compile("prezent_layer_blit_fs", "ps_5_0", blit_blob)) return false;
-        if (!compile("prezent_nv12_blit_fs",  "ps_5_0", nv12_blob)) return false;
+        if (!compile_or_load("prezent_fullscreen_vs", "vs_5_0", vs_blob)) return false;
+        if (!compile_or_load("prezent_backdrop_fs",   "ps_5_0", bg_blob)) return false;
+        if (!compile_or_load("prezent_layer_blit_fs", "ps_5_0", blit_blob)) return false;
+        if (!compile_or_load("prezent_nv12_blit_fs",  "ps_5_0", nv12_blob)) return false;
 
         if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &fullscreen_vs))) return false;
         if (FAILED(device->CreatePixelShader(bg_blob->GetBufferPointer(), bg_blob->GetBufferSize(), nullptr, &backdrop_ps))) return false;
@@ -1233,26 +1266,8 @@ struct PrezentRenderer {
         backend_name_cache = std::string(active_gpu.backend) + " (" + active_gpu.name + ") + DXVA/NV12 + HAP";
 
         if (!compile_hlsl_pipelines()) return false;
-        video_player.init(device.Get());
+        // Defer Media Foundation MFStartup & 8.3 MB Spout2 shared texture allocation until video/camera/audience starts!
         display_refresh_hz = detect_windows_refresh_hz();
-
-        // Allocate DXGI shared texture for Spout2 zero-copy inter-app video sharing
-        D3D11_TEXTURE2D_DESC shared_desc{};
-        shared_desc.Width = 1920;
-        shared_desc.Height = 1080;
-        shared_desc.MipLevels = 1;
-        shared_desc.ArraySize = 1;
-        shared_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        shared_desc.SampleDesc.Count = 1;
-        shared_desc.Usage = D3D11_USAGE_DEFAULT;
-        shared_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        shared_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-        if (SUCCEEDED(device->CreateTexture2D(&shared_desc, nullptr, &spout_shared_texture))) {
-            ComPtr<IDXGIResource> res;
-            if (SUCCEEDED(spout_shared_texture.As(&res))) {
-                res->GetSharedHandle(&spout_shared_handle);
-            }
-        }
 
         // Re-bind any existing HWNDs cleanly (supports live GPU switching & TDR device recovery!)
         if (preview.hwnd) {
@@ -1335,6 +1350,7 @@ struct PrezentRenderer {
                     }
                 }
             } else if (!path.empty() && has_ext(path, {".mp4", ".mov", ".m4v", ".wmv"})) {
+                if (!video_player.mf_started) video_player.init(device.Get());
                 video_player.load_looping_video(path, video_config.high_quality_10bit != 0, video_config.hw_video_decode != 0);
             } else if (!path.empty() && has_ext(path, {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff"})) {
                 load_still_image_to_d3d11(device.Get(), path, still_bg_texture, still_bg_srv);
@@ -1380,6 +1396,7 @@ struct PrezentRenderer {
         audio_controller.sync(bstatus.active_audio_track_path, bstatus.active_audio_channel_start);
 
         if (bstatus.live_video_input_enabled && !camera_input.active) {
+            if (!video_player.mf_started) video_player.init(device.Get());
             camera_input.start(video_player.dxgi_manager.Get());
         } else if (!bstatus.live_video_input_enabled && camera_input.active) {
             camera_input.stop();
@@ -1732,6 +1749,15 @@ PrezentStatus prezent_render_get_playback_telemetry(
                renderer->video_config.vsync_enabled ? "DXGI Flip-Discard VSync" : "DXGI Flip-Discard VRR/Tearing");
     *out_telemetry = t;
     return PREZENT_OK;
+}
+
+bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) {
+    if (!renderer) return false;
+    if (!renderer->video_player.active_path.empty()) return true;
+    if (renderer->camera_input.active) return true;
+    if (renderer->prev_slide_srv != nullptr) return true;
+    if (renderer->sink_writer != nullptr) return true;
+    return false;
 }
 
 PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {

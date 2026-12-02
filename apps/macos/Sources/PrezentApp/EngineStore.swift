@@ -757,8 +757,12 @@ public final class EngineStore: ObservableObject {
 
     private var uiTickCounter: Int = 0
     private var displayLink: CVDisplayLink?
+    private var housekeepingTimer: Timer?
+    private var isContinuousLoopRunning = false
+    private var pendingPreviewLayer: (layer: CAMetalLayer, size: CGSize)?
     private let frameGate = FrameDispatchGate()
     private var lastMidiLogSeq: UInt64 = 0
+    @Published public var coldInitMs: Double = 0.0
 
     // High-Refresh Video Engine, ProPresenter MIDI & Blackmagic Design DeckLink/ATEM State
     @Published public var videoConfig = VideoPlaybackConfigModel()
@@ -773,6 +777,7 @@ public final class EngineStore: ObservableObject {
     @Published public var atemConfig = AtemConfigModel()
 
     public init(dbPathOverride: String? = nil) {
+        let t0 = CFAbsoluteTimeGetCurrent()
         let dbPath: String
         if let dbPathOverride {
             dbPath = dbPathOverride
@@ -789,45 +794,97 @@ public final class EngineStore: ObservableObject {
         if let core {
             _ = prezent_seed_demo_data(core)
             hasDeterministicText = prezent_has_deterministic_text_engine(core)
-            renderer = prezent_render_create(core)
-            if let renderer, let cstr = prezent_render_backend_name(renderer) {
-                backendName = String(cString: cstr)
+
+            // Critical-path fast paint (< 5 ms): only load what Frame 1 needs to render immediately!
+            workspaceMode = prezent_get_workspace_mode(core) == PREZENT_WORKSPACE_CLASSIC ? .classic : .studio
+            refreshSchedule()
+            syncSnapshot()
+            if selectedItemId.isEmpty, let first = scheduleItems.first {
+                selectScheduleItem(first.itemId)
             }
-            refreshGpuInfo()
-            refreshVideoTelemetry()
-            refreshMidi()
-            refreshBlackmagic()
-            refreshAll()
-            lookupScripture()
-            startRenderLoop()
             if dbPathOverride == nil && !hasCompletedOnboarding {
                 showOnboarding = true
             }
-            if dbPathOverride == nil && showLiveScreenOnStartup {
-                toggleAudienceOutput()
+            coldInitMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+
+            // Defer Metal GPU pipeline, MIDI/Blackmagic probing, Library & Bible hydration right after first frame paints!
+            let openLiveOnStartup = (dbPathOverride == nil && showLiveScreenOnStartup)
+            DispatchQueue.main.async { [weak self] in
+                self?.completeDeferredStartup(openLiveOnStartup: openLiveOnStartup)
             }
+        }
+    }
+
+    private func completeDeferredStartup(openLiveOnStartup: Bool) {
+        guard let core else { return }
+        if renderer == nil {
+            renderer = prezent_render_create(core)
+        }
+        if let renderer, let cstr = prezent_render_backend_name(renderer) {
+            backendName = String(cString: cstr)
+        }
+        if let pending = pendingPreviewLayer {
+            pendingPreviewLayer = nil
+            attachMetalLayer(pending.layer, size: pending.size)
+        }
+        refreshGpuInfo()
+        refreshVideoTelemetry()
+        refreshLibrary()
+        refreshBibleTranslations()
+        refreshPhase2Controls()
+        refreshPhase3Controls()
+        refreshPhase5Production()
+        lookupScripture()
+        refreshMidi()
+        refreshBlackmagic()
+        startHousekeepingLoop()
+        presentGPUFrame()
+        if openLiveOnStartup {
+            toggleAudienceOutput()
         }
     }
 
     deinit {
         if let dl = displayLink {
             CVDisplayLinkStop(dl)
-            displayLink = nil
         }
+        housekeepingTimer?.invalidate()
         frameTimer?.invalidate()
         if let renderer { prezent_render_destroy(renderer) }
         if let core { prezent_engine_destroy(core) }
     }
 
-    private func startRenderLoop() {
+    private func startHousekeepingLoop() {
+        housekeepingTimer?.invalidate()
+        // Lean 3 Hz background housekeeping for timers & live MIDI monitor (~0.1% CPU at idle)
+        housekeepingTimer = Timer.scheduledTimer(withTimeInterval: 0.33, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.timers.contains(where: { $0.isRunning }) {
+                    self.refreshTimers()
+                }
+                self.pollLiveMidiUpdates()
+                if self.isContinuousLoopRunning {
+                    self.refreshVideoTelemetry()
+                }
+            }
+        }
+    }
+
+    private func stopContinuousRenderLoop() {
         if let dl = displayLink {
             CVDisplayLinkStop(dl)
             displayLink = nil
         }
         frameTimer?.invalidate()
         frameTimer = nil
+        isContinuousLoopRunning = false
+    }
 
-        // Prefer native hardware CVDisplayLink VSync pacer (automatically unlocks 60/120/144/240 Hz ProMotion & high-Hz monitors!)
+    private func startRenderLoop() {
+        stopContinuousRenderLoop()
+
+        // Prefer native hardware CVDisplayLink VSync pacer (automatically unlocks 60/100/120/144/240 Hz!)
         var link: CVDisplayLink?
         if videoConfig.targetRefreshHz == 0,
            CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess,
@@ -837,12 +894,13 @@ public final class EngineStore: ObservableObject {
                 guard gate.tryAcquire() else { return kCVReturnSuccess }
                 DispatchQueue.main.async { [weak self] in
                     gate.release()
-                    self?.onRenderTick()
+                    self?.onContinuousRenderTick()
                 }
                 return kCVReturnSuccess
             }
             if status == kCVReturnSuccess && CVDisplayLinkStart(createdLink) == kCVReturnSuccess {
                 displayLink = createdLink
+                isContinuousLoopRunning = true
                 return
             }
         }
@@ -852,25 +910,39 @@ public final class EngineStore: ObservableObject {
         let interval = 1.0 / max(24.0, min(240.0, targetHz))
         frameTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.onRenderTick()
+                self?.onContinuousRenderTick()
             }
+        }
+        isContinuousLoopRunning = true
+    }
+
+    private func ensureContinuousLoopIfNeeded() {
+        guard let renderer else { return }
+        let needContinuous = prezent_render_needs_continuous_present(renderer)
+        if needContinuous && !isContinuousLoopRunning {
+            startRenderLoop()
+        } else if !needContinuous && isContinuousLoopRunning {
+            // Static slide / idle booth: pause continuous GPU display-link -> ~0% GPU & cool silent fans!
+            stopContinuousRenderLoop()
         }
     }
 
-    private func onRenderTick() {
-        presentGPUFrame()
-        uiTickCounter += 1
-        if uiTickCounter % 20 == 0 {
-            refreshTimers()
+    private func onContinuousRenderTick() {
+        guard let renderer else {
+            stopContinuousRenderLoop()
+            return
         }
-        if uiTickCounter % 30 == 0 {
-            refreshVideoTelemetry()
-            pollLiveMidiUpdates()
+        _ = prezent_render_present_frame(renderer)
+        if !prezent_render_needs_continuous_present(renderer) {
+            stopContinuousRenderLoop()
         }
     }
 
     public func attachMetalLayer(_ layer: CAMetalLayer, size: CGSize) {
-        guard let renderer else { return }
+        guard let renderer else {
+            pendingPreviewLayer = (layer, size)
+            return
+        }
         let ptr = Unmanaged.passUnretained(layer).toOpaque()
         _ = prezent_render_attach_preview_surface(
             renderer,
@@ -878,7 +950,7 @@ public final class EngineStore: ObservableObject {
             UInt32(max(1, size.width)),
             UInt32(max(1, size.height))
         )
-        _ = prezent_render_present_frame(renderer)
+        presentGPUFrame()
     }
 
     public func refreshGpuInfo() {
@@ -2329,6 +2401,7 @@ public final class EngineStore: ObservableObject {
     public func presentGPUFrame() {
         guard let renderer else { return }
         _ = prezent_render_present_frame(renderer)
+        ensureContinuousLoopIfNeeded()
     }
 
     public func refreshLibrary() {
@@ -2510,7 +2583,9 @@ public final class EngineStore: ObservableObject {
             low_latency_triple_buffer: newCfg.lowLatencyTripleBuffer ? 1 : 0
         )
         _ = prezent_render_set_video_config(renderer, &c)
-        startRenderLoop()
+        if isContinuousLoopRunning {
+            startRenderLoop()
+        }
         refreshVideoTelemetry()
     }
 

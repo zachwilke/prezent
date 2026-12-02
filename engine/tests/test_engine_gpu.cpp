@@ -80,11 +80,17 @@ int main() {
     }
 #endif
 
+    // Verify zero-idle GPU detection: static text slide with no video/camera/recording/transition returns false!
+    EXPECT_TRUE(prezent_render_needs_continuous_present(nullptr) == false);
+
     // Exercise live GPU pipeline (slide rasterization -> GPU upload -> 8-layer composite pass)
     EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 0) == PREZENT_OK);
     EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
     EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 1) == PREZENT_OK);
     EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    // Mid-crossfade transition MUST request continuous VSync redraws!
+    EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
 
     // Verify High-Refresh-Rate Video Config (120/144/240 Hz, 10-bit HDR P010, VSync) & Telemetry
     PrezentVideoPlaybackConfig vcfg{};

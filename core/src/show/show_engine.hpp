@@ -242,6 +242,7 @@ private:
     int32_t active_audio_channel_start_ = 1;
     std::string stage_message_;
     std::unordered_map<std::string, RuntimeTimer> runtime_timers_;
+    mutable std::unordered_map<std::string, PrezentScreenWarpConfig> warp_cache_;
 
     uint64_t revision_ = 1;
     uint64_t media_revision_ = 1;

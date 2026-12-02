@@ -851,8 +851,11 @@ struct ZeroCopyVideoPlayerMac {
         is_10bit_p010 = false;
     }
 
-    bool load_looping_video(const std::string& path, bool enable_10bit = true) {
+    bool load_looping_video(id<MTLDevice> dev, const std::string& path, bool enable_10bit = true) {
         stop();
+        if (!texture_cache && dev) {
+            init(dev);
+        }
         prefer_10bit = enable_10bit;
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
         if (![[NSFileManager defaultManager] fileExistsAtPath:url.path]) return false;
@@ -1133,10 +1136,35 @@ struct PrezentRenderer {
         }
         in_flight_sem = dispatch_semaphore_create(3);
 
-        video_player.init(device);
+        // Lazy-allocate video texture cache, AVCapture camera delegate & 8.3 MB Syphon IOSurface
+        // ONLY when video/camera/recording actually activates -> faster cold launch & leaner RAM!
         program_recorder.init_device(device);
-        camera_capture = [[PrezentCameraCaptureDelegate alloc] initWithMetalDevice:device];
-        init_syphon_surface(1920, 1080);
+
+        // Load or create persistent Metal Binary Archive to skip GPU pipeline compilation on repeat launches!
+        id<MTLBinaryArchive> binArchive = nil;
+        NSURL* archiveUrl = nil;
+        bool archiveLoadedFromDisk = false;
+        if (@available(macOS 11.0, *)) {
+            NSArray<NSURL*>* caches = [[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask];
+            if (caches.count > 0) {
+                NSURL* dir = [caches[0] URLByAppendingPathComponent:@"Prezent" isDirectory:YES];
+                [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                archiveUrl = [dir URLByAppendingPathComponent:@"metal_pipelines_v1.binarchive"];
+                MTLBinaryArchiveDescriptor* archDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:archiveUrl.path]) {
+                    archDesc.url = archiveUrl;
+                    archiveLoadedFromDisk = true;
+                }
+                NSError* archErr = nil;
+                binArchive = [device newBinaryArchiveWithDescriptor:archDesc error:&archErr];
+                if (!binArchive && archiveLoadedFromDisk) {
+                    // Corrupted or GPU-driver-mismatched archive -> rebuild cleanly
+                    archiveLoadedFromDisk = false;
+                    archDesc.url = nil;
+                    binArchive = [device newBinaryArchiveWithDescriptor:archDesc error:nil];
+                }
+            }
+        }
 
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:kEmbeddedMetalShader];
@@ -1157,6 +1185,7 @@ struct PrezentRenderer {
         bgDesc.vertexFunction = vs;
         bgDesc.fragmentFunction = fs_bg;
         bgDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (binArchive) bgDesc.binaryArchives = @[binArchive];
         backdrop_pso = [device newRenderPipelineStateWithDescriptor:bgDesc error:&err];
         if (!backdrop_pso) return false;
 
@@ -1171,13 +1200,27 @@ struct PrezentRenderer {
         blitDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         blitDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
         blitDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        if (binArchive) blitDesc.binaryArchives = @[binArchive];
         blit_pso = [device newRenderPipelineStateWithDescriptor:blitDesc error:&err];
         if (!blit_pso) return false;
 
         MTLRenderPipelineDescriptor* nv12Desc = [blitDesc copy];
         nv12Desc.fragmentFunction = fs_nv12;
+        if (binArchive) nv12Desc.binaryArchives = @[binArchive];
         nv12_pso = [device newRenderPipelineStateWithDescriptor:nv12Desc error:&err];
         if (!nv12_pso) return false;
+
+        // Persist newly compiled binary archive asynchronously so future launches skip PSO compile
+        if (binArchive && archiveUrl && !archiveLoadedFromDisk) {
+            if (@available(macOS 11.0, *)) {
+                [binArchive addRenderPipelineFunctionsWithDescriptor:bgDesc error:nil];
+                [binArchive addRenderPipelineFunctionsWithDescriptor:blitDesc error:nil];
+                [binArchive addRenderPipelineFunctionsWithDescriptor:nv12Desc error:nil];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    [binArchive serializeToURL:archiveUrl error:nil];
+                });
+            }
+        }
 
         MTLSamplerDescriptor* sDesc = [[MTLSamplerDescriptor alloc] init];
         sDesc.minFilter = MTLSamplerMinMagFilterLinear;
@@ -1204,7 +1247,7 @@ struct PrezentRenderer {
         if (has_extension(path, {".hap"})) {
             still_bg_tex = load_hap_frame_file(device, path, &still_bg_is_ycocg);
         } else if (has_extension(path, {".mp4", ".mov", ".m4v"})) {
-            video_player.load_looping_video(path, video_config.high_quality_10bit != 0);
+            video_player.load_looping_video(device, path, video_config.high_quality_10bit != 0);
         } else if (has_extension(path, {".png", ".jpg", ".jpeg", ".heic", ".webp", ".tiff"})) {
             still_bg_tex = load_still_image_texture(device, path);
         }
@@ -1217,8 +1260,13 @@ struct PrezentRenderer {
         audio_player.sync(bstatus.active_audio_track_path, bstatus.active_audio_channel_start);
 
         const bool want_camera = (bstatus.live_video_input_enabled != 0);
-        if (want_camera && !camera_active && camera_capture) {
-            camera_active = [camera_capture startCapture];
+        if (want_camera && !camera_active) {
+            if (!camera_capture && device) {
+                camera_capture = [[PrezentCameraCaptureDelegate alloc] initWithMetalDevice:device];
+            }
+            if (camera_capture) {
+                camera_active = [camera_capture startCapture];
+            }
         } else if (!want_camera && camera_active && camera_capture) {
             [camera_capture stopCapture];
             camera_active = false;
@@ -1251,6 +1299,7 @@ struct PrezentRenderer {
         PrezentProductionStatus prod{};
         if (prezent_get_production_status(core, &prod) == PREZENT_OK) {
             if (prod.is_recording && program_recorder.active_path != prod.recording_path) {
+                if (!syphon_texture) init_syphon_surface(1920, 1080);
                 program_recorder.start(prod.recording_path, prod.video_bitrate_kbps, prod.use_hevc != 0);
             } else if (!prod.is_recording && !program_recorder.active_path.empty()) {
                 program_recorder.stop();
@@ -1569,6 +1618,15 @@ PrezentStatus prezent_render_get_playback_telemetry(
                   renderer->video_config.vsync_enabled ? "CVDisplayLink VSync (Triple-Buf)" : "Metal Immediate Low-Latency");
     *out_telemetry = t;
     return PREZENT_OK;
+}
+
+bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) {
+    if (!renderer) return false;
+    if (!renderer->video_player.active_path.empty()) return true;
+    if (renderer->camera_active) return true;
+    if (renderer->prev_slide_tex != nil) return true;
+    if (renderer->program_recorder.is_ready()) return true;
+    return false;
 }
 
 PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
