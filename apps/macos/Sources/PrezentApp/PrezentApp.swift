@@ -3,11 +3,42 @@ import SwiftUI
 @main
 struct PrezentMacApp: App {
     @StateObject private var store = EngineStore()
-    @State private var showGpuPopover = false
 
     var body: some Scene {
         WindowGroup("Prezent") {
-            VStack(spacing: 0) {
+            PrezentMainWindowContent(store: store)
+        }
+        .windowStyle(.titleBar)
+
+        Settings {
+            Form {
+                Section("Workspace Familiarity Layer") {
+                    Picker("Operator Interface Mode", selection: Binding(
+                        get: { store.workspaceMode },
+                        set: { store.setWorkspaceMode($0) }
+                    )) {
+                        ForEach(WorkspaceMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+                    Text("Switches layouts, terminology, and click-to-live semantics instantaneously without interrupting live outputs.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(20)
+            .frame(width: 440)
+        }
+    }
+}
+
+struct PrezentMainWindowContent: View {
+    @ObservedObject var store: EngineStore
+    @State private var showGpuPopover = false
+
+    var body: some View {
+        VStack(spacing: 0) {
                 // Top Brand & Live Familiarity Switcher Bar
                 HStack(spacing: 12) {
                     HStack(spacing: 8) {
@@ -90,6 +121,7 @@ struct PrezentMacApp: App {
                             Text(mode.title).tag(mode)
                         }
                     }
+                    .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 340)
 
@@ -139,27 +171,4 @@ struct PrezentMacApp: App {
                 LyricEditorView(store: store)
             }
         }
-        .windowStyle(.titleBar)
-
-        Settings {
-            Form {
-                Section("Workspace Familiarity Layer") {
-                    Picker("Operator Interface Mode", selection: Binding(
-                        get: { store.workspaceMode },
-                        set: { store.setWorkspaceMode($0) }
-                    )) {
-                        ForEach(WorkspaceMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.radioGroup)
-                    Text("Switches layouts, terminology, and click-to-live semantics instantaneously without interrupting live outputs.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            .padding(20)
-            .frame(width: 440)
-        }
     }
-}

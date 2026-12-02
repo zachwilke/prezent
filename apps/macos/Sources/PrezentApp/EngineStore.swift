@@ -361,15 +361,20 @@ public final class EngineStore: ObservableObject {
     )
     private var uiTickCounter: Int = 0
 
-    public init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        let dbDir = appSupport?.appendingPathComponent("Prezent", isDirectory: true)
-        if let dbDir {
-            try? FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+    public init(dbPathOverride: String? = nil) {
+        let dbPath: String
+        if let dbPathOverride {
+            dbPath = dbPathOverride
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            let dbDir = appSupport?.appendingPathComponent("Prezent", isDirectory: true)
+            if let dbDir {
+                try? FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+            }
+            dbPath = dbDir?.appendingPathComponent("prezent.sqlite3").path ?? ":memory:"
         }
-        let dbPath = dbDir?.appendingPathComponent("prezent.sqlite3").path ?? ":memory:"
 
-        core = prezent_engine_create(dbPath)
+        core = prezent_engine_create(dbPath) ?? prezent_engine_create(":memory:")
         if let core {
             _ = prezent_seed_demo_data(core)
             hasDeterministicText = prezent_has_deterministic_text_engine(core)

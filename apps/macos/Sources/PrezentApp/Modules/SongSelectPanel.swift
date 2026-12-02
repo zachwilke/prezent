@@ -76,7 +76,7 @@ public struct SongSelectPanel: View {
     @ObservedObject var store: EngineStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var activeTab: String = "SongSelect"
+    @State private var activeTab: String
     @State private var reloadWeb: Bool = false
     @State private var searchProvider: String = "lrclib"
     @State private var searchQuery: String = "Goodness of God"
@@ -85,6 +85,11 @@ public struct SongSelectPanel: View {
     @State private var hymnalFilter: String = ""
     @State private var smartPasteText: String = ""
     private let clipboardTimer = Timer.publish(every: 0.8, on: .main, in: .common).autoconnect()
+
+    public init(store: EngineStore, initialTab: String = "SongSelect") {
+        self.store = store
+        self._activeTab = State(initialValue: initialTab)
+    }
 
     public var body: some View {
         VStack(spacing: 0) {
