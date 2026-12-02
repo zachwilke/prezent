@@ -158,11 +158,12 @@ public struct LyricEditorView: View {
                 BoothIconButton(
                     systemImage: "wand.and.stars",
                     label: "Auto-Clean",
-                    tooltip: "Normalize Sections, Strip Chords, Clean Punctuation & Reflow Slides",
+                    tooltip: "Normalize Sections, Strip Chords, Clean Punctuation, Auto-Capitalize Worship Words & Reflow Slides",
                     tint: BrandTokens.Semantic.tallyPreview.swiftUIColor,
                     isProminent: true
                 ) {
                     store.applyLyricFormatting(flags: UInt32(PREZENT_LYRIC_FMT_CLEAN_ALL.rawValue))
+                    store.applyWorshipAutoCapitalizationToEditor()
                 }
 
                 BoothIconButton(

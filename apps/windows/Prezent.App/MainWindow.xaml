@@ -19,6 +19,7 @@
                         <KeyboardAccelerator Modifiers="Control" Key="N" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Setup &amp; Welcome Wizard…" Click="OnOpenOnboarding" />
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Export Service Bundle (.pztpkg)…" Click="OnExportBundle" />
                 <MenuFlyoutItem Text="Export CCLI Usage Report (CSV)…" Click="OnExportCcli" />
@@ -36,6 +37,16 @@
             <MenuBarItem Title="Presentation">
                 <MenuFlyoutItem Text="Next Slide" Click="OnNextSlide" />
                 <MenuFlyoutItem Text="Previous Slide" Click="OnPreviousSlide" />
+                <MenuFlyoutItem Text="Go Live from Preview" Click="OnGoLive">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="PageDown" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Alerts (Nursery / Message / Foldback)…" Click="OnOpenAlerts">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control,Shift" Key="N" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Clear All Layers" Click="OnClearAll">
                     <MenuFlyoutItem.KeyboardAccelerators>
@@ -96,18 +107,18 @@
             </MenuBarItem>
 
             <MenuBarItem Title="View">
-                <MenuFlyoutItem Text="Studio Mode (Pro-Style)" Click="OnStudioModeChecked" />
-                <MenuFlyoutItem Text="Classic Mode (EasyWorship-Style)" Click="OnClassicModeChecked" />
-                <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Reflow / URL Lyric Editor" Click="OnOpenUrlLyricEditor">
                     <MenuFlyoutItem.KeyboardAccelerators>
                         <KeyboardAccelerator Modifiers="Control" Key="R" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Alerts Window…" Click="OnOpenAlerts" />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Switch Workspace Mode (Settings → General)…" Click="OnOpenSettings" />
             </MenuBarItem>
         </MenuBar>
 
-        <!-- Brand Bar + Luminous Prism Mark + Live Studio <-> Classic Familiarity Switcher -->
+        <!-- Brand Bar + Luminous Prism Mark (Workspace Mode selected in Onboarding & Settings > General) -->
         <Grid Grid.Row="1" Background="{StaticResource BoothPanelBrush}" Padding="14,0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
@@ -137,17 +148,15 @@
                 <Button x:Name="GpuStatusButton" Content="GPU" FontSize="11" Click="OnOpenGpuSelector" Margin="6,0,0,0" ToolTipService.ToolTip="GPU Hardware Acceleration &amp; Adapter Selector" />
             </StackPanel>
 
-            <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
-                <RadioButton x:Name="StudioModeButton" Content="Studio" GroupName="WorkspaceMode" IsChecked="True" Checked="OnStudioModeChecked" ToolTipService.ToolTip="Studio Mode (ProPresenter-Familiar)" />
-                <RadioButton x:Name="ClassicModeButton" Content="Classic" GroupName="WorkspaceMode" Checked="OnClassicModeChecked" ToolTipService.ToolTip="Classic Mode (EasyWorship-Familiar)" />
-            </StackPanel>
-
             <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                 <Button Click="OnOpenUrlLyricEditor" ToolTipService.ToolTip="Reflow / Public URL Lyric Importer &amp; Editor (Ctrl+R)">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <SymbolIcon Symbol="Globe" />
                         <TextBlock Text="Reflow" />
                     </StackPanel>
+                </Button>
+                <Button Click="OnOpenAlerts" ToolTipService.ToolTip="Alerts (Nursery, Live Message &amp; Foldback Alerts)">
+                    <SymbolIcon Symbol="Important" />
                 </Button>
                 <Button Click="OnOpenCaptureSettings" ToolTipService.ToolTip="Capture Settings (Disk Recording &amp; RTMP Streaming)">
                     <SymbolIcon Symbol="Camera" />

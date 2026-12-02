@@ -296,6 +296,9 @@ public final class EngineStore: ObservableObject {
     private var scriptureAutoFetchTask: Task<Void, Never>?
 
     @Published public var showOnboarding: Bool = false
+    @Published public var hasCompletedOnboarding: Bool = UserDefaults.standard.bool(forKey: "prezent.onboarding.completed") {
+        didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "prezent.onboarding.completed") }
+    }
     @Published public var showSongSelect: Bool = false
     @Published public var showLyricEditor: Bool = false
     @Published public var showSettingsSheet: Bool = false
@@ -306,9 +309,67 @@ public final class EngineStore: ObservableObject {
     @Published public var showTestPatterns: Bool = false
     @Published public var showQuickSearch: Bool = false
     @Published public var showKeyMappings: Bool = false
+    @Published public var showClassicAlerts: Bool = false
+    @Published public var activeAlertTab: ClassicAlertTab = .nursery
     @Published public var activeShowControlTab: String = "Macros"
     @Published public var migrationScan: MigrationScanModel?
     @Published public var migrationStatusMessage: String = ""
+
+    // EasyWorship Classic Mode Parity Options (persisted via UserDefaults)
+    @Published public var classicViewLayout: ClassicViewLayout = .previewAndLive
+    @Published public var advanceScheduleAfterGoLive: Bool = UserDefaults.standard.bool(forKey: "prezent.ew.advanceAfterGoLive") {
+        didSet { UserDefaults.standard.set(advanceScheduleAfterGoLive, forKey: "prezent.ew.advanceAfterGoLive") }
+    }
+    @Published public var showLiveScreenOnStartup: Bool = UserDefaults.standard.bool(forKey: "prezent.ew.liveOnStartup") {
+        didSet { UserDefaults.standard.set(showLiveScreenOnStartup, forKey: "prezent.ew.liveOnStartup") }
+    }
+    @Published public var lockBackgroundDuringTransition: Bool = UserDefaults.standard.object(forKey: "prezent.ew.lockBg") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(lockBackgroundDuringTransition, forKey: "prezent.ew.lockBg") }
+    }
+    @Published public var slideTransition = TransitionChannelConfig(style: "Dissolve", durationSeconds: 0.5)
+    @Published public var blackTransition = TransitionChannelConfig(style: "Fade", durationSeconds: 0.5)
+    @Published public var clearTransition = TransitionChannelConfig(style: "Dissolve", durationSeconds: 0.4)
+    @Published public var logoTransition  = TransitionChannelConfig(style: "Fade", durationSeconds: 0.5)
+
+    // EasyWorship Default Formatting & Auto-Capitalization Rules
+    @Published public var normalizeTextSizeAcrossSlides: Bool = UserDefaults.standard.object(forKey: "prezent.ew.normalizeSize") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(normalizeTextSizeAcrossSlides, forKey: "prezent.ew.normalizeSize") }
+    }
+    @Published public var autoCapitalizeFirstWord: Bool = UserDefaults.standard.object(forKey: "prezent.ew.capFirstWord") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoCapitalizeFirstWord, forKey: "prezent.ew.capFirstWord") }
+    }
+    @Published public var autoCapitalizeWorshipWords: String = UserDefaults.standard.string(forKey: "prezent.ew.capWords") ?? "God, Lord, Jesus, Christ, Spirit, Father, Savior, He, Him, His, You, Your, King" {
+        didSet { UserDefaults.standard.set(autoCapitalizeWorshipWords, forKey: "prezent.ew.capWords") }
+    }
+    @Published public var showVerseChorusLabelOnScreen: Bool = UserDefaults.standard.bool(forKey: "prezent.ew.showSlideLabel") {
+        didSet { UserDefaults.standard.set(showVerseChorusLabelOnScreen, forKey: "prezent.ew.showSlideLabel") }
+    }
+
+    // EasyWorship Expanded Scripture Layout Options
+    @Published public var bibleAbbreviateBookNames: Bool = UserDefaults.standard.bool(forKey: "prezent.bible.abbrevBooks") {
+        didSet { UserDefaults.standard.set(bibleAbbreviateBookNames, forKey: "prezent.bible.abbrevBooks") }
+    }
+    @Published public var bibleShowCompletePassage: Bool = UserDefaults.standard.bool(forKey: "prezent.bible.completePassage") {
+        didSet { UserDefaults.standard.set(bibleShowCompletePassage, forKey: "prezent.bible.completePassage") }
+    }
+    @Published public var bibleShowReferenceOnly: Bool = UserDefaults.standard.bool(forKey: "prezent.bible.refOnly") {
+        didSet { UserDefaults.standard.set(bibleShowReferenceOnly, forKey: "prezent.bible.refOnly") }
+    }
+    @Published public var bibleMinFontSize: Int = UserDefaults.standard.object(forKey: "prezent.bible.minFont") as? Int ?? 36 {
+        didSet { UserDefaults.standard.set(bibleMinFontSize, forKey: "prezent.bible.minFont") }
+    }
+
+    // EasyWorship Alerts & Service Intervals State
+    @Published public var nurseryAlertCode: String = "104"
+    @Published public var nurseryAlertAutoRemoveSeconds: Int = 45
+    @Published public var nurseryAlertPosition: String = "Top Right"
+    @Published public var messageAlertText: String = "Coffee & Fellowship in the Lobby after Service"
+    @Published public var messageAlertScrollSpeed: Double = 0.5
+    @Published public var messageAlertPosition: String = "Bottom Banner"
+    @Published public var foldbackAlertText: String = "5 minutes remaining in sermon"
+    @Published public var foldbackClockFormat: String = "hh:mm am/pm"
+    @Published public var serviceIntervals: [ServiceIntervalModel] = ServiceIntervalModel.defaults
+    @Published public var liveJumpFeedback: String = ""
 
     // ProPresenter Documentation Parity Settings (persisted locally via UserDefaults)
     @Published public var showHouseOfWorshipIntegrations: Bool = UserDefaults.standard.object(forKey: "prezent.general.how") as? Bool ?? true {
@@ -521,6 +582,12 @@ public final class EngineStore: ObservableObject {
             refreshAll()
             lookupScripture()
             startRenderLoop()
+            if dbPathOverride == nil && !hasCompletedOnboarding {
+                showOnboarding = true
+            }
+            if dbPathOverride == nil && showLiveScreenOnStartup {
+                toggleAudienceOutput()
+            }
         }
     }
 
@@ -664,9 +731,95 @@ public final class EngineStore: ObservableObject {
 
     public func goLiveFromPreview() {
         guard let core else { return }
+        let stagedItemId = selectedItemId
         _ = prezent_go_live_from_preview(core)
         syncSnapshot()
         presentGPUFrame()
+        if advanceScheduleAfterGoLive,
+           let idx = scheduleItems.firstIndex(where: { $0.itemId == stagedItemId }),
+           idx + 1 < scheduleItems.count {
+            selectScheduleItem(scheduleItems[idx + 1].itemId)
+        }
+    }
+
+    public func completeOnboarding(selectedMode: WorkspaceMode) {
+        setWorkspaceMode(selectedMode)
+        hasCompletedOnboarding = true
+        showOnboarding = false
+    }
+
+    public func openAlerts(tab: ClassicAlertTab = .nursery) {
+        activeAlertTab = tab
+        showClassicAlerts = true
+    }
+
+    public func selectNextScheduleItem() {
+        guard !scheduleItems.isEmpty else { return }
+        if let idx = scheduleItems.firstIndex(where: { $0.itemId == selectedItemId }), idx + 1 < scheduleItems.count {
+            selectScheduleItem(scheduleItems[idx + 1].itemId)
+        } else {
+            selectScheduleItem(scheduleItems[0].itemId)
+        }
+    }
+
+    public func selectPreviousScheduleItem() {
+        guard !scheduleItems.isEmpty else { return }
+        if let idx = scheduleItems.firstIndex(where: { $0.itemId == selectedItemId }), idx > 0 {
+            selectScheduleItem(scheduleItems[idx - 1].itemId)
+        }
+    }
+
+    /// EasyWorship Instant Live Jump (e.g. "V2", "C1", "C", "B", or "3")
+    @discardableResult
+    public func jumpToLiveSlide(command raw: String) -> Bool {
+        let cmd = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cmd.isEmpty, !liveSlides.isEmpty else { return false }
+
+        if let num = Int(cmd), num >= 1, num <= liveSlides.count {
+            let slide = liveSlides[num - 1]
+            fireSlideLive(itemId: slide.itemId, slideIndex: slide.index)
+            liveJumpFeedback = "Slide #\(num)"
+            return true
+        }
+
+        let prefixMap: [String: String] = ["V": "VERSE", "C": "CHORUS", "B": "BRIDGE", "P": "PRE-CHORUS", "T": "TAG", "I": "INTRO", "O": "OUTRO"]
+        let letter = String(cmd.prefix(1))
+        let rest = String(cmd.dropFirst()).trimmingCharacters(in: .whitespaces)
+        if let targetPrefix = prefixMap[letter] {
+            let exactTarget = rest.isEmpty ? targetPrefix : "\(targetPrefix) \(rest)"
+            if let match = liveSlides.first(where: { $0.groupLabel.uppercased() == exactTarget })
+                ?? liveSlides.first(where: { $0.groupLabel.uppercased().hasPrefix(exactTarget) })
+                ?? liveSlides.first(where: { $0.groupLabel.uppercased().hasPrefix(targetPrefix) }) {
+                fireSlideLive(itemId: match.itemId, slideIndex: match.index)
+                liveJumpFeedback = match.groupLabel
+                return true
+            }
+        }
+        return false
+    }
+
+    public func applyWorshipAutoCapitalizationToEditor() {
+        let words = autoCapitalizeWorshipWords
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var lines = editorLyrics.components(separatedBy: "\n")
+        for i in lines.indices {
+            var line = lines[i]
+            if autoCapitalizeFirstWord, let first = line.first, first.isLowercase, !line.hasPrefix("[") {
+                line = first.uppercased() + line.dropFirst()
+            }
+            for word in words {
+                let pattern = "\\b\(NSRegularExpression.escapedPattern(for: word))\\b"
+                if let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                    let range = NSRange(line.startIndex..., in: line)
+                    line = rx.stringByReplacingMatches(in: line, range: range, withTemplate: word)
+                }
+            }
+            lines[i] = line
+        }
+        editorLyrics = lines.joined(separator: "\n")
+        editorStatusMessage = "Applied worship auto-capitalization rules."
     }
 
     public func fireSlideLive(itemId: String, slideIndex: Int) {

@@ -5,119 +5,282 @@ public struct OnboardingView: View {
     @ObservedObject var store: EngineStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var chosenMode: WorkspaceMode = .studio
+    @State private var showImportSection: Bool = false
     @State private var selectedSource: String = "propresenter"
     @State private var folderPath: String = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Documents/ProPresenter").path
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
-                    .frame(width: 44, height: 44)
-                    .overlay(
-                        Text("P")
-                            .font(.system(size: 24, weight: .heavy))
-                            .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                    )
+        VStack(spacing: 0) {
+            // Luminous Prism Welcome Header
+            HStack(spacing: 14) {
+                PrezentPrismMark(size: 40)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Prezent Onboarding & Migration")
+                    Text("Welcome to Prezent")
                         .font(.system(size: 20, weight: .bold))
-                    Text("Choose your familiar workspace layout & migrate existing libraries read-only.")
+                        .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                    Text("Choose the booth layout your team already knows. You can switch anytime in Settings → General.")
                         .font(.system(size: 12))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
                 }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("1. Workspace Familiarity Mode (Hot-Switchable Anytime)")
-                    .font(.system(size: 13, weight: .semibold))
-                Picker("Workspace Mode", selection: Binding(
-                    get: { store.workspaceMode },
-                    set: { store.setWorkspaceMode($0) }
-                )) {
-                    ForEach(WorkspaceMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text("2. Non-Destructive Library Import (Strictly Read-Only)")
-                    .font(.system(size: 13, weight: .semibold))
-
-                Picker("Source", selection: $selectedSource) {
-                    Text("ProPresenter (6 / 7 / 17–20+)").tag("propresenter")
-                    Text("EasyWorship (6 / 7 Folder)").tag("easyworship")
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: selectedSource) { _, newVal in
-                    store.setWorkspaceMode(newVal == "easyworship" ? .classic : .studio)
-                    store.scanMigrationFolder(source: newVal, path: folderPath)
-                }
-
-                HStack {
-                    TextField("Path to ProPresenter or EasyWorship folder", text: $folderPath)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Browse…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseFiles = false
-                        panel.canChooseDirectories = true
-                        if panel.runModal() == .OK, let url = panel.url {
-                            folderPath = url.path
-                            store.scanMigrationFolder(source: selectedSource, path: folderPath)
-                        }
-                    }
-                    Button("Scan") {
-                        store.scanMigrationFolder(source: selectedSource, path: folderPath)
-                    }
-                }
-
-                if let scan = store.migrationScan {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Image(systemName: scan.found ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundColor(scan.found ? .green : .orange)
-                            Text(scan.summary)
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
-                    .cornerRadius(8)
-                }
-
-                if !store.migrationStatusMessage.isEmpty {
-                    Text(store.migrationStatusMessage)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                }
-            }
-
-            HStack {
-                Button("Run Read-Only Import") {
-                    store.runMigrationImport(source: selectedSource, path: folderPath)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.BrandAccents.prismCoral.swiftUIColor)
-
                 Spacer()
-
-                Button("Done") {
-                    dismiss()
+                if store.hasCompletedOnboarding {
+                    BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
             }
+            .padding(18)
+            .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+
+            PrezentBrandAccentLine()
+
+            VStack(alignment: .leading, spacing: 16) {
+                // Visual Workspace Selector Cards (Studio vs Classic)
+                HStack(spacing: 14) {
+                    workspaceChoiceCard(
+                        mode: .studio,
+                        title: "Studio",
+                        subtitle: "ProPresenter-Familiar",
+                        accent: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        bullets: [
+                            "Libraries, Playlists & 1-Click Live Slides",
+                            "7-Tab Show Controls & F1–F7 Clear Groups",
+                            "Configure Screens, 8-Layer Looks & Capture"
+                        ]
+                    )
+
+                    workspaceChoiceCard(
+                        mode: .classic,
+                        title: "Classic",
+                        subtitle: "EasyWorship-Familiar",
+                        accent: BrandTokens.BrandAccents.prismCoral.swiftUIColor,
+                        bullets: [
+                            "Schedule, Preview + Go Live & Live Deck",
+                            "Nursery/Message/Foldback Alerts & V#/C# Jump",
+                            "5-Tab Songs, Scriptures, Media & Themes Dock"
+                        ]
+                    )
+                }
+
+                // Optional Non-Destructive Library Migration (Collapsible)
+                VStack(alignment: .leading, spacing: 10) {
+                    Button(action: { withAnimation(.easeInOut(duration: 0.15)) { showImportSection.toggle() } }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: showImportSection ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 12))
+                                .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                            Text("Migrate Existing ProPresenter or EasyWorship Library (Optional, Read-Only)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                        .cornerRadius(8)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    if showImportSection {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("", selection: $selectedSource) {
+                                Text("ProPresenter (6 / 7 / 17–22)").tag("propresenter")
+                                Text("EasyWorship (6 / 7 Folder)").tag("easyworship")
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: selectedSource) { _, newVal in
+                                chosenMode = (newVal == "easyworship") ? .classic : .studio
+                                store.scanMigrationFolder(source: newVal, path: folderPath)
+                            }
+
+                            HStack(spacing: 8) {
+                                TextField("Folder path", text: $folderPath)
+                                    .textFieldStyle(.roundedBorder)
+                                BoothIconButton(systemImage: "folder", label: "Browse", tooltip: "Select ProPresenter or EasyWorship folder") {
+                                    let panel = NSOpenPanel()
+                                    panel.canChooseFiles = false
+                                    panel.canChooseDirectories = true
+                                    if panel.runModal() == .OK, let url = panel.url {
+                                        folderPath = url.path
+                                        store.scanMigrationFolder(source: selectedSource, path: folderPath)
+                                    }
+                                }
+                                BoothIconButton(systemImage: "magnifyingglass", label: "Scan", tooltip: "Scan folder read-only") {
+                                    store.scanMigrationFolder(source: selectedSource, path: folderPath)
+                                }
+                                BoothIconButton(
+                                    systemImage: "arrow.down.doc.fill",
+                                    label: "Import",
+                                    tooltip: "Run Read-Only Import",
+                                    tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor,
+                                    isProminent: true
+                                ) {
+                                    store.runMigrationImport(source: selectedSource, path: folderPath)
+                                }
+                            }
+
+                            if let scan = store.migrationScan {
+                                HStack(spacing: 6) {
+                                    Image(systemName: scan.found ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundColor(scan.found ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                                    Text(scan.summary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                }
+                            }
+
+                            if !store.migrationStatusMessage.isEmpty {
+                                Text(store.migrationStatusMessage)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                            }
+                        }
+                        .padding(12)
+                        .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                        .cornerRadius(8)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+                    }
+                }
+
+                // Bottom Action Row
+                HStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 11))
+                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        Text("Change workspace anytime in Settings (⌘,) → General")
+                            .font(.system(size: 11))
+                            .foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                    }
+
+                    Spacer()
+
+                    BoothIconButton(
+                        systemImage: "arrow.right.circle.fill",
+                        label: "Start in \(chosenMode == .studio ? "Studio" : "Classic") Mode",
+                        tooltip: "Save workspace selection and enter Prezent",
+                        tint: chosenMode == .studio
+                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                            : BrandTokens.BrandAccents.prismCoral.swiftUIColor,
+                        isProminent: true
+                    ) {
+                        store.completeOnboarding(selectedMode: chosenMode)
+                        dismiss()
+                    }
+                }
+            }
+            .padding(18)
+            .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
         }
-        .padding(22)
-        .frame(width: 580)
+        .preferredColorScheme(.dark)
+        .frame(width: 720)
         .onAppear {
-            store.scanMigrationFolder(source: selectedSource, path: folderPath)
+            chosenMode = store.workspaceMode
+            selectedSource = store.workspaceMode == .classic ? "easyworship" : "propresenter"
+        }
+    }
+
+    private func workspaceChoiceCard(
+        mode: WorkspaceMode,
+        title: String,
+        subtitle: String,
+        accent: Color,
+        bullets: [String]
+    ) -> some View {
+        let selected = chosenMode == mode
+        return Button(action: {
+            chosenMode = mode
+            selectedSource = (mode == .classic) ? "easyworship" : "propresenter"
+        }) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+                        Text(subtitle)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(accent)
+                    }
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18))
+                        .foregroundColor(selected ? accent : BrandTokens.BoothDark.textMuted.swiftUIColor)
+                }
+
+                // Clean Visual Wireframe Preview
+                wireframePreview(isStudio: mode == .studio, accent: accent)
+                    .frame(height: 82)
+                    .padding(6)
+                    .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
+                    .cornerRadius(6)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(bullets, id: \.self) { b in
+                        HStack(spacing: 6) {
+                            Circle().fill(accent).frame(width: 5, height: 5)
+                            Text(b)
+                                .font(.system(size: 11))
+                                .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? accent.opacity(0.08) : BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+            .cornerRadius(10)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(selected ? accent : BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: selected ? 2 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func wireframePreview(isStudio: Bool, accent: Color) -> some View {
+        VStack(spacing: 4) {
+            if isStudio {
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 3).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor).frame(width: 44)
+                    VStack(spacing: 3) {
+                        HStack(spacing: 3) {
+                            RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyLive.swiftUIColor.opacity(0.6))
+                            RoundedRectangle(cornerRadius: 2).fill(accent.opacity(0.35))
+                            RoundedRectangle(cornerRadius: 2).fill(accent.opacity(0.35))
+                        }
+                        HStack(spacing: 3) {
+                            RoundedRectangle(cornerRadius: 2).fill(accent.opacity(0.25))
+                            RoundedRectangle(cornerRadius: 2).fill(accent.opacity(0.25))
+                            RoundedRectangle(cornerRadius: 2).fill(accent.opacity(0.25))
+                        }
+                    }
+                    VStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyLive.swiftUIColor.opacity(0.45)).frame(height: 28)
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                    }
+                    .frame(width: 68)
+                }
+                RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor).frame(height: 14)
+            } else {
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 3).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor).frame(width: 44)
+                    VStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyPreview.swiftUIColor.opacity(0.55)).frame(height: 26)
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                    }
+                    VStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.Semantic.tallyLive.swiftUIColor.opacity(0.55)).frame(height: 26)
+                        RoundedRectangle(cornerRadius: 2).fill(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                    }
+                }
+                RoundedRectangle(cornerRadius: 2).fill(accent.opacity(0.35)).frame(height: 16)
+            }
         }
     }
 }

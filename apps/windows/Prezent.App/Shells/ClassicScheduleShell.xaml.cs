@@ -10,6 +10,7 @@ public sealed partial class ClassicScheduleShell : UserControl
     private readonly EngineViewModel _vm;
     private bool _blackout;
     private bool _logo;
+    public bool AdvanceScheduleAfterGoLive { get; set; }
 
     public ClassicScheduleShell(EngineViewModel vm)
     {
@@ -83,7 +84,22 @@ public sealed partial class ClassicScheduleShell : UserControl
         }
     }
 
-    private void OnGoLive(object sender, RoutedEventArgs e) => _vm.GoLiveFromPreview();
+    private void OnGoLive(object sender, RoutedEventArgs e)
+    {
+        var stagedId = _vm.SelectedItemId;
+        _vm.GoLiveFromPreview();
+        if (AdvanceScheduleAfterGoLive)
+        {
+            for (int i = 0; i < _vm.ScheduleItems.Count - 1; i++)
+            {
+                if (_vm.ScheduleItems[i].ItemId == stagedId)
+                {
+                    _vm.SelectScheduleItem(_vm.ScheduleItems[i + 1].ItemId);
+                    break;
+                }
+            }
+        }
+    }
     private void OnAddScripture(object sender, RoutedEventArgs e) => _vm.AddScriptureToSchedule(ActiveBibleAbbrev, ScriptureBox.Text);
 
     private void OnScriptureDragStarting(UIElement sender, DragStartingEventArgs args)

@@ -36,7 +36,7 @@ struct PrezentMacApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
 
-                Button("Import ProPresenter / EasyWorship Workspace…") {
+                Button("Setup & Migration Wizard…") {
                     store.showOnboarding = true
                 }
 
@@ -83,6 +83,26 @@ struct PrezentMacApp: App {
                     .keyboardShortcut(.rightArrow, modifiers: [])
                 Button("Previous Slide") { store.previousSlide() }
                     .keyboardShortcut(.leftArrow, modifiers: [])
+                Button("Go Live from Preview") { store.goLiveFromPreview() }
+                    .keyboardShortcut(.pageDown, modifiers: [])
+                Button("Next Schedule Item") { store.selectNextScheduleItem() }
+                Button("Previous Schedule Item") { store.selectPreviousScheduleItem() }
+
+                Divider()
+
+                Button("Open Alerts (Nursery / Message / Foldback)…") { store.openAlerts(tab: .nursery) }
+                    .keyboardShortcut("n", modifiers: .control)
+                Button("New Live Message Alert…") { store.openAlerts(tab: .message) }
+                    .keyboardShortcut("m", modifiers: [.control, .shift])
+                Button("New Foldback Stage Alert…") { store.openAlerts(tab: .foldback) }
+                    .keyboardShortcut("f", modifiers: .control)
+
+                Divider()
+
+                Button("Toggle Black Screen") { store.toggleBlackout() }
+                    .keyboardShortcut("b", modifiers: [.command, .option])
+                Button("Toggle Logo") { store.toggleLogo() }
+                    .keyboardShortcut("l", modifiers: [.command, .option])
 
                 Divider()
 
@@ -284,19 +304,7 @@ struct PrezentMainWindowContent: View {
 
                 Spacer()
 
-                // Compact Icon + 1-Word Familiarity Switcher
-                HStack(spacing: 2) {
-                    modeSegmentButton(mode: .studio, title: "Studio", icon: "square.grid.2x2")
-                    modeSegmentButton(mode: .classic, title: "Classic", icon: "rectangle.split.3x1")
-                }
-                .padding(3)
-                .background(BrandTokens.BoothDark.surfacePanel.swiftUIColor)
-                .cornerRadius(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
-
-                Spacer()
-
-                // ProPresenter-Mirrored Icon-First Top Toolbar Actions
+                // Calm Icon-First Top Toolbar Actions (Workspace Mode lives cleanly in Onboarding & Settings > General)
                 HStack(spacing: 6) {
                     BoothIconButton(
                         systemImage: "magnifyingglass",
@@ -324,6 +332,14 @@ struct PrezentMainWindowContent: View {
                         ) {
                             store.showSongSelect = true
                         }
+                    }
+
+                    BoothIconButton(
+                        systemImage: "bell.badge.fill",
+                        tooltip: "Alerts (Nursery, Live Message & Foldback Alerts · ⌃N)",
+                        tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                    ) {
+                        store.openAlerts(tab: .nursery)
                     }
 
                     BoothIconButton(
@@ -418,24 +434,8 @@ struct PrezentMainWindowContent: View {
         .sheet(isPresented: $store.showKeyMappings) {
             KeyMappingsView(store: store)
         }
-    }
-
-    private func modeSegmentButton(mode: WorkspaceMode, title: String, icon: String) -> some View {
-        let active = store.workspaceMode == mode
-        return Button(action: { store.setWorkspaceMode(mode) }) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 11.5, weight: active ? .bold : .medium))
-            }
-            .foregroundColor(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.BoothDark.textSecondary.swiftUIColor)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-            .background(active ? BrandTokens.BoothDark.surfaceElevated.swiftUIColor : Color.clear)
-            .cornerRadius(6)
+        .sheet(isPresented: $store.showClassicAlerts) {
+            ClassicAlertsView(store: store)
         }
-        .buttonStyle(.plain)
-        .help(mode.title)
     }
 }

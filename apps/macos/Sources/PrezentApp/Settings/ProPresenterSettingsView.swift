@@ -129,6 +129,14 @@ public struct ProPresenterSettingsView: View {
                     .toggleStyle(.switch)
                     .font(.system(size: 12))
 
+                Toggle("Advance Schedule after Go Live is pressed (EasyWorship Classic behavior)", isOn: $store.advanceScheduleAfterGoLive)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+
+                Toggle("Show Live Output Screen automatically on startup", isOn: $store.showLiveScreenOnStartup)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+
                 HStack {
                     Text("Preferred Language")
                         .font(.system(size: 12))
@@ -176,6 +184,29 @@ public struct ProPresenterSettingsView: View {
                         .labelsHidden()
                         .frame(width: 120)
                     }
+                }
+            }
+
+            settingsCard("Default Text Formatting & Worship Auto-Capitalization", icon: "textformat") {
+                Toggle("Normalize text size across all song slides", isOn: $store.normalizeTextSizeAcrossSlides)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+
+                Toggle("Show Verse / Chorus label badge on screen", isOn: $store.showVerseChorusLabelOnScreen)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+
+                Toggle("Auto-capitalize first word of each lyric line", isOn: $store.autoCapitalizeFirstWord)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Always capitalize these words (comma-separated):")
+                        .font(.system(size: 11))
+                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    TextField("God, Lord, Jesus, He, Him, His…", text: $store.autoCapitalizeWorshipWords)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
                 }
             }
 
@@ -252,6 +283,40 @@ public struct ProPresenterSettingsView: View {
                         Text(store.screenTopology[screen.id] ?? "Single")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                    }
+                }
+            }
+
+            settingsCard("Transitions (Slide · Black · Clear · Logo)", icon: "wand.and.rays") {
+                transitionRow("Slide Transition", config: $store.slideTransition)
+                transitionRow("Black Transition", config: $store.blackTransition)
+                transitionRow("Clear Transition", config: $store.clearTransition)
+                transitionRow("Logo Transition", config: $store.logoTransition)
+
+                Toggle("Lock background when possible (transition foreground text only)", isOn: $store.lockBackgroundDuringTransition)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+            }
+
+            settingsCard("Service Intervals (Foldback / Stage Countdowns)", icon: "clock.badge.checkmark") {
+                ForEach($store.serviceIntervals) { $interval in
+                    HStack(spacing: 8) {
+                        Text(interval.dayOfWeek)
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 88, alignment: .leading)
+                        TextField("09:00", text: $interval.startTime)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(width: 68)
+                        Text("→").foregroundColor(BrandTokens.BoothDark.textMuted.swiftUIColor)
+                        TextField("10:15", text: $interval.stopTime)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(width: 68)
+                        Toggle("Overrun", isOn: $interval.allowOverrun)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+                        Spacer()
                     }
                 }
             }
@@ -915,6 +980,27 @@ public struct ProPresenterSettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(BrandTokens.BoothDark.surfaceCanvas.swiftUIColor)
         .cornerRadius(6)
+    }
+
+    private func transitionRow(_ title: String, config: Binding<TransitionChannelConfig>) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .frame(width: 125, alignment: .leading)
+            Picker("", selection: config.style) {
+                Text("Cut").tag("Cut")
+                Text("Dissolve").tag("Dissolve")
+                Text("Fade").tag("Fade")
+                Text("Slide Left").tag("Slide Left")
+                Text("Push Up").tag("Push Up")
+            }
+            .labelsHidden()
+            .frame(width: 120)
+            Slider(value: config.durationSeconds, in: 0...2.0, step: 0.1)
+            Text(String(format: "%.1fs", config.wrappedValue.durationSeconds))
+                .font(.system(size: 11, design: .monospaced))
+                .frame(width: 38, alignment: .trailing)
+        }
     }
 
     private func saveCcliReport(format: String) {

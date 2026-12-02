@@ -50,6 +50,70 @@ public enum SlideViewMode: String, CaseIterable, Identifiable {
     }
 }
 
+public enum ClassicViewLayout: String, CaseIterable, Identifiable {
+    case previewAndLive      = "Preview & Live"
+    case combined            = "Combined"
+    case liveResourcePreview = "Resource Preview"
+
+    public var id: String { rawValue }
+
+    public var icon: String {
+        switch self {
+        case .previewAndLive:      return "rectangle.split.3x1"
+        case .combined:            return "rectangle.split.2x1"
+        case .liveResourcePreview: return "rectangle.bottomhalf.inset.filled"
+        }
+    }
+}
+
+public enum ClassicAlertTab: String, CaseIterable, Identifiable {
+    case nursery  = "Nursery"
+    case message  = "Message"
+    case foldback = "Foldback"
+
+    public var id: String { rawValue }
+
+    public var icon: String {
+        switch self {
+        case .nursery:  return "figure.and.child.holdinghands"
+        case .message:  return "megaphone.fill"
+        case .foldback: return "person.wave.2.fill"
+        }
+    }
+}
+
+public struct ServiceIntervalModel: Identifiable, Hashable, Codable {
+    public var id: String
+    public var dayOfWeek: String
+    public var startTime: String
+    public var stopTime: String
+    public var allowOverrun: Bool
+
+    public init(id: String = UUID().uuidString, dayOfWeek: String, startTime: String, stopTime: String, allowOverrun: Bool = true) {
+        self.id = id
+        self.dayOfWeek = dayOfWeek
+        self.startTime = startTime
+        self.stopTime = stopTime
+        self.allowOverrun = allowOverrun
+    }
+
+    public static let defaults: [ServiceIntervalModel] = [
+        ServiceIntervalModel(id: "svc_sun_1", dayOfWeek: "Sunday", startTime: "09:00", stopTime: "10:15", allowOverrun: true),
+        ServiceIntervalModel(id: "svc_sun_2", dayOfWeek: "Sunday", startTime: "10:45", stopTime: "12:00", allowOverrun: true),
+        ServiceIntervalModel(id: "svc_wed_1", dayOfWeek: "Wednesday", startTime: "18:30", stopTime: "19:45", allowOverrun: true)
+    ]
+}
+
+public struct TransitionChannelConfig: Hashable, Codable {
+    public var style: String
+    public var durationSeconds: Double
+
+    public init(style: String = "Dissolve", durationSeconds: Double = 0.5) {
+        self.style = style
+        self.durationSeconds = durationSeconds
+    }
+}
+
 public struct GroupLabelModel: Identifiable, Hashable, Codable {
     public var id: String
     public var name: String

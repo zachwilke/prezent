@@ -10,8 +10,10 @@ public sealed partial class MainWindow : Window
     private readonly EngineViewModel _vm;
     private readonly ProStudioShell _studioShell;
     private readonly ClassicScheduleShell _classicShell;
+    private readonly string _onboardingMarkerPath;
     private bool _stageServerRunning;
     private bool _showHouseOfWorship = true;
+    private bool _advanceScheduleAfterGoLive;
     private string _ccliLicenseNumber = "";
     private string _rtmpUrl = "rtmp://a.rtmp.youtube.com/live2";
 
@@ -24,17 +26,28 @@ public sealed partial class MainWindow : Window
             "Prezent");
         Directory.CreateDirectory(appData);
         var dbPath = Path.Combine(appData, "prezent.sqlite3");
+        _onboardingMarkerPath = Path.Combine(appData, "onboarding.done");
 
         _vm = new EngineViewModel(dbPath, enableGpuRenderer: true);
         _studioShell = new ProStudioShell(_vm);
         _classicShell = new ClassicScheduleShell(_vm);
 
-        WorkspaceShellHost.Content = _vm.WorkspaceMode == PrezentWorkspaceMode.Classic
-            ? _classicShell
-            : _studioShell;
-
+        ApplyWorkspaceMode(_vm.WorkspaceMode);
         UpdateGpuBadge();
         Closed += (_, _) => _vm.Dispose();
+
+        if (!File.Exists(_onboardingMarkerPath) && Content is FrameworkElement root)
+        {
+            root.Loaded += async (_, _) => await ShowOnboardingDialogAsync();
+        }
+    }
+
+    private void ApplyWorkspaceMode(PrezentWorkspaceMode mode)
+    {
+        _vm.SetWorkspaceMode(mode);
+        WorkspaceShellHost.Content = mode == PrezentWorkspaceMode.Classic
+            ? _classicShell
+            : _studioShell;
     }
 
     private void UpdateGpuBadge()
@@ -45,9 +58,92 @@ public sealed partial class MainWindow : Window
             : "D3D11";
     }
 
-    // MARK: - ProPresenter MenuBar Actions & F1–F7 Clear Shortcuts
+    // MARK: - ProPresenter & EasyWorship MenuBar Actions
     private void OnNextSlide(object sender, RoutedEventArgs e) => _vm.NextSlide();
     private void OnPreviousSlide(object sender, RoutedEventArgs e) => _vm.PreviousSlide();
+    private void OnGoLive(object sender, RoutedEventArgs e)
+    {
+        var stagedId = _vm.SelectedItemId;
+        _vm.GoLiveFromPreview();
+        if (_advanceScheduleAfterGoLive)
+        {
+            for (int i = 0; i < _vm.ScheduleItems.Count - 1; i++)
+            {
+                if (_vm.ScheduleItems[i].ItemId == stagedId)
+                {
+                    _vm.SelectScheduleItem(_vm.ScheduleItems[i + 1].ItemId);
+                    break;
+                }
+            }
+        }
+    }
+
+    private async void OnOpenOnboarding(object sender, RoutedEventArgs e) => await ShowOnboardingDialogAsync();
+
+    private async Task ShowOnboardingDialogAsync()
+    {
+        var modeBox = new RadioButtons
+        {
+            Header = "Choose the booth layout your team already knows (you can switch anytime in Settings → General):",
+            SelectedIndex = _vm.WorkspaceMode == PrezentWorkspaceMode.Classic ? 1 : 0
+        };
+        modeBox.Items.Add("Studio (ProPresenter-Familiar) — Libraries, Playlists, 1-Click Live Slides & F1–F7 Clear Groups");
+        modeBox.Items.Add("Classic (EasyWorship-Familiar) — Schedule, Preview + Go Live, Alerts & V#/C# Instant Jump");
+
+        var dlg = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Welcome to Prezent",
+            Content = modeBox,
+            PrimaryButtonText = "Get Started",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        await dlg.ShowAsync();
+        ApplyWorkspaceMode(modeBox.SelectedIndex == 1 ? PrezentWorkspaceMode.Classic : PrezentWorkspaceMode.Studio);
+        try { File.WriteAllText(_onboardingMarkerPath, DateTime.UtcNow.ToString("O")); } catch { }
+    }
+
+    private async void OnOpenAlerts(object sender, RoutedEventArgs e)
+    {
+        var pivot = new Pivot { Width = 520, Height = 250 };
+
+        var codeBox = new TextBox { Header = "Nursery Tag / Code #", Text = "104", Width = 220 };
+        var showNurseryBtn = new Button { Content = "Show Nursery Alert (45s)" };
+        showNurseryBtn.Click += (_, _) => _vm.FireMessage($"Nursery Alert: #{codeBox.Text}", 45);
+        var nurseryPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        nurseryPanel.Children.Add(codeBox);
+        nurseryPanel.Children.Add(showNurseryBtn);
+        pivot.Items.Add(new PivotItem { Header = "Nursery", Content = nurseryPanel });
+
+        var msgBox = new TextBox { Header = "Live Message Banner", Text = "Coffee & Fellowship in the Lobby", Width = 460 };
+        var showMsgBtn = new Button { Content = "Show Live Message (30s)" };
+        showMsgBtn.Click += (_, _) => _vm.FireMessage(msgBox.Text, 30);
+        var msgPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        msgPanel.Children.Add(msgBox);
+        msgPanel.Children.Add(showMsgBtn);
+        pivot.Items.Add(new PivotItem { Header = "Message", Content = msgPanel });
+
+        var stageBox = new TextBox { Header = "Foldback / Stage Private Message", Text = "5 minutes remaining", Width = 460 };
+        var sendStageBtn = new Button { Content = "Send to Foldback" };
+        sendStageBtn.Click += (_, _) => _vm.SetStageMessage(stageBox.Text);
+        var stagePanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        stagePanel.Children.Add(stageBox);
+        stagePanel.Children.Add(sendStageBtn);
+        pivot.Items.Add(new PivotItem { Header = "Foldback", Content = stagePanel });
+
+        var dlg = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Alerts (Nursery · Message · Foldback)",
+            Content = pivot,
+            SecondaryButtonText = "Clear Live Alert",
+            CloseButtonText = "Close"
+        };
+        if (await dlg.ShowAsync() == ContentDialogResult.Secondary)
+        {
+            _vm.ClearLayers(PrezentLayerFlags.Messages);
+        }
+    }
     private void OnClearAll(object sender, RoutedEventArgs e)
     {
         _vm.ClearLayers(PrezentLayerFlags.All);
@@ -98,7 +194,23 @@ public sealed partial class MainWindow : Window
     {
         var pivot = new Pivot { SelectedIndex = initialPivotIndex, Width = 640, Height = 400 };
 
-        // 1. General
+        // 1. General (includes Operator Interface Mode switcher removed from top bar!)
+        var modeCombo = new ComboBox { Header = "Operator Interface Mode", Width = 340 };
+        modeCombo.Items.Add("Studio (ProPresenter-Familiar)");
+        modeCombo.Items.Add("Classic (EasyWorship-Familiar)");
+        modeCombo.SelectedIndex = _vm.WorkspaceMode == PrezentWorkspaceMode.Classic ? 1 : 0;
+        modeCombo.SelectionChanged += (_, _) =>
+        {
+            ApplyWorkspaceMode(modeCombo.SelectedIndex == 1 ? PrezentWorkspaceMode.Classic : PrezentWorkspaceMode.Studio);
+        };
+
+        var advGoLiveToggle = new ToggleSwitch { Header = "Advance Schedule after Go Live is pressed (EasyWorship Classic)", IsOn = _advanceScheduleAfterGoLive };
+        advGoLiveToggle.Toggled += (_, _) =>
+        {
+            _advanceScheduleAfterGoLive = advGoLiveToggle.IsOn;
+            _classicShell.AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive;
+        };
+
         var howToggle = new ToggleSwitch { Header = "Show House of Worship Integrations (Bibles, SongSelect, PCO, Copyright)", IsOn = _showHouseOfWorship };
         howToggle.Toggled += (_, _) => _showHouseOfWorship = howToggle.IsOn;
 
@@ -115,6 +227,8 @@ public sealed partial class MainWindow : Window
         ccliBox.TextChanged += (_, _) => _ccliLicenseNumber = ccliBox.Text;
 
         var generalPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        generalPanel.Children.Add(modeCombo);
+        generalPanel.Children.Add(advGoLiveToggle);
         generalPanel.Children.Add(howToggle);
         generalPanel.Children.Add(localeBox);
         generalPanel.Children.Add(ccliBox);
@@ -244,6 +358,7 @@ public sealed partial class MainWindow : Window
                    "F7 — Clear Announcements\n\n" +
                    "Ctrl+1 — Toggle Audience Output   |   Ctrl+2 — Toggle Stage Server\n" +
                    "Ctrl+Alt+1 — Configure Screens    |   Ctrl+R — Reflow / Lyric Editor\n" +
+                   "Page Down — Go Live (Classic)     |   Ctrl+Shift+N — Alerts Window\n" +
                    "Ctrl+, — Open Settings            |   Ctrl+N — New Song",
             FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
             FontSize = 12
@@ -251,7 +366,7 @@ public sealed partial class MainWindow : Window
         var dlg = new ContentDialog
         {
             XamlRoot = Content.XamlRoot,
-            Title = "ProPresenter-Mirrored Key Mappings",
+            Title = "ProPresenter & EasyWorship Key Mappings",
             Content = txt,
             CloseButtonText = "Close"
         };
@@ -259,20 +374,6 @@ public sealed partial class MainWindow : Window
     }
 
     private async void OnOpenGpuSelector(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(3);
-
-    private void OnStudioModeChecked(object sender, RoutedEventArgs e)
-    {
-        if (_vm is null) return;
-        _vm.SetWorkspaceMode(PrezentWorkspaceMode.Studio);
-        WorkspaceShellHost.Content = _studioShell;
-    }
-
-    private void OnClassicModeChecked(object sender, RoutedEventArgs e)
-    {
-        if (_vm is null) return;
-        _vm.SetWorkspaceMode(PrezentWorkspaceMode.Classic);
-        WorkspaceShellHost.Content = _classicShell;
-    }
 
     private void OnToggleAudienceOutput(object sender, RoutedEventArgs e)
     {

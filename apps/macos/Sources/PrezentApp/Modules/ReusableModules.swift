@@ -466,16 +466,38 @@ public struct ScriptureDockPanel: View {
                             .font(.system(size: 11.5))
 
                         HStack {
-                            Text("Reference Display").font(.system(size: 11.5))
+                            Text("Reference Location").font(.system(size: 11.5))
                             Spacer()
                             Picker("", selection: $store.bibleReferenceMode) {
-                                Text("Each Slide").tag("each")
-                                Text("Last Slide").tag("last")
+                                Text("Before Each Slide").tag("before_each")
+                                Text("After Each Slide").tag("each")
+                                Text("After Passage").tag("last")
                                 Text("None").tag("none")
                             }
                             .labelsHidden()
-                            .frame(width: 115)
+                            .frame(width: 135)
                         }
+
+                        Toggle("Show Complete Passage Reference", isOn: $store.bibleShowCompletePassage)
+                            .toggleStyle(.switch)
+                            .font(.system(size: 11.5))
+
+                        Toggle("Abbreviate Book Names (e.g. Jn 3:16)", isOn: $store.bibleAbbreviateBookNames)
+                            .toggleStyle(.switch)
+                            .font(.system(size: 11.5))
+
+                        Toggle("Show Reference Only (Hide Text)", isOn: $store.bibleShowReferenceOnly)
+                            .toggleStyle(.switch)
+                            .font(.system(size: 11.5))
+
+                        HStack {
+                            Text("Min Font Before Break").font(.system(size: 11.5))
+                            Spacer()
+                            Stepper("\(store.bibleMinFontSize) pt", value: $store.bibleMinFontSize, in: 18...72, step: 2)
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+
+                        Divider()
 
                         HStack {
                             Text("Parallel Translation (+)").font(.system(size: 11.5))
@@ -494,7 +516,7 @@ public struct ScriptureDockPanel: View {
                         }
                     }
                     .padding(14)
-                    .frame(width: 300)
+                    .frame(width: 330)
                 }
 
                 BoothIconButton(
