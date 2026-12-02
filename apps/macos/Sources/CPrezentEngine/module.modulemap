@@ -1,0 +1,5 @@
+module CPrezentEngine [system] {
+    header "../../../../engine/common/prezent_render_c.h"
+    link "prezent_engine"
+    export *
+}

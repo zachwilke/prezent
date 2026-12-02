@@ -1,0 +1,1109 @@
+import AppKit
+import CPrezentCore
+import CPrezentEngine
+import Foundation
+import QuartzCore
+import SwiftUI
+
+public enum WorkspaceMode: Int, CaseIterable, Identifiable {
+    case studio = 0   // ProPresenter-familiar
+    case classic = 1  // EasyWorship-familiar
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .studio: return "Studio (Pro-Style)"
+        case .classic: return "Classic (EasyWorship-Style)"
+        }
+    }
+
+    public var scheduleLabel: String {
+        switch self {
+        case .studio: return "Playlist"
+        case .classic: return "Schedule"
+        }
+    }
+}
+
+public struct ScheduleItemModel: Identifiable, Hashable {
+    public let id: String
+    public let index: Int
+    public let itemId: String
+    public let title: String
+    public let kind: String
+}
+
+public struct LibraryItemModel: Identifiable, Hashable {
+    public let id: String
+    public let libraryName: String
+    public let kind: String
+    public let title: String
+    public let author: String
+    public let ccliNumber: String
+    public let sourceOrigin: String
+}
+
+public struct SlideModel: Identifiable, Hashable {
+    public let id: String
+    public let itemId: String
+    public let index: Int
+    public let groupLabel: String
+    public let groupColorHex: String
+    public let text: String
+}
+
+public struct ScriptureSearchHitModel: Identifiable, Hashable {
+    public let id: String
+    public let bibleAbbrev: String
+    public let reference: String
+    public let text: String
+}
+
+public struct MigrationScanModel {
+    public let found: Bool
+    public let sourceKind: String
+    public let presentations: Int
+    public let libraries: Int
+    public let playlists: Int
+    public let themes: Int
+    public let media: Int
+    public let summary: String
+}
+
+public struct ScreenModel: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let role: String
+}
+
+public struct LookModel: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let isActive: Bool
+}
+
+public struct TimerModel: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let isRunning: Bool
+    public let isOverrun: Bool
+    public let formattedTime: String
+}
+
+public struct PropModel: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let textContent: String
+    public let position: String
+    public let isActive: Bool
+}
+
+public struct MacroModel: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let colorHex: String
+    public let actionCount: Int
+}
+
+public struct AudioBusModel: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let channelStart: Int
+    public let channelCount: Int
+    public let gainDb: Float
+    public let muted: Bool
+}
+
+public struct AudioTrackModel: Identifiable, Hashable {
+    public let id: String
+    public let playlistName: String
+    public let title: String
+    public let filePath: String
+    public let busId: String
+    public let loopEnabled: Bool
+    public let isPlaying: Bool
+}
+
+public struct BroadcastStatusModel {
+    public let ndiRuntimeAvailable: Bool
+    public let ndiSenderActive: Bool
+    public let deckLinkRuntimeAvailable: Bool
+    public let liveVideoInputEnabled: Bool
+    public let ndiSourceName: String
+    public let activeAudioTrackPath: String
+    public let activeAudioBusId: String
+    public let activeAudioChannelStart: Int
+}
+
+public struct CcliUsageModel: Identifiable, Hashable {
+    public let id: String
+    public let songTitle: String
+    public let author: String
+    public let ccliNumber: String
+    public let serviceDate: String
+    public let displayCount: Int
+}
+
+public struct PluginSummaryModel: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let version: String
+    public let author: String
+    public let eventsReceived: UInt32
+}
+
+public struct ProductionStatusModel {
+    public let isRecording: Bool
+    public let isStreamingRtmp: Bool
+    public let liveCaptionsEnabled: Bool
+    public let localeIsRtl: Bool
+    public let recordedFrames: UInt64
+    public let loadedPluginsCount: Int
+    public let activeLocale: String
+    public let activeCaptionText: String
+}
+
+@MainActor
+public final class EngineStore: ObservableObject {
+    private var core: OpaquePointer?
+    private var renderer: OpaquePointer?
+    private var frameTimer: Timer?
+
+    @Published public var workspaceMode: WorkspaceMode = .studio
+    @Published public var scheduleItems: [ScheduleItemModel] = []
+    @Published public var libraryItems: [LibraryItemModel] = []
+    @Published public var librarySearchQuery: String = ""
+    @Published public var selectedItemId: String = ""
+    @Published public var selectedSlides: [SlideModel] = []
+    @Published public var liveSlides: [SlideModel] = []
+
+    @Published public var liveItemId: String = ""
+    @Published public var liveSlideIndex: Int = -1
+    @Published public var liveSlideText: String = ""
+    @Published public var liveReference: String = ""
+    @Published public var activeMediaPath: String = ""
+
+    @Published public var previewItemId: String = ""
+    @Published public var previewSlideIndex: Int = -1
+    @Published public var previewSlideText: String = ""
+
+    @Published public var isBlackout: Bool = false
+    @Published public var isLogoActive: Bool = false
+    @Published public var isAudienceOutputOpen: Bool = false
+    @Published public var backendName: String = "Metal + AVFoundation"
+    @Published public var hasDeterministicText: Bool = false
+
+    @Published public var scriptureQuery: String = "jn 3:16-17"
+    @Published public var scriptureTranslation: String = "BSB"
+    @Published public var scripturePreviewRef: String = ""
+    @Published public var scripturePreviewText: String = ""
+    @Published public var scriptureKeywordHits: [ScriptureSearchHitModel] = []
+    @Published public var statusBanner: String = ""
+
+    @Published public var showOnboarding: Bool = false
+    @Published public var migrationScan: MigrationScanModel?
+    @Published public var migrationStatusMessage: String = ""
+
+    // Phase 2 Show Control state
+    @Published public var screens: [ScreenModel] = []
+    @Published public var activePreviewScreenId: String = "screen_main"
+    @Published public var looks: [LookModel] = []
+    @Published public var timers: [TimerModel] = []
+    @Published public var props: [PropModel] = []
+    @Published public var isMaskEnabled: Bool = false
+    @Published public var stageServerRunning: Bool = false
+    @Published public var stageServerPort: UInt16 = 0
+
+    // Phase 3 Macros, Multi-Channel Audio & Broadcast I/O state
+    @Published public var macros: [MacroModel] = []
+    @Published public var audioBuses: [AudioBusModel] = []
+    @Published public var audioTracks: [AudioTrackModel] = []
+    @Published public var broadcastStatus: BroadcastStatusModel = BroadcastStatusModel(
+        ndiRuntimeAvailable: false,
+        ndiSenderActive: false,
+        deckLinkRuntimeAvailable: false,
+        liveVideoInputEnabled: false,
+        ndiSourceName: "Prezent Output",
+        activeAudioTrackPath: "",
+        activeAudioBusId: "",
+        activeAudioChannelStart: 1
+    )
+    @Published public var ccliEntries: [CcliUsageModel] = []
+    @Published public var loadedPlugins: [PluginSummaryModel] = []
+    @Published public var blendLeft: Double = 0.0
+    @Published public var blendRight: Double = 0.0
+    @Published public var productionStatus: ProductionStatusModel = ProductionStatusModel(
+        isRecording: false,
+        isStreamingRtmp: false,
+        liveCaptionsEnabled: false,
+        localeIsRtl: false,
+        recordedFrames: 0,
+        loadedPluginsCount: 0,
+        activeLocale: "en",
+        activeCaptionText: ""
+    )
+    private var uiTickCounter: Int = 0
+
+    public init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let dbDir = appSupport?.appendingPathComponent("Prezent", isDirectory: true)
+        if let dbDir {
+            try? FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        }
+        let dbPath = dbDir?.appendingPathComponent("prezent.sqlite3").path ?? ":memory:"
+
+        core = prezent_engine_create(dbPath)
+        if let core {
+            _ = prezent_seed_demo_data(core)
+            hasDeterministicText = prezent_has_deterministic_text_engine(core)
+            renderer = prezent_render_create(core)
+            if let renderer, let cstr = prezent_render_backend_name(renderer) {
+                backendName = String(cString: cstr)
+            }
+            refreshAll()
+            lookupScripture()
+            startRenderLoop()
+        }
+    }
+
+    deinit {
+        frameTimer?.invalidate()
+        if let renderer { prezent_render_destroy(renderer) }
+        if let core { prezent_engine_destroy(core) }
+    }
+
+    private func startRenderLoop() {
+        frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.presentGPUFrame()
+                self.uiTickCounter += 1
+                if self.uiTickCounter % 20 == 0 {
+                    self.refreshTimers()
+                }
+            }
+        }
+    }
+
+    public func attachMetalLayer(_ layer: CAMetalLayer, size: CGSize) {
+        guard let renderer else { return }
+        let ptr = Unmanaged.passUnretained(layer).toOpaque()
+        _ = prezent_render_attach_preview_surface(
+            renderer,
+            ptr,
+            UInt32(max(1, size.width)),
+            UInt32(max(1, size.height))
+        )
+        _ = prezent_render_present_frame(renderer)
+    }
+
+    public func setWorkspaceMode(_ mode: WorkspaceMode) {
+        guard let core else { return }
+        let cMode = mode == .classic ? PREZENT_WORKSPACE_CLASSIC : PREZENT_WORKSPACE_STUDIO
+        if prezent_set_workspace_mode(core, cMode) == PREZENT_OK {
+            workspaceMode = mode
+        }
+    }
+
+    public func selectScheduleItem(_ itemId: String) {
+        selectedItemId = itemId
+        selectedSlides = fetchSlides(for: itemId)
+        if workspaceMode == .classic, let core, !selectedSlides.isEmpty {
+            _ = prezent_select_preview(core, itemId, 0)
+            syncSnapshot()
+        }
+    }
+
+    public func addLibraryItemToSchedule(_ itemId: String, at index: Int = -1) {
+        guard let core else { return }
+        if prezent_add_item_to_schedule(core, itemId, Int32(index)) == PREZENT_OK {
+            refreshSchedule()
+            selectScheduleItem(itemId)
+        }
+    }
+
+    public func moveScheduleItem(from: Int, to: Int) {
+        guard let core else { return }
+        if prezent_reorder_schedule_item(core, Int32(from), Int32(to)) == PREZENT_OK {
+            refreshSchedule()
+        }
+    }
+
+    public func removeScheduleItem(at index: Int) {
+        guard let core else { return }
+        if prezent_remove_schedule_item(core, Int32(index)) == PREZENT_OK {
+            refreshSchedule()
+        }
+    }
+
+    public func createSong(title: String, author: String, lyrics: String) {
+        guard let core else { return }
+        var idBuf = [CChar](repeating: 0, count: 64)
+        if prezent_create_song_from_text(core, title, author, lyrics, &idBuf, idBuf.count) == PREZENT_OK {
+            let newId = String(cString: idBuf)
+            refreshLibrary()
+            addLibraryItemToSchedule(newId)
+        }
+    }
+
+    public func handleSlideClick(itemId: String, slideIndex: Int) {
+        guard let core else { return }
+        if workspaceMode == .studio {
+            _ = prezent_fire_slide_live(core, itemId, Int32(slideIndex))
+        } else {
+            _ = prezent_select_preview(core, itemId, Int32(slideIndex))
+        }
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func goLiveFromPreview() {
+        guard let core else { return }
+        _ = prezent_go_live_from_preview(core)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func fireSlideLive(itemId: String, slideIndex: Int) {
+        guard let core else { return }
+        _ = prezent_fire_slide_live(core, itemId, Int32(slideIndex))
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func setActiveMediaBackground(_ path: String) {
+        guard let core else { return }
+        _ = prezent_set_active_media_background(core, path)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func clearLayers(_ mask: UInt32) {
+        guard let core else { return }
+        _ = prezent_clear_layers(core, mask)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func toggleBlackout() {
+        guard let core else { return }
+        _ = prezent_set_blackout(core, !isBlackout)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func toggleLogo() {
+        guard let core else { return }
+        _ = prezent_set_logo(core, !isLogoActive)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func toggleAudienceOutput() {
+        guard let renderer else { return }
+        if isAudienceOutputOpen {
+            _ = prezent_render_close_audience_output(renderer)
+            isAudienceOutputOpen = false
+        } else if prezent_render_open_audience_output(renderer, -1) == PREZENT_OK {
+            isAudienceOutputOpen = true
+        }
+    }
+
+    // Phase 2 Show Control actions
+    public func setActivePreviewScreen(_ screenId: String) {
+        guard let core else { return }
+        if prezent_set_active_preview_screen(core, screenId) == PREZENT_OK {
+            activePreviewScreenId = screenId
+            syncSnapshot()
+            presentGPUFrame()
+        }
+    }
+
+    public func setActiveLook(_ lookId: String) {
+        guard let core else { return }
+        if prezent_set_active_look(core, lookId) == PREZENT_OK {
+            refreshPhase2Controls()
+            syncSnapshot()
+            presentGPUFrame()
+        }
+    }
+
+    public func setMaskEnabled(_ enabled: Bool) {
+        guard let core else { return }
+        if prezent_set_mask_enabled(core, enabled) == PREZENT_OK {
+            isMaskEnabled = enabled
+            syncSnapshot()
+            presentGPUFrame()
+        }
+    }
+
+    public func setAnnouncementText(_ text: String) {
+        guard let core else { return }
+        _ = prezent_set_announcement_text(core, text)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func controlTimer(_ timerId: String, state: PrezentTimerState) {
+        guard let core else { return }
+        _ = prezent_timer_control(core, timerId, state)
+        refreshTimers()
+        presentGPUFrame()
+    }
+
+    public func resetTimer(_ timerId: String) {
+        guard let core else { return }
+        _ = prezent_timer_reset(core, timerId, -1)
+        refreshTimers()
+        presentGPUFrame()
+    }
+
+    public func setPropActive(_ propId: String, active: Bool) {
+        guard let core else { return }
+        _ = prezent_set_prop_active(core, propId, active)
+        refreshPhase2Controls()
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func fireMessage(_ text: String, autoClearSeconds: Int32) {
+        guard let core else { return }
+        _ = prezent_fire_message(core, text, autoClearSeconds)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func clearMessage() {
+        guard let core else { return }
+        _ = prezent_clear_message(core)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func setStageMessage(_ msg: String) {
+        guard let core else { return }
+        _ = prezent_set_stage_message(core, msg)
+    }
+
+    public func toggleStageServer() {
+        guard let core else { return }
+        if stageServerRunning {
+            _ = prezent_stop_stage_server(core)
+            stageServerRunning = false
+            stageServerPort = 0
+        } else {
+            var bound: UInt16 = 0
+            if prezent_start_stage_server(core, 50050, &bound) == PREZENT_OK {
+                stageServerRunning = true
+                stageServerPort = bound
+            }
+        }
+    }
+
+    // Phase 3 Slide Navigation, Macros, Audio & Broadcast controls
+    public func nextSlide() {
+        guard let core else { return }
+        if prezent_next_slide(core) == PREZENT_OK {
+            refreshPhase2Controls()
+            refreshPhase3Controls()
+            syncSnapshot()
+            presentGPUFrame()
+        }
+    }
+
+    public func previousSlide() {
+        guard let core else { return }
+        if prezent_previous_slide(core) == PREZENT_OK {
+            refreshPhase2Controls()
+            refreshPhase3Controls()
+            syncSnapshot()
+            presentGPUFrame()
+        }
+    }
+
+    public func triggerMacro(_ macroId: String) {
+        guard let core else { return }
+        if prezent_trigger_macro(core, macroId) == PREZENT_OK {
+            refreshPhase2Controls()
+            refreshPhase3Controls()
+            syncSnapshot()
+            presentGPUFrame()
+        }
+    }
+
+    public func attachMacroToSlide(itemId: String, slideIndex: Int, macroId: String) {
+        guard let core else { return }
+        _ = prezent_attach_macro_to_slide(core, itemId, Int32(slideIndex), macroId)
+        statusBanner = "Attached macro to slide #\(slideIndex + 1)"
+    }
+
+    public func addAudioTrack(title: String, filePath: String, busId: String, loopEnabled: Bool = false) {
+        guard let core else { return }
+        var idBuf = [CChar](repeating: 0, count: 64)
+        if prezent_add_audio_track(core, title, filePath, busId, loopEnabled, &idBuf, idBuf.count) == PREZENT_OK {
+            refreshPhase3Controls()
+        }
+    }
+
+    public func playAudioTrack(_ trackId: String) {
+        guard let core else { return }
+        if prezent_play_audio_track(core, trackId) == PREZENT_OK {
+            refreshPhase3Controls()
+            presentGPUFrame()
+        }
+    }
+
+    public func stopAudio() {
+        guard let core else { return }
+        _ = prezent_stop_audio(core)
+        refreshPhase3Controls()
+        presentGPUFrame()
+    }
+
+    public func toggleNdiOutput(sourceName: String = "Prezent Output") {
+        guard let core else { return }
+        let target = !broadcastStatus.ndiSenderActive
+        let rc = prezent_set_ndi_enabled(core, target, sourceName)
+        if rc != PREZENT_OK && target {
+            statusBanner = "NDI runtime not detected — install free NDI Tools Runtime to stream NDI."
+        }
+        refreshPhase3Controls()
+        presentGPUFrame()
+    }
+
+    public func toggleLiveVideoInput() {
+        guard let core else { return }
+        _ = prezent_set_live_video_input_enabled(core, !broadcastStatus.liveVideoInputEnabled)
+        refreshPhase3Controls()
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    // Phase 4: Ecosystem Formats, .pztpkg Bundles, CCLI Reporting, PCO Sync & BYOK Bible APIs
+    public func importEcosystemFile(path: String) {
+        guard let core else { return }
+        var res = PrezentFormatImportResult()
+        _ = prezent_import_format_file(core, path, &res)
+        let msg = cTupleToString(res.message, capacity: 256)
+        statusBanner = res.ok != 0 ? msg : "Import failed: \(msg)"
+        if res.ok != 0 {
+            refreshLibrary()
+            let firstId = cTupleToString(res.first_item_id, capacity: 64)
+            if !firstId.isEmpty { addLibraryItemToSchedule(firstId) }
+        }
+    }
+
+    public func exportServiceBundle(to path: String, includeMedia: Bool = true) {
+        guard let core else { return }
+        var res = PrezentBundleResult()
+        _ = prezent_export_pztpkg(core, path, includeMedia, &res)
+        statusBanner = cTupleToString(res.message, capacity: 256)
+    }
+
+    public func importServiceBundle(from path: String) {
+        guard let core else { return }
+        let mediaDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrezentBundleMedia").path
+        var res = PrezentBundleResult()
+        _ = prezent_import_pztpkg(core, path, mediaDir, &res)
+        statusBanner = cTupleToString(res.message, capacity: 256)
+        if res.ok != 0 {
+            refreshLibrary()
+            refreshSchedule()
+        }
+    }
+
+    public func refreshCcliUsage() {
+        guard let core else { return }
+        var buf = [PrezentCcliEntry](repeating: PrezentCcliEntry(), count: 128)
+        let n = prezent_list_ccli_usage(core, &buf, Int32(buf.count))
+        ccliEntries = (0..<Int(n)).map { i in
+            let title = cTupleToString(buf[i].song_title, capacity: 256)
+            let date = cTupleToString(buf[i].service_date, capacity: 16)
+            return CcliUsageModel(
+                id: "\(date)_\(title)_\(i)",
+                songTitle: title,
+                author: cTupleToString(buf[i].author, capacity: 128),
+                ccliNumber: cTupleToString(buf[i].ccli_number, capacity: 32),
+                serviceDate: date,
+                displayCount: Int(buf[i].display_count)
+            )
+        }
+    }
+
+    public func exportCcliReport(to path: String, format: String = "csv") {
+        guard let core else { return }
+        if prezent_export_ccli_report(core, path, format) == PREZENT_OK {
+            statusBanner = "Exported CCLI usage report (\(format.uppercased())) to \(URL(fileURLWithPath: path).lastPathComponent)"
+        } else {
+            statusBanner = "Failed to export CCLI report."
+        }
+    }
+
+    public func fetchByokBiblePassage(provider: String, apiKey: String, bibleId: String, abbrev: String, query: String) {
+        guard let core else { return }
+        var urlBuf = [CChar](repeating: 0, count: 1024)
+        guard prezent_build_byok_bible_url(provider, bibleId, query, &urlBuf, urlBuf.count) == PREZENT_OK,
+              let url = URL(string: String(cString: urlBuf)) else {
+            statusBanner = "Invalid BYOK Bible URL parameters."
+            return
+        }
+        var req = URLRequest(url: url)
+        if provider == "esv" {
+            req.setValue("Token \(apiKey)", forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue(apiKey, forHTTPHeaderField: "api-key")
+        }
+        statusBanner = "Fetching \(query) via \(provider.uppercased())…"
+        Task {
+            do {
+                let (data, _) = try await URLSession.shared.data(for: req)
+                let body = String(data: data, encoding: .utf8) ?? ""
+                var res = PrezentBibleImportResult()
+                _ = body.withCString { cstr in
+                    prezent_ingest_byok_bible_json(core, provider, abbrev, cstr, body.utf8.count, &res)
+                }
+                let msg = cTupleToString(res.message, capacity: 256)
+                statusBanner = msg
+                if res.ok != 0 {
+                    scriptureTranslation = abbrev.uppercased()
+                    scriptureQuery = query
+                    lookupScripture()
+                }
+            } catch {
+                statusBanner = "BYOK fetch error: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // Phase 5: Edge Blend/Warp, Hardware Recording/RTMP, Live Captions, RTL/i18n & C ABI Plugins
+    public func applyEdgeBlend(left: Double, right: Double) {
+        guard let core else { return }
+        var cfg = PrezentScreenWarpConfig()
+        _ = prezent_get_screen_warp(core, activePreviewScreenId, &cfg)
+        cfg.blend_left = Float(left)
+        cfg.blend_right = Float(right)
+        if prezent_set_screen_warp(core, &cfg) == PREZENT_OK {
+            blendLeft = left
+            blendRight = right
+            presentGPUFrame()
+        }
+    }
+
+    public func resetScreenWarp() {
+        guard let core else { return }
+        _ = prezent_reset_screen_warp(core, activePreviewScreenId)
+        blendLeft = 0.0
+        blendRight = 0.0
+        presentGPUFrame()
+    }
+
+    public func toggleProgramRecording(outputPath: String? = nil) {
+        guard let core else { return }
+        if productionStatus.isRecording {
+            _ = prezent_stop_program_recording(core)
+            statusBanner = "Stopped local program recording."
+        } else {
+            let dest = outputPath ?? FileManager.default.temporaryDirectory.appendingPathComponent("Prezent_Program.mp4").path
+            _ = prezent_start_program_recording(core, dest, 8000, false)
+            statusBanner = "Recording H.264 program to \(URL(fileURLWithPath: dest).lastPathComponent)"
+        }
+        refreshPhase5Production()
+    }
+
+    public func toggleRtmpStream(url: String) {
+        guard let core else { return }
+        let target = !productionStatus.isStreamingRtmp
+        let rc = prezent_set_rtmp_stream(core, target, url, 6000)
+        if rc != PREZENT_OK && target {
+            statusBanner = "Invalid RTMP URL (must start with rtmp:// or rtmps://)."
+        }
+        refreshPhase5Production()
+    }
+
+    public func setLiveCaptionsEnabled(_ enabled: Bool) {
+        guard let core else { return }
+        _ = prezent_set_live_captions_enabled(core, enabled)
+        refreshPhase5Production()
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func pushLiveCaption(_ text: String, isFinal: Bool = true) {
+        guard let core else { return }
+        _ = prezent_push_live_caption(core, text, isFinal)
+        refreshPhase5Production()
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func setLocale(_ code: String) {
+        guard let core else { return }
+        _ = prezent_set_locale(core, code)
+        refreshPhase5Production()
+    }
+
+    public func translateUiKey(_ key: String) -> String {
+        guard let core else { return key }
+        var buf = [CChar](repeating: 0, count: 128)
+        if prezent_translate_ui_key(core, key, &buf, buf.count) == PREZENT_OK {
+            return String(cString: buf)
+        }
+        return key
+    }
+
+    public func loadPlugin(path: String) {
+        guard let core else { return }
+        let rc = prezent_load_plugin(core, path)
+        statusBanner = rc == PREZENT_OK ? "Loaded C ABI plugin: \(URL(fileURLWithPath: path).lastPathComponent)" : "Failed to load plugin."
+        refreshPhase5Production()
+    }
+
+    public func refreshPhase5Production() {
+        guard let core else { return }
+        var st = PrezentProductionStatus()
+        if prezent_get_production_status(core, &st) == PREZENT_OK {
+            productionStatus = ProductionStatusModel(
+                isRecording: st.is_recording != 0,
+                isStreamingRtmp: st.is_streaming_rtmp != 0,
+                liveCaptionsEnabled: st.live_captions_enabled != 0,
+                localeIsRtl: st.locale_is_rtl != 0,
+                recordedFrames: st.recorded_frames,
+                loadedPluginsCount: Int(st.loaded_plugins_count),
+                activeLocale: cTupleToString(st.active_locale, capacity: 16),
+                activeCaptionText: cTupleToString(st.active_caption_text, capacity: 512)
+            )
+        }
+        var pBuf = [PrezentPluginSummary](repeating: PrezentPluginSummary(), count: 16)
+        let pn = prezent_list_plugins(core, &pBuf, Int32(pBuf.count))
+        loadedPlugins = (0..<Int(pn)).map { i in
+            PluginSummaryModel(
+                id: cTupleToString(pBuf[i].id, capacity: 64),
+                name: cTupleToString(pBuf[i].name, capacity: 128),
+                version: cTupleToString(pBuf[i].version, capacity: 32),
+                author: cTupleToString(pBuf[i].author, capacity: 128),
+                eventsReceived: pBuf[i].events_received
+            )
+        }
+    }
+
+    public func refreshPhase3Controls() {
+        guard let core else { return }
+        var mBuf = [PrezentMacroSummary](repeating: PrezentMacroSummary(), count: 32)
+        let mn = prezent_list_macros(core, &mBuf, Int32(mBuf.count))
+        macros = (0..<Int(mn)).map { i in
+            MacroModel(
+                id: cTupleToString(mBuf[i].id, capacity: 64),
+                name: cTupleToString(mBuf[i].name, capacity: 128),
+                colorHex: cTupleToString(mBuf[i].color, capacity: 16),
+                actionCount: Int(mBuf[i].action_count)
+            )
+        }
+
+        var bBuf = [PrezentAudioBusSummary](repeating: PrezentAudioBusSummary(), count: 16)
+        let bn = prezent_list_audio_buses(core, &bBuf, Int32(bBuf.count))
+        audioBuses = (0..<Int(bn)).map { i in
+            AudioBusModel(
+                id: cTupleToString(bBuf[i].id, capacity: 64),
+                name: cTupleToString(bBuf[i].name, capacity: 128),
+                channelStart: Int(bBuf[i].channel_start),
+                channelCount: Int(bBuf[i].channel_count),
+                gainDb: bBuf[i].gain_db,
+                muted: bBuf[i].muted != 0
+            )
+        }
+
+        var tBuf = [PrezentAudioTrackSummary](repeating: PrezentAudioTrackSummary(), count: 64)
+        let tn = prezent_list_audio_tracks(core, &tBuf, Int32(tBuf.count))
+        audioTracks = (0..<Int(tn)).map { i in
+            AudioTrackModel(
+                id: cTupleToString(tBuf[i].id, capacity: 64),
+                playlistName: cTupleToString(tBuf[i].playlist_name, capacity: 128),
+                title: cTupleToString(tBuf[i].title, capacity: 128),
+                filePath: cTupleToString(tBuf[i].file_path, capacity: 512),
+                busId: cTupleToString(tBuf[i].bus_id, capacity: 64),
+                loopEnabled: tBuf[i].loop_enabled != 0,
+                isPlaying: tBuf[i].is_playing != 0
+            )
+        }
+
+        var st = PrezentBroadcastStatus()
+        if prezent_get_broadcast_status(core, &st) == PREZENT_OK {
+            broadcastStatus = BroadcastStatusModel(
+                ndiRuntimeAvailable: st.ndi_runtime_available != 0,
+                ndiSenderActive: st.ndi_sender_active != 0,
+                deckLinkRuntimeAvailable: st.decklink_runtime_available != 0,
+                liveVideoInputEnabled: st.live_video_input_enabled != 0,
+                ndiSourceName: cTupleToString(st.ndi_source_name, capacity: 128),
+                activeAudioTrackPath: cTupleToString(st.active_audio_track_path, capacity: 512),
+                activeAudioBusId: cTupleToString(st.active_audio_bus_id, capacity: 64),
+                activeAudioChannelStart: Int(st.active_audio_channel_start)
+            )
+        }
+    }
+
+    public func refreshTimers() {
+        guard let core else { return }
+        var buf = [PrezentTimerSummary](repeating: PrezentTimerSummary(), count: 16)
+        let n = prezent_list_timers(core, &buf, Int32(buf.count))
+        timers = (0..<Int(n)).map { i in
+            let t = buf[i]
+            return TimerModel(
+                id: cTupleToString(t.id, capacity: 64),
+                name: cTupleToString(t.name, capacity: 128),
+                isRunning: t.state == PREZENT_TIMER_RUNNING,
+                isOverrun: t.is_overrun != 0,
+                formattedTime: cTupleToString(t.formatted_time, capacity: 32)
+            )
+        }
+    }
+
+    public func refreshPhase2Controls() {
+        guard let core else { return }
+        var sBuf = [PrezentScreenSummary](repeating: PrezentScreenSummary(), count: 16)
+        let sn = prezent_list_screens(core, &sBuf, Int32(sBuf.count))
+        screens = (0..<Int(sn)).map { i in
+            ScreenModel(
+                id: cTupleToString(sBuf[i].id, capacity: 64),
+                name: cTupleToString(sBuf[i].name, capacity: 128),
+                role: cTupleToString(sBuf[i].role, capacity: 32)
+            )
+        }
+
+        var lBuf = [PrezentLookSummary](repeating: PrezentLookSummary(), count: 16)
+        let ln = prezent_list_looks(core, &lBuf, Int32(lBuf.count))
+        looks = (0..<Int(ln)).map { i in
+            LookModel(
+                id: cTupleToString(lBuf[i].id, capacity: 64),
+                name: cTupleToString(lBuf[i].name, capacity: 128),
+                isActive: lBuf[i].is_active != 0
+            )
+        }
+
+        var pBuf = [PrezentPropSummary](repeating: PrezentPropSummary(), count: 32)
+        let pn = prezent_list_props(core, &pBuf, Int32(pBuf.count))
+        props = (0..<Int(pn)).map { i in
+            PropModel(
+                id: cTupleToString(pBuf[i].id, capacity: 64),
+                name: cTupleToString(pBuf[i].name, capacity: 128),
+                textContent: cTupleToString(pBuf[i].text_content, capacity: 256),
+                position: cTupleToString(pBuf[i].position, capacity: 32),
+                isActive: pBuf[i].is_active != 0
+            )
+        }
+        refreshTimers()
+    }
+
+    public func lookupScripture() {
+        guard let core else { return }
+        var refBuf = [CChar](repeating: 0, count: 128)
+        var textBuf = [CChar](repeating: 0, count: 2048)
+        let status = prezent_lookup_scripture_text(
+            core,
+            scriptureTranslation,
+            scriptureQuery,
+            &refBuf, refBuf.count,
+            &textBuf, textBuf.count
+        )
+        if status == PREZENT_OK {
+            scripturePreviewRef = String(cString: refBuf)
+            scripturePreviewText = String(cString: textBuf)
+            scriptureKeywordHits = []
+        } else {
+            scripturePreviewRef = ""
+            // Automatically fall back to FTS5 keyword search when query isn't a reference!
+            var hits = [PrezentScriptureSearchHit](repeating: PrezentScriptureSearchHit(), count: 12)
+            let count = prezent_search_scripture_keyword(core, scriptureTranslation, scriptureQuery, &hits, Int32(hits.count))
+            var parsed: [ScriptureSearchHitModel] = []
+            for i in 0..<Int(count) {
+                let h = hits[i]
+                let ref = cTupleToString(h.reference, capacity: 96)
+                let txt = cTupleToString(h.text, capacity: 512)
+                let abb = cTupleToString(h.bible_abbrev, capacity: 16)
+                parsed.append(ScriptureSearchHitModel(id: "\(abb)_\(ref)", bibleAbbrev: abb, reference: ref, text: txt))
+            }
+            scriptureKeywordHits = parsed
+            scripturePreviewText = parsed.isEmpty
+                ? "Type a reference (e.g. \"jn 3:16-17\", \"ps 23\") or keyword (e.g. \"shepherd\", \"patient\")."
+                : "Found \(parsed.count) keyword match(es) — click or drag any verse below."
+        }
+    }
+
+    public func addScriptureToSchedule(query: String? = nil, at index: Int = -1) {
+        guard let core else { return }
+        let q = query ?? scriptureQuery
+        var idBuf = [CChar](repeating: 0, count: 64)
+        let status = prezent_add_scripture_to_schedule(core, scriptureTranslation, q, Int32(index), &idBuf, idBuf.count)
+        if status == PREZENT_OK {
+            let newId = String(cString: idBuf)
+            refreshSchedule()
+            refreshLibrary()
+            selectScheduleItem(newId)
+        }
+    }
+
+    public func importBibleFile(path: String) {
+        guard let core else { return }
+        var res = PrezentBibleImportResult()
+        _ = prezent_import_bible_file(core, path, nil, nil, &res)
+        let msg = cTupleToString(res.message, capacity: 256)
+        let abbrev = cTupleToString(res.abbreviation, capacity: 32)
+        statusBanner = res.ok != 0 ? "Bible imported (\(abbrev)): \(msg)" : "Bible import failed: \(msg)"
+        if res.ok != 0 && !abbrev.isEmpty {
+            scriptureTranslation = abbrev
+            lookupScripture()
+        }
+    }
+
+    public func scanMigrationFolder(source: String, path: String) {
+        var scan = PrezentMigrationScan()
+        if source == "propresenter" {
+            _ = prezent_scan_propresenter_workspace(path, &scan)
+        } else {
+            _ = prezent_scan_easyworship_workspace(path, &scan)
+        }
+        migrationScan = MigrationScanModel(
+            found: scan.found != 0,
+            sourceKind: cTupleToString(scan.source_kind, capacity: 32),
+            presentations: Int(scan.presentations_count),
+            libraries: Int(scan.libraries_count),
+            playlists: Int(scan.playlists_count),
+            themes: Int(scan.themes_count),
+            media: Int(scan.media_count),
+            summary: cTupleToString(scan.summary, capacity: 512)
+        )
+    }
+
+    public func runMigrationImport(source: String, path: String) {
+        guard let core else { return }
+        var res = PrezentMigrationResult()
+        if source == "propresenter" {
+            _ = prezent_import_propresenter_workspace(core, path, &res)
+        } else {
+            _ = prezent_import_easyworship_workspace(core, path, &res)
+        }
+        migrationStatusMessage = cTupleToString(res.message, capacity: 512)
+        if res.ok != 0 {
+            refreshLibrary()
+            refreshSchedule()
+        }
+    }
+
+    public func presentGPUFrame() {
+        guard let renderer else { return }
+        _ = prezent_render_present_frame(renderer)
+    }
+
+    public func refreshLibrary() {
+        guard let core else { return }
+        var buf = [PrezentLibraryItemSummary](repeating: PrezentLibraryItemSummary(), count: 250)
+        let n = prezent_search_library_items(core, librarySearchQuery, &buf, Int32(buf.count))
+        var list: [LibraryItemModel] = []
+        list.reserveCapacity(Int(n))
+        for i in 0..<Int(n) {
+            let item = buf[i]
+            list.append(LibraryItemModel(
+                id: cTupleToString(item.item_id, capacity: 64),
+                libraryName: cTupleToString(item.library_name, capacity: 64),
+                kind: cTupleToString(item.kind, capacity: 24),
+                title: cTupleToString(item.title, capacity: 256),
+                author: cTupleToString(item.author, capacity: 128),
+                ccliNumber: cTupleToString(item.ccli_number, capacity: 32),
+                sourceOrigin: cTupleToString(item.source_origin, capacity: 32)
+            ))
+        }
+        libraryItems = list
+    }
+
+    private func refreshAll() {
+        guard let core else { return }
+        workspaceMode = prezent_get_workspace_mode(core) == PREZENT_WORKSPACE_CLASSIC ? .classic : .studio
+        refreshSchedule()
+        refreshLibrary()
+        refreshPhase2Controls()
+        refreshPhase3Controls()
+        refreshCcliUsage()
+        refreshPhase5Production()
+        syncSnapshot()
+        if selectedItemId.isEmpty, let first = scheduleItems.first {
+            selectScheduleItem(first.itemId)
+        }
+    }
+
+    private func refreshSchedule() {
+        guard let core else { return }
+        let count = prezent_get_schedule_item_count(core)
+        var list: [ScheduleItemModel] = []
+        list.reserveCapacity(Int(count))
+        for i in 0..<count {
+            var idBuf = [CChar](repeating: 0, count: 64)
+            var titleBuf = [CChar](repeating: 0, count: 256)
+            var kindBuf = [CChar](repeating: 0, count: 32)
+            if prezent_get_schedule_item_summary(
+                core, i, &idBuf, idBuf.count, &titleBuf, titleBuf.count, &kindBuf, kindBuf.count
+            ) == PREZENT_OK {
+                let itemId = String(cString: idBuf)
+                list.append(ScheduleItemModel(
+                    id: "\(i)_\(itemId)",
+                    index: Int(i),
+                    itemId: itemId,
+                    title: String(cString: titleBuf),
+                    kind: String(cString: kindBuf)
+                ))
+            }
+        }
+        scheduleItems = list
+    }
+
+    private func fetchSlides(for itemId: String) -> [SlideModel] {
+        guard let core, !itemId.isEmpty else { return [] }
+        let count = prezent_get_item_slide_count(core, itemId)
+        var slides: [SlideModel] = []
+        slides.reserveCapacity(Int(count))
+        for i in 0..<count {
+            var labelBuf = [CChar](repeating: 0, count: 64)
+            var colorBuf = [CChar](repeating: 0, count: 16)
+            var textBuf = [CChar](repeating: 0, count: 2048)
+            if prezent_get_item_slide_summary(
+                core, itemId, i,
+                &labelBuf, labelBuf.count,
+                &colorBuf, colorBuf.count,
+                &textBuf, textBuf.count
+            ) == PREZENT_OK {
+                slides.append(SlideModel(
+                    id: "\(itemId)_\(i)",
+                    itemId: itemId,
+                    index: Int(i),
+                    groupLabel: String(cString: labelBuf),
+                    groupColorHex: String(cString: colorBuf),
+                    text: String(cString: textBuf)
+                ))
+            }
+        }
+        return slides
+    }
+
+    private func syncSnapshot() {
+        guard let core else { return }
+        var snap = PrezentRenderSnapshot()
+        if prezent_get_render_snapshot(core, &snap) == PREZENT_OK {
+            liveItemId = cTupleToString(snap.live_item_id, capacity: 64)
+            liveSlideIndex = Int(snap.live_slide_index)
+            liveSlideText = cTupleToString(snap.live_slide_text, capacity: 2048)
+            liveReference = cTupleToString(snap.live_reference, capacity: 128)
+            activeMediaPath = cTupleToString(snap.active_media_path, capacity: 512)
+            previewItemId = cTupleToString(snap.preview_item_id, capacity: 64)
+            previewSlideIndex = Int(snap.preview_slide_index)
+            previewSlideText = cTupleToString(snap.preview_slide_text, capacity: 2048)
+            isBlackout = snap.is_blackout
+            isLogoActive = snap.is_logo_active
+            liveSlides = fetchSlides(for: liveItemId)
+        }
+    }
+
+    private func cTupleToString<T>(_ tuple: T, capacity: Int) -> String {
+        withUnsafePointer(to: tuple) {
+            $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+        }
+    }
+}

@@ -1,0 +1,4 @@
+module PrezentCore {
+    header "prezent/prezent_c.h"
+    export *
+}

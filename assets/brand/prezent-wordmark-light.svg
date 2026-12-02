@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" fill="none">
+  <defs>
+    <linearGradient id="lCyan" x1="160" y1="100" x2="290" y2="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="50%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="lCoral" x1="270" y1="150" x2="410" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="lGlass" x1="312" y1="44" x2="424" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#22D3EE" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FB923C" stop-opacity="0.22"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="640" height="160" rx="24" fill="#F8FAFC"/>
+  <rect x="1" y="1" width="638" height="158" rx="23" stroke="#E2E8F0" stroke-width="2"/>
+
+  <g transform="translate(88, 0)">
+    <g transform="translate(0, 16) scale(0.25)">
+      <path d="M 164 114 L 314 114 L 314 170 L 220 170 L 220 398 L 164 444 Z" fill="url(#lCyan)"/>
+      <path d="M 412 138 L 412 278 L 310 348 L 224 348 L 280 300 L 354 246 L 354 170 Z" fill="url(#lCoral)"/>
+      <polygon points="98,48 314,48 314,106 154,106" fill="#0F172A"/>
+      <polygon points="98,62 154,118 154,292 98,334" fill="#0F172A"/>
+      <path d="M 98 350 L 336 172 L 336 232 L 154 368 L 154 414 L 98 460 Z" fill="#1E293B"/>
+      <polygon points="314,48 412,138 412,278 314,344" fill="url(#lGlass)"/>
+      <polyline points="314,48 412,138 412,278 314,344" stroke="#0F172A" stroke-opacity="0.32" stroke-width="4" stroke-linejoin="round"/>
+    </g>
+
+    <text x="138" y="106" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="78" font-weight="600" letter-spacing="-2.4">Prezent</text>
+  </g>
+</svg>

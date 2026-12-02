@@ -1,0 +1,41 @@
+<Window
+    x:Class="Prezent.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Prezent">
+
+    <Grid Background="{StaticResource BoothCanvasBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="48" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Brand Bar + Live Studio <-> Classic Familiarity Switcher -->
+        <Grid Grid.Row="0" Background="{StaticResource BoothPanelBrush}" BorderBrush="{StaticResource BoothBorderBrush}" BorderThickness="0,0,0,1" Padding="14,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Border Width="26" Height="26" CornerRadius="6" Background="{StaticResource BoothElevatedBrush}">
+                    <TextBlock Text="P" FontWeight="ExtraBold" Foreground="{StaticResource PrismCyanBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <TextBlock Text="Prezent" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
+                <RadioButton x:Name="StudioModeButton" Content="Studio (Pro-Style)" GroupName="WorkspaceMode" IsChecked="True" Checked="OnStudioModeChecked" />
+                <RadioButton x:Name="ClassicModeButton" Content="Classic (EasyWorship-Style)" GroupName="WorkspaceMode" Checked="OnClassicModeChecked" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="AudienceOutputButton" Content="Audience Fullscreen (D3D11)" Click="OnToggleAudienceOutput" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Hot-Swappable Workspace Shell Host (re-parents without touching live D3D11 Win32 outputs) -->
+        <ContentPresenter x:Name="WorkspaceShellHost" Grid.Row="1" />
+    </Grid>
+</Window>

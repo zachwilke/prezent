@@ -1,0 +1,5 @@
+module CPrezentCore [system] {
+    header "../../../../core/include/prezent/prezent_c.h"
+    link "prezent_core"
+    export *
+}

@@ -1,0 +1,47 @@
+# Build artifacts
+build/
+build-release/
+cmake-build-*/
+out/
+dist/
+.local/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# macOS / Xcode / SwiftPM
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+*.dSYM/
+
+# Windows / .NET / Visual Studio
+.vs/
+bin/
+obj/
+*.user
+*.suo
+*.AppImage
+*.msix
+*.appx
+
+# SQLite runtime files
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Editor & IDE
+.vscode/
+.idea/
+*.swp
+*.swo

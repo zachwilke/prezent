@@ -1,0 +1,105 @@
+<UserControl
+    x:Class="Prezent.App.Shells.ClassicScheduleShell"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Classic Shell (EasyWorship-Familiar): Top Schedule | Preview + Go Live | Live Deck; Bottom Persistent Resource Area -->
+    <Grid RowSpacing="1" ColumnSpacing="1" Background="{StaticResource BoothCanvasBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="155" />
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="240" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Left: Schedule Pane -->
+        <Grid Grid.Row="0" Grid.Column="0" Background="{StaticResource BoothPanelBrush}" Padding="10">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <TextBlock Text="SCHEDULE" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" Margin="0,0,0,8" />
+            <ListView x:Name="ScheduleView" Grid.Row="1" SelectionChanged="OnScheduleSelectionChanged" AllowDrop="True" DragOver="OnScheduleDragOver" Drop="OnScheduleDrop">
+                <ListView.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding Title}" FontSize="13" />
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+        </Grid>
+
+        <!-- Center: Preview Deck + Go Live -->
+        <Grid Grid.Row="0" Grid.Column="1" Background="{StaticResource BoothPanelBrush}" Padding="10" RowSpacing="8">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="170" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Grid>
+                <TextBlock Text="PREVIEW" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyPreviewBrush}" VerticalAlignment="Center" />
+                <Button Content="Go Live" Click="OnGoLive" HorizontalAlignment="Right" Background="{StaticResource TallyPreviewBrush}" />
+            </Grid>
+            <Border Grid.Row="1" Background="{StaticResource BoothCanvasBrush}" BorderBrush="{StaticResource TallyPreviewBrush}" BorderThickness="2" CornerRadius="6" Padding="12">
+                <TextBlock x:Name="PreviewMonitorText" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" />
+            </Border>
+            <ListView x:Name="PreviewSlidesList" Grid.Row="2" IsItemClickEnabled="True" ItemClick="OnPreviewSlideClicked">
+                <ListView.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Spacing="2" Padding="0,4">
+                            <TextBlock Text="{Binding GroupLabel}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TallyPreviewBrush}" />
+                            <TextBlock Text="{Binding Text}" FontSize="12" TextWrapping="Wrap" MaxLines="2" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+        </Grid>
+
+        <!-- Right: Live Deck + Live Output Monitor -->
+        <Grid Grid.Row="0" Grid.Column="2" Background="{StaticResource BoothPanelBrush}" Padding="10" RowSpacing="8">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="170" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <TextBlock Text="LIVE • DIRECT3D 11" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" />
+            <Border Grid.Row="1" Background="{StaticResource BoothCanvasBrush}" BorderBrush="{StaticResource TallyLiveBrush}" BorderThickness="2" CornerRadius="6" Padding="12">
+                <TextBlock x:Name="LiveMonitorText" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold" />
+            </Border>
+            <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6">
+                <Button Content="Clear" Click="OnClearSlide" />
+                <Button Content="Black" Click="OnToggleBlackout" />
+                <Button Content="Logo" Click="OnToggleLogo" />
+            </StackPanel>
+            <ListView x:Name="LiveSlidesList" Grid.Row="3" IsItemClickEnabled="True" ItemClick="OnLiveSlideClicked">
+                <ListView.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Spacing="2" Padding="0,4">
+                            <TextBlock Text="{Binding GroupLabel}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" />
+                            <TextBlock Text="{Binding Text}" FontSize="12" TextWrapping="Wrap" MaxLines="2" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+        </Grid>
+
+        <!-- Bottom Persistent Tabbed Resource Area -->
+        <Grid Grid.Row="1" Grid.ColumnSpan="3" Background="{StaticResource BoothPanelBrush}" Padding="10" RowSpacing="6">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <TextBlock Text="RESOURCES:  Songs  |  SCRIPTURES  |  Media  |  Presentations  |  Themes" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource ScriptureAmberBrush}" VerticalAlignment="Center" />
+                <TextBox x:Name="ScriptureBox" Width="260" PlaceholderText="Type scripture ref (e.g. ps 23)" Text="ps 23" />
+                <Button Content="Add Scripture to Schedule" Click="OnAddScripture" />
+            </StackPanel>
+            <Border Grid.Row="1" Background="{StaticResource BoothCanvasBrush}" BorderBrush="{StaticResource BoothBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="8" CanDrag="True" DragStarting="OnScriptureDragStarting">
+                <TextBlock Text="Drag this Scripture card directly onto the Schedule pane above (Classic EasyWorship workflow)." FontSize="12" Foreground="#94A3B8" />
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

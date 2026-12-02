@@ -1,0 +1,1038 @@
+#include "prezent/prezent_c.h"
+#include "bundle/mini_zip.hpp"
+#include "hap_decoder.hpp"
+#include "importers/formats/ecosystem_importers.hpp"
+#include "network/osc_dmx.hpp"
+#include "production/captions_i18n.hpp"
+#include "production/edge_blend.hpp"
+
+#include <sqlite3.h>
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond)                                                              \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " -> " << #cond   \
+                      << "\n";                                                         \
+            ++g_failures;                                                              \
+        }                                                                              \
+    } while (0)
+
+#define EXPECT_EQ(a, b)                                                                \
+    do {                                                                               \
+        if (!((a) == (b))) {                                                           \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " -> " << #a      \
+                      << " == " << #b << "\n";                                         \
+            ++g_failures;                                                              \
+        }                                                                              \
+    } while (0)
+
+// Minimal protobuf wire encoder for building authentic ProPresenter 7/18+ binary fixtures
+void pb_append_varint(std::vector<uint8_t>& out, uint64_t v) {
+    while (v >= 0x80) {
+        out.push_back(static_cast<uint8_t>((v & 0x7F) | 0x80));
+        v >>= 7;
+    }
+    out.push_back(static_cast<uint8_t>(v));
+}
+
+void pb_append_bytes(std::vector<uint8_t>& out, uint32_t field_num, const std::vector<uint8_t>& payload) {
+    pb_append_varint(out, (static_cast<uint64_t>(field_num) << 3) | 2u);
+    pb_append_varint(out, payload.size());
+    out.insert(out.end(), payload.begin(), payload.end());
+}
+
+void pb_append_string(std::vector<uint8_t>& out, uint32_t field_num, const std::string& s) {
+    pb_append_bytes(out, field_num, std::vector<uint8_t>(s.begin(), s.end()));
+}
+
+void pb_append_uint(std::vector<uint8_t>& out, uint32_t field_num, uint64_t v) {
+    pb_append_varint(out, (static_cast<uint64_t>(field_num) << 3) | 0u);
+    pb_append_varint(out, v);
+}
+
+std::vector<uint8_t> build_pro7_fixture_bytes() {
+    // Text { rtf_data [3] }
+    std::vector<uint8_t> text_msg;
+    pb_append_string(text_msg, 3, R"({\rtf1\ansi Holy, holy, holy\par Lord God Almighty\par})");
+
+    // Graphics.Element { text [9] }
+    std::vector<uint8_t> gfx_el;
+    pb_append_bytes(gfx_el, 9, text_msg);
+
+    // Slide.Element { element [1] }
+    std::vector<uint8_t> slide_el;
+    pb_append_bytes(slide_el, 1, gfx_el);
+
+    // Slide { elements [1] }
+    std::vector<uint8_t> base_slide;
+    pb_append_bytes(base_slide, 1, slide_el);
+
+    // PresentationSlide { base_slide [1] }
+    std::vector<uint8_t> pres_slide;
+    pb_append_bytes(pres_slide, 1, base_slide);
+
+    // Action.SlideType { presentation [2] }
+    std::vector<uint8_t> slide_type;
+    pb_append_bytes(slide_type, 2, pres_slide);
+
+    // Action { slide [12] }
+    std::vector<uint8_t> action;
+    pb_append_bytes(action, 12, slide_type);
+
+    // UUID { string [1] }
+    std::vector<uint8_t> cue_uuid;
+    pb_append_string(cue_uuid, 1, "cue-uuid-001");
+
+    // Cue { uuid [1], name [2], actions [10] }
+    std::vector<uint8_t> cue;
+    pb_append_bytes(cue, 1, cue_uuid);
+    pb_append_string(cue, 2, "Slide 1");
+    pb_append_bytes(cue, 10, action);
+
+    // CueGroup { group [1] { name [2] = "Chorus" }, cue_identifiers [2] = cue_uuid }
+    std::vector<uint8_t> grp;
+    pb_append_string(grp, 2, "Chorus");
+    std::vector<uint8_t> cue_group;
+    pb_append_bytes(cue_group, 1, grp);
+    pb_append_bytes(cue_group, 2, cue_uuid);
+
+    // CCLI { author [1], copyright [5], song_number [6] }
+    std::vector<uint8_t> ccli;
+    pb_append_string(ccli, 1, "Reginald Heber");
+    pb_append_string(ccli, 5, "Public Domain");
+    pb_append_uint(ccli, 6, 1156);
+
+    // Presentation { name [2], ccli [8], cues [12], cue_groups [13], plus future unknown field [999] }
+    std::vector<uint8_t> pres;
+    pb_append_string(pres, 2, "Holy Holy Holy");
+    pb_append_bytes(pres, 8, ccli);
+    pb_append_bytes(pres, 12, cue);
+    pb_append_bytes(pres, 13, cue_group);
+    pb_append_string(pres, 999, "future-pro22-unrecognized-field");
+    return pres;
+}
+
+void test_scripture_reference_parser() {
+    PrezentScriptureRef ref{};
+    EXPECT_EQ(prezent_parse_scripture_ref("jn 3:16", &ref), PREZENT_OK);
+    EXPECT_EQ(ref.book_num, 43);
+    EXPECT_EQ(ref.chapter, 3);
+    EXPECT_EQ(ref.verse_start, 16);
+    EXPECT_EQ(std::string(ref.canonical_name), "John");
+
+    EXPECT_EQ(prezent_parse_scripture_ref("1 cor 13:4-7", &ref), PREZENT_OK);
+    EXPECT_EQ(ref.book_num, 46);
+    EXPECT_EQ(ref.verse_start, 4);
+    EXPECT_EQ(ref.verse_end, 7);
+
+    EXPECT_EQ(prezent_parse_scripture_ref("ps 23", &ref), PREZENT_OK);
+    EXPECT_EQ(ref.book_num, 19);
+    EXPECT_EQ(ref.verse_start, 0);
+
+    EXPECT_EQ(prezent_parse_scripture_ref("invalid nonsense", &ref), PREZENT_ERR_PARSE);
+}
+
+void test_bible_importers_and_fts5_search() {
+    namespace fs = std::filesystem;
+    const fs::path work = fs::current_path() / "prezent_bible_test_dir";
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. FTS5 Keyword search on bundled BSB demo verses
+    PrezentScriptureSearchHit hits[8]{};
+    const int32_t found = prezent_search_scripture_keyword(engine, "BSB", "shepherd", hits, 8);
+    EXPECT_TRUE(found >= 1);
+    EXPECT_EQ(std::string(hits[0].reference), "Psalms 23:1");
+
+    // 2. USFM Import
+    const fs::path usfm_path = work / "43JHN.usfm";
+    {
+        std::ofstream ofs(usfm_path);
+        ofs << "\\id JHN Berean Test\n"
+            << "\\c 1\n"
+            << "\\v 1 In the beginning was the Word, and the Word was with God.\\f + Note\\f*\n"
+            << "\\v 14 The Word became flesh and dwelt among us.\n";
+    }
+    PrezentBibleImportResult bres{};
+    EXPECT_EQ(prezent_import_bible_file(engine, usfm_path.string().c_str(), "TSTU", "Test USFM", &bres), PREZENT_OK);
+    EXPECT_EQ(bres.ok, 1);
+    EXPECT_EQ(bres.verses_imported, 2);
+    EXPECT_EQ(std::string(bres.format_detected), "usfm");
+
+    char ref_out[128]{};
+    char txt_out[512]{};
+    EXPECT_EQ(prezent_lookup_scripture_text(engine, "TSTU", "jn 1:14", ref_out, sizeof(ref_out), txt_out, sizeof(txt_out)), PREZENT_OK);
+    EXPECT_TRUE(std::string(txt_out).find("dwelt among us") != std::string::npos);
+
+    // 3. Zefania XML Import
+    const fs::path zef_path = work / "sample_zefania.xml";
+    {
+        std::ofstream ofs(zef_path);
+        ofs << "<XMLBIBLE biblename=\"Sample KJV\"><BIBLEBOOK bnumber=\"19\"><CHAPTER cnumber=\"100\">"
+            << "<VERS vnumber=\"1\">Make a joyful noise unto the LORD, all ye lands.</VERS>"
+            << "</CHAPTER></BIBLEBOOK></XMLBIBLE>";
+    }
+    EXPECT_EQ(prezent_import_bible_file(engine, zef_path.string().c_str(), "KJV", "King James Version", &bres), PREZENT_OK);
+    EXPECT_EQ(bres.verses_imported, 1);
+    EXPECT_EQ(std::string(bres.format_detected), "zefania");
+    EXPECT_TRUE(prezent_search_scripture_keyword(engine, "KJV", "joyful noise", hits, 8) >= 1);
+
+    // 4. OSIS XML Import (milestone format)
+    const fs::path osis_path = work / "sample_osis.xml";
+    {
+        std::ofstream ofs(osis_path);
+        ofs << "<osis><osisText osisIDWork=\"OEB\"><verse sID=\"Gen.1.3\" osisID=\"Gen.1.3\"/>"
+            << "And God said, Let there be light.<verse eID=\"Gen.1.3\"/></osisText></osis>";
+    }
+    EXPECT_EQ(prezent_import_bible_file(engine, osis_path.string().c_str(), "OEB", "Open English Bible", &bres), PREZENT_OK);
+    EXPECT_EQ(bres.verses_imported, 1);
+    EXPECT_EQ(std::string(bres.format_detected), "osis");
+
+    prezent_engine_destroy(engine);
+    fs::remove_all(work, ec);
+}
+
+void test_propresenter_and_easyworship_importers() {
+    namespace fs = std::filesystem;
+    const fs::path work = fs::current_path() / "prezent_migration_test_dir";
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work / "ProPresenter" / "Libraries" / "Worship", ec);
+    fs::create_directories(work / "EasyWorship" / "Databases" / "Data", ec);
+
+    // 1. Write synthetic ProPresenter 7 binary .pro + .pro6 + .proTheme + .proProps + .proStage
+    fs::create_directories(work / "ProPresenter" / "Templates", ec);
+    fs::create_directories(work / "ProPresenter" / "Props", ec);
+    fs::create_directories(work / "ProPresenter" / "Stage", ec);
+    {
+        const auto pro7 = build_pro7_fixture_bytes();
+        std::ofstream ofs(work / "ProPresenter" / "Libraries" / "Worship" / "Holy Holy Holy.pro", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(pro7.data()), static_cast<std::streamsize>(pro7.size()));
+    }
+    {
+        std::vector<uint8_t> theme_pb;
+        pb_append_string(theme_pb, 2, "Stream Lower Third Custom");
+        std::ofstream ofs(work / "ProPresenter" / "Templates" / "Stream.proTheme", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(theme_pb.data()), static_cast<std::streamsize>(theme_pb.size()));
+    }
+    {
+        std::vector<uint8_t> prop_item, props_doc;
+        pb_append_string(prop_item, 2, "Corner Bug");
+        pb_append_string(prop_item, 3, R"({\rtf1\ansi SUNDAY LIVE\par})");
+        pb_append_bytes(props_doc, 2, prop_item);
+        std::ofstream ofs(work / "ProPresenter" / "Props" / "Default.proProps", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(props_doc.data()), static_cast<std::streamsize>(props_doc.size()));
+    }
+    {
+        std::vector<uint8_t> stage_item, stage_doc;
+        pb_append_string(stage_item, 2, "Band Confidence Layout");
+        pb_append_bytes(stage_doc, 2, stage_item);
+        std::ofstream ofs(work / "ProPresenter" / "Stage" / "Layouts.proStage", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(stage_doc.data()), static_cast<std::streamsize>(stage_doc.size()));
+    }
+    {
+        // Base64 of "Great is Thy faithfulness" -> "R3JlYXQgaXMgVGh5IGZhaXRoZnVsbmVzcw=="
+        std::ofstream ofs(work / "ProPresenter" / "Libraries" / "Worship" / "Great Is Thy Faithfulness.pro6");
+        ofs << "<RVPresentationDocument CCLISongTitle=\"Great Is Thy Faithfulness\" CCLIAuthor=\"Thomas Chisholm\" CCLISongNumber=\"18723\">"
+            << "<RVSlideGrouping name=\"Verse 1\"><RVDisplaySlide>"
+            << "<NSString rvXMLIvarName=\"PlainText\">R3JlYXQgaXMgVGh5IGZhaXRoZnVsbmVzcw==</NSString>"
+            << "</RVDisplaySlide></RVSlideGrouping></RVPresentationDocument>";
+    }
+
+    // 2. Build real EasyWorship 7 SQLite Songs.db + SongWords.db + Themes.db
+    {
+        sqlite3* sdb = nullptr;
+        EXPECT_EQ(sqlite3_open((work / "EasyWorship" / "Databases" / "Data" / "Songs.db").string().c_str(), &sdb), SQLITE_OK);
+        sqlite3_exec(sdb,
+            "CREATE TABLE song (rowid INTEGER PRIMARY KEY, title TEXT, author TEXT, copyright TEXT, reference_number TEXT);"
+            "INSERT INTO song VALUES (1, 'How Great Thou Art', 'Carl Boberg', 'Public Domain', '14181');",
+            nullptr, nullptr, nullptr);
+        sqlite3_close(sdb);
+
+        sqlite3* wdb = nullptr;
+        EXPECT_EQ(sqlite3_open((work / "EasyWorship" / "Databases" / "Data" / "SongWords.db").string().c_str(), &wdb), SQLITE_OK);
+        sqlite3_exec(wdb,
+            "CREATE TABLE word (song_id INTEGER, words BLOB);"
+            "INSERT INTO word VALUES (1, '{\\rtf1\\ansi Verse 1\\par O Lord my God\\par When I in awesome wonder\\par\\par Chorus\\par Then sings my soul\\par My Savior God to Thee\\par}');",
+            nullptr, nullptr, nullptr);
+        sqlite3_close(wdb);
+
+        sqlite3* tdb = nullptr;
+        EXPECT_EQ(sqlite3_open((work / "EasyWorship" / "Databases" / "Data" / "Themes.db").string().c_str(), &tdb), SQLITE_OK);
+        sqlite3_exec(tdb,
+            "CREATE TABLE theme (rowid INTEGER PRIMARY KEY, title TEXT);"
+            "INSERT INTO theme VALUES (1, 'EW Lower Third Lyrics');",
+            nullptr, nullptr, nullptr);
+        sqlite3_close(tdb);
+    }
+
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+
+    // Scan + Import ProPresenter (Songs + .proTheme + .proProps + .proStage)
+    PrezentMigrationScan pscan{};
+    EXPECT_EQ(prezent_scan_propresenter_workspace((work / "ProPresenter").string().c_str(), &pscan), PREZENT_OK);
+    EXPECT_EQ(pscan.found, 1);
+    EXPECT_EQ(pscan.presentations_count, 2);
+    EXPECT_EQ(pscan.themes_count, 1);
+    EXPECT_EQ(pscan.props_count, 1);
+    EXPECT_EQ(pscan.stage_layouts_count, 1);
+
+    PrezentMigrationResult pres{};
+    EXPECT_EQ(prezent_import_propresenter_workspace(engine, (work / "ProPresenter").string().c_str(), &pres), PREZENT_OK);
+    EXPECT_EQ(pres.ok, 1);
+    EXPECT_EQ(pres.items_imported, 2);
+    EXPECT_EQ(pres.slides_imported, 2);
+    EXPECT_EQ(pres.themes_imported, 1);
+    EXPECT_EQ(pres.props_imported, 1);
+    EXPECT_EQ(pres.stage_layouts_imported, 1);
+
+    // Scan + Import EasyWorship (strictly read-only Songs.db + SongWords.db + Themes.db!)
+    PrezentMigrationScan ewscan{};
+    EXPECT_EQ(prezent_scan_easyworship_workspace((work / "EasyWorship").string().c_str(), &ewscan), PREZENT_OK);
+    EXPECT_EQ(ewscan.found, 1);
+    EXPECT_EQ(ewscan.presentations_count, 1);
+    EXPECT_EQ(ewscan.themes_count, 1);
+
+    PrezentMigrationResult ewres{};
+    EXPECT_EQ(prezent_import_easyworship_workspace(engine, (work / "EasyWorship").string().c_str(), &ewres), PREZENT_OK);
+    EXPECT_EQ(ewres.ok, 1);
+    EXPECT_EQ(ewres.items_imported, 1);
+    EXPECT_EQ(ewres.slides_imported, 2);
+    EXPECT_EQ(ewres.themes_imported, 1);
+
+    // Verify FTS5 search finds migrated songs from BOTH ProPresenter and EasyWorship!
+    PrezentLibraryItemSummary items[10]{};
+    EXPECT_EQ(prezent_search_library_items(engine, "Almighty", items, 10), 1);
+    EXPECT_EQ(std::string(items[0].title), "Holy Holy Holy");
+    EXPECT_EQ(std::string(items[0].source_origin), "propresenter");
+
+    EXPECT_EQ(prezent_search_library_items(engine, "awesome wonder", items, 10), 1);
+    EXPECT_EQ(std::string(items[0].title), "How Great Thou Art");
+    EXPECT_EQ(std::string(items[0].source_origin), "easyworship");
+
+    prezent_engine_destroy(engine);
+    fs::remove_all(work, ec);
+}
+
+void test_deterministic_harfbuzz_text_and_schedule_crud() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // Schedule reorder & remove + media background
+    EXPECT_EQ(prezent_reorder_schedule_item(engine, 2, 0), PREZENT_OK);
+    char id_buf[64]{}, title_buf[128]{}, kind_buf[32]{};
+    EXPECT_EQ(prezent_get_schedule_item_summary(engine, 0, id_buf, sizeof(id_buf), title_buf, sizeof(title_buf), kind_buf, sizeof(kind_buf)), PREZENT_OK);
+    EXPECT_EQ(std::string(title_buf), "Be Thou My Vision");
+
+    EXPECT_EQ(prezent_set_active_media_background(engine, "/tmp/worship_loop.mp4"), PREZENT_OK);
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_media_path), "/tmp/worship_loop.mp4");
+    EXPECT_TRUE((snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0);
+
+    // Deterministic HarfBuzz + FreeType rasterization test
+    if (prezent_has_deterministic_text_engine(engine)) {
+        const uint32_t w = 640, h = 360;
+        std::vector<uint8_t> rgba(w * h * 4, 0);
+        int32_t lines = 0;
+        float font_px = 0.0f;
+        EXPECT_EQ(prezent_render_slide_bitmap(
+            engine,
+            "For God so loved the world that He gave His one and only Son",
+            "John 3:16 (BSB)",
+            w, h, rgba.data(), rgba.size(), &lines, &font_px), PREZENT_OK);
+        EXPECT_TRUE(lines >= 2);
+        EXPECT_TRUE(font_px >= 18.0f);
+
+        size_t non_zero_alpha = 0;
+        for (size_t i = 3; i < rgba.size(); i += 4) {
+            if (rgba[i] > 0) ++non_zero_alpha;
+        }
+        EXPECT_TRUE(non_zero_alpha > 500);
+    }
+
+    prezent_engine_destroy(engine);
+}
+
+void test_crash_journal_recovery_and_dual_mode_hot_switch() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_db = fs::current_path() / "prezent_phase1_recovery.sqlite3";
+    std::error_code ec;
+    fs::remove(tmp_db, ec);
+
+    PrezentEngine* engine = prezent_engine_create(tmp_db.string().c_str());
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    EXPECT_EQ(prezent_set_workspace_mode(engine, PREZENT_WORKSPACE_CLASSIC), PREZENT_OK);
+    EXPECT_EQ(prezent_select_preview(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_go_live_from_preview(engine), PREZENT_OK);
+
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    const uint64_t rev_before = snap.frame_revision;
+
+    // Hot-switch Studio <-> Classic without dropping a frame
+    EXPECT_EQ(prezent_set_workspace_mode(engine, PREZENT_WORKSPACE_STUDIO), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.frame_revision, rev_before);
+    EXPECT_EQ(std::string(snap.live_item_id), "item_amazing_grace");
+
+    // Reopen and verify WAL recovery
+    prezent_engine_destroy(engine);
+    PrezentEngine* rec = prezent_engine_create(tmp_db.string().c_str());
+    EXPECT_TRUE(rec != nullptr);
+    EXPECT_EQ(prezent_get_render_snapshot(rec, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.live_item_id), "item_amazing_grace");
+    EXPECT_EQ(snap.live_slide_index, 0);
+
+    prezent_engine_destroy(rec);
+    fs::remove(tmp_db, ec);
+    fs::remove(tmp_db.string() + "-wal", ec);
+    fs::remove(tmp_db.string() + "-shm", ec);
+}
+
+void test_phase2_eight_layers_looks_timers_props_messages_stage() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // Fire Slide 0 of Amazing Grace + Media loop + Prop with live timer token + Real-time Alert
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_set_active_media_background(engine, "/tmp/loop.mp4"), PREZENT_OK);
+    EXPECT_EQ(prezent_set_prop_active(engine, "prop_countdown", true), PREZENT_OK);
+    EXPECT_EQ(prezent_fire_message(engine, "Nursery Alert: #204", 60), PREZENT_OK);
+    EXPECT_EQ(prezent_set_stage_message(engine, "Band: modulate up on Verse 3"), PREZENT_OK);
+
+    // 1. Verify Per-Screen Audience Look Routing under default 'look_worship'
+    PrezentRenderSnapshot main_snap{}, stream_snap{}, lobby_snap{};
+    EXPECT_EQ(prezent_get_screen_render_snapshot(engine, "screen_main", &main_snap), PREZENT_OK);
+    EXPECT_EQ(prezent_get_screen_render_snapshot(engine, "screen_livestream", &stream_snap), PREZENT_OK);
+    EXPECT_EQ(prezent_get_screen_render_snapshot(engine, "screen_lobby", &lobby_snap), PREZENT_OK);
+
+    // Main Sanctuary: Full-Screen + Media + Slide + Props + Messages
+    EXPECT_EQ(main_snap.theme_style, PREZENT_THEME_FULLSCREEN);
+    EXPECT_TRUE(!main_snap.transparent_background);
+    EXPECT_TRUE((main_snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0);
+    EXPECT_TRUE((main_snap.active_layers_mask & PREZENT_LAYER_SLIDE) != 0);
+    EXPECT_TRUE((main_snap.active_layers_mask & PREZENT_LAYER_PROPS) != 0);
+    EXPECT_TRUE((main_snap.active_layers_mask & PREZENT_LAYER_MESSAGES) != 0);
+    EXPECT_EQ(std::string(main_snap.active_props_text), "Service begins in 05:00");
+    EXPECT_EQ(std::string(main_snap.active_message_text), "Nursery Alert: #204");
+
+    // Livestream Key: Lower-Third Theme Override + Transparent Alpha Key (NO Media/ScreenColor!)
+    EXPECT_EQ(stream_snap.theme_style, PREZENT_THEME_LOWER_THIRD);
+    EXPECT_TRUE(stream_snap.transparent_background);
+    EXPECT_TRUE((stream_snap.active_layers_mask & PREZENT_LAYER_MEDIA) == 0);
+    EXPECT_TRUE((stream_snap.active_layers_mask & PREZENT_LAYER_SLIDE) != 0);
+    EXPECT_TRUE((stream_snap.active_layers_mask & PREZENT_LAYER_PROPS) != 0);
+
+    // Lobby Display: Announcements Layer active, Main Slide Layer masked off!
+    EXPECT_TRUE((lobby_snap.active_layers_mask & PREZENT_LAYER_ANNOUNCEMENTS) != 0);
+    EXPECT_TRUE((lobby_snap.active_layers_mask & PREZENT_LAYER_SLIDE) == 0);
+
+    // 2. Switch Look to 'look_sermon' -> Livestream switches to Full-Screen with Media enabled!
+    EXPECT_EQ(prezent_set_active_look(engine, "look_sermon"), PREZENT_OK);
+    EXPECT_EQ(prezent_get_screen_render_snapshot(engine, "screen_livestream", &stream_snap), PREZENT_OK);
+    EXPECT_EQ(stream_snap.theme_style, PREZENT_THEME_FULLSCREEN);
+    EXPECT_TRUE(!stream_snap.transparent_background);
+    EXPECT_TRUE((stream_snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0);
+
+    // 3. Switch back to Worship Look & test HarfBuzz Lower-Third transparent upper alpha vs lower scrim!
+    EXPECT_EQ(prezent_set_active_look(engine, "look_worship"), PREZENT_OK);
+    EXPECT_EQ(prezent_clear_message(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_set_prop_active(engine, "prop_countdown", false), PREZENT_OK);
+    EXPECT_EQ(prezent_get_screen_render_snapshot(engine, "screen_livestream", &stream_snap), PREZENT_OK);
+    if (prezent_has_deterministic_text_engine(engine)) {
+        const uint32_t w = 640, h = 360;
+        std::vector<uint8_t> rgba(w * h * 4, 0);
+        EXPECT_EQ(prezent_render_styled_overlay_bitmap(engine, &stream_snap, w, h, rgba.data(), rgba.size()), PREZENT_OK);
+        // Upper center pixel (row 100, col 320) MUST remain fully transparent for alpha key!
+        EXPECT_EQ(rgba[(100 * w + 320) * 4 + 3], 0);
+        // Lower-third bar pixel (row 310, col 320) MUST be opaque scrim/text!
+        EXPECT_TRUE(rgba[(310 * w + 320) * 4 + 3] > 180);
+    }
+
+    // 4. Timer Reset + Linked-Text Token Resolver
+    EXPECT_EQ(prezent_timer_reset(engine, "timer_countdown", 120), PREZENT_OK);
+    char resolved[256]{};
+    EXPECT_EQ(prezent_resolve_linked_text(engine, "Starts in {timer:countdown} | {scripture:ref}", resolved, sizeof(resolved)), PREZENT_OK);
+    EXPECT_EQ(std::string(resolved), "Starts in 02:00 | Amazing Grace");
+
+    // 5. Stage Display Snapshot (Current Slide, Next Slide, Slide Notes, Stage Message, Timer)
+    PrezentStageSnapshot stage{};
+    EXPECT_EQ(prezent_get_stage_snapshot(engine, &stage), PREZENT_OK);
+    EXPECT_TRUE(std::string(stage.current_slide_text).find("Amazing grace") != std::string::npos);
+    EXPECT_TRUE(std::string(stage.next_slide_text).find("grace that taught") != std::string::npos);
+    EXPECT_EQ(std::string(stage.slide_notes), "Acoustic guitar + pad intro");
+    EXPECT_EQ(std::string(stage.stage_message), "Band: modulate up on Verse 3");
+    EXPECT_EQ(std::string(stage.primary_timer_text), "02:00");
+
+    prezent_engine_destroy(engine);
+}
+
+void test_phase3_macros_slide_actions_audio_broadcast_rest_hap_osc_dmx() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Default Sunday Macros & One-Click Trigger
+    PrezentMacroSummary macros[16]{};
+    const int32_t mcount = prezent_list_macros(engine, macros, 16);
+    EXPECT_TRUE(mcount >= 4);
+
+    EXPECT_EQ(prezent_trigger_macro(engine, "macro_sermon_mode"), PREZENT_OK);
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_look_id), "look_sermon");
+    EXPECT_TRUE((snap.active_layers_mask & PREZENT_LAYER_PROPS) != 0);
+
+    PrezentTimerSummary timers[8]{};
+    const int32_t tcount = prezent_list_timers(engine, timers, 8);
+    bool sermon_running = false;
+    for (int32_t i = 0; i < tcount; ++i) {
+        if (std::string(timers[i].id) == "timer_sermon" && timers[i].state == PREZENT_TIMER_RUNNING) {
+            sermon_running = true;
+        }
+    }
+    EXPECT_TRUE(sermon_running);
+
+    // 2. Slide Actions + Next/Previous Slide Navigation
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_attach_macro_to_slide(engine, "item_amazing_grace", 1, "macro_worship_mode"), PREZENT_OK);
+    EXPECT_EQ(prezent_next_slide(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 1);
+    EXPECT_EQ(std::string(snap.active_look_id), "look_worship");
+
+    EXPECT_EQ(prezent_previous_slide(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 0);
+
+    // 3. OpenAPI 3.1 REST / Bitfocus Companion Router + Mobile Remote HTML5
+    int32_t status = 0;
+    char body[8192]{};
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/v1/status", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(std::string(body).find("1.0.0-phase5") != std::string::npos, true);
+
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/macro/macro_sermon_mode/trigger", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_look_id), "look_sermon");
+
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/slide/next", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 1);
+
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/remote", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_TRUE(std::string(body).find("Prezent Remote") != std::string::npos);
+
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/clear/all", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+
+    // 4. Multi-Channel Audio Buses, Track Routing & Live Video Input Layer 2
+    PrezentAudioBusSummary buses[8]{};
+    const int32_t bcount = prezent_list_audio_buses(engine, buses, 8);
+    EXPECT_EQ(bcount, 3);
+
+    char track_id[64]{};
+    EXPECT_EQ(prezent_add_audio_track(engine, "Pre-Service Pad", "/tmp/walk_in.wav", "bus_stream", true, track_id, sizeof(track_id)), PREZENT_OK);
+    EXPECT_EQ(prezent_play_audio_track(engine, track_id), PREZENT_OK);
+    EXPECT_EQ(prezent_set_live_video_input_enabled(engine, true), PREZENT_OK);
+
+    PrezentBroadcastStatus bstatus{};
+    EXPECT_EQ(prezent_get_broadcast_status(engine, &bstatus), PREZENT_OK);
+    EXPECT_EQ(std::string(bstatus.active_audio_bus_id), "bus_stream");
+    EXPECT_EQ(bstatus.active_audio_channel_start, 3);
+    EXPECT_EQ(std::string(bstatus.active_audio_track_path), "/tmp/walk_in.wav");
+    EXPECT_EQ(bstatus.live_video_input_enabled, 1);
+
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE((snap.active_layers_mask & PREZENT_LAYER_VIDEO_INPUT) != 0);
+
+    EXPECT_EQ(prezent_stop_audio(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_get_broadcast_status(engine, &bstatus), PREZENT_OK);
+    EXPECT_EQ(std::string(bstatus.active_audio_track_path), "");
+
+    // 5. Pure C++20 HAP Alpha (BC3/DXT5) + Snappy Frame Unpacker & Software Fallback
+    const std::array<uint8_t, 16> dxt5_red_alpha200 = {
+        200, 100, 0, 0, 0, 0, 0, 0,   // Alpha block: all 16 pixels pick a0 = 200
+        0x00, 0xF8, 0x00, 0x00,       // RGB565: c0 = pure red (0xF800), c1 = black
+        0x00, 0x00, 0x00, 0x00        // All 16 pixels pick c0
+    };
+
+    // Uncompressed HAP Alpha packet (0xAE)
+    std::vector<uint8_t> hap_raw = { 16, 0, 0, 0xAE };
+    hap_raw.insert(hap_raw.end(), dxt5_red_alpha200.begin(), dxt5_red_alpha200.end());
+    prezent::media::HapDecodedFrame decoded_raw;
+    EXPECT_TRUE(prezent::media::hap_unpack_frame(hap_raw, decoded_raw));
+    EXPECT_TRUE(decoded_raw.format == prezent::media::HapTextureFormat::Dxt5Rgba);
+    EXPECT_TRUE(!decoded_raw.was_snappy_compressed);
+    EXPECT_EQ(decoded_raw.dxt_blocks.size(), 16u);
+
+    std::vector<uint8_t> rgba4x4;
+    EXPECT_TRUE(prezent::media::hap_dxt5_to_rgba8(decoded_raw.dxt_blocks, 4, 4, rgba4x4));
+    EXPECT_EQ(rgba4x4.size(), 64u);
+    EXPECT_EQ(rgba4x4[0], 255); // R
+    EXPECT_EQ(rgba4x4[1], 0);   // G
+    EXPECT_EQ(rgba4x4[2], 0);   // B
+    EXPECT_EQ(rgba4x4[3], 200); // A
+
+    // Snappy-compressed HAP Alpha packet (0xBE) with a real 1-byte-offset copy op!
+    // Uncompressed length = 16; Literal 2 bytes (200, 100), Literal 1 byte (0), Copy 5 bytes from offset 1 (five 0s),
+    // Literal 4 bytes (0x00, 0xF8, 0x00, 0x00), Copy 4 bytes from offset 1 (four 0s) => 2+1+5+4+4 = 16 bytes!
+    const std::vector<uint8_t> snappy_payload = {
+        16,                         // varint uncompressed size = 16
+        (2 << 2) | 0x00,            // literal len 3: 200, 100, 0
+        200, 100, 0,
+        (1 << 2) | 0x01, 1,         // copy1 len = 1+4 = 5, offset = 1 -> five 0s
+        (3 << 2) | 0x00,            // literal len 4: 0x00, 0xF8, 0x00, 0x00
+        0x00, 0xF8, 0x00, 0x00,
+        (0 << 2) | 0x01, 1          // copy1 len = 0+4 = 4, offset = 1 -> four 0s
+    };
+    std::vector<uint8_t> hap_snappy = { static_cast<uint8_t>(snappy_payload.size()), 0, 0, 0xBE };
+    hap_snappy.insert(hap_snappy.end(), snappy_payload.begin(), snappy_payload.end());
+    prezent::media::HapDecodedFrame decoded_snappy;
+    EXPECT_TRUE(prezent::media::hap_unpack_frame(hap_snappy, decoded_snappy));
+    EXPECT_TRUE(decoded_snappy.was_snappy_compressed);
+    EXPECT_EQ(decoded_snappy.dxt_blocks.size(), 16u);
+    EXPECT_EQ(std::memcmp(decoded_snappy.dxt_blocks.data(), dxt5_red_alpha200.data(), 16), 0);
+
+    // 6. Pure C++20 OSC 1.0 & Art-Net 4 DMX512 Binary Encoders
+    const auto osc_pkt = prezent::network::encode_osc_packet("/cue/1/go", int32_t{42});
+    EXPECT_EQ(osc_pkt.size(), 20u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(osc_pkt.data())), "/cue/1/go");
+    EXPECT_EQ(osc_pkt[12], static_cast<uint8_t>(','));
+    EXPECT_EQ(osc_pkt[13], static_cast<uint8_t>('i'));
+    EXPECT_EQ(osc_pkt[19], 42u);
+
+    std::array<uint8_t, 512> dmx{};
+    dmx[9] = 255; // Channel 10 (1-based)
+    const auto artnet_pkt = prezent::network::encode_artnet_dmx_packet(2, 7, dmx);
+    EXPECT_EQ(artnet_pkt.size(), 530u);
+    EXPECT_EQ(std::memcmp(artnet_pkt.data(), "Art-Net\0", 8), 0);
+    EXPECT_EQ(artnet_pkt[8], 0x00);
+    EXPECT_EQ(artnet_pkt[9], 0x50);  // OpDmx 0x5000 LE
+    EXPECT_EQ(artnet_pkt[11], 14);   // ProtVer 14
+    EXPECT_EQ(artnet_pkt[12], 7);    // Sequence
+    EXPECT_EQ(artnet_pkt[14], 2);    // Universe LE
+    EXPECT_EQ(artnet_pkt[16], 0x02); // Length 512 BE
+    EXPECT_EQ(artnet_pkt[17], 0x00);
+    EXPECT_EQ(artnet_pkt[18 + 9], 255);
+
+    prezent_engine_destroy(engine);
+}
+
+void test_phase4_ecosystem_formats_bundles_ccli_pco_byok() {
+    namespace fs = std::filesystem;
+    const fs::path work = fs::current_path() / "prezent_phase4_fixture";
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work);
+
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. OpenLyrics XML
+    const fs::path openlyrics_path = work / "goodness.xml";
+    {
+        std::ofstream f(openlyrics_path);
+        f << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          << "<song xmlns=\"http://openlyrics.info/namespace/2009/song\">"
+          << "<properties><titles><title>Goodness of God</title></titles>"
+          << "<authors><author>Jenn Johnson</author></authors><ccliNo>7117726</ccliNo></properties>"
+          << "<lyrics><verse name=\"v1\"><lines>I love You Lord<br/>Oh Your mercy never fails me</lines></verse>"
+          << "<verse name=\"c1\"><lines>All my life You have been faithful</lines></verse></lyrics></song>";
+    }
+    PrezentFormatImportResult fmt_res{};
+    EXPECT_EQ(prezent_import_format_file(engine, openlyrics_path.string().c_str(), &fmt_res), PREZENT_OK);
+    EXPECT_EQ(fmt_res.ok, 1);
+    EXPECT_EQ(fmt_res.slides_imported, 2);
+    EXPECT_EQ(std::string(fmt_res.format_detected), "OpenLyrics XML");
+
+    // 2. ChordPro (.cho)
+    const fs::path chordpro_path = work / "blessed.cho";
+    {
+        std::ofstream f(chordpro_path);
+        f << "{title: 10,000 Reasons}\n{artist: Matt Redman}\n{ccli: 6016351}\n"
+          << "{soc}\n[C]Bless the [G]Lord O my [D]soul\n[Em]Worship His [C]holy [G]name\n{eoc}\n";
+    }
+    EXPECT_EQ(prezent_import_format_file(engine, chordpro_path.string().c_str(), &fmt_res), PREZENT_OK);
+    EXPECT_EQ(fmt_res.ok, 1);
+    EXPECT_EQ(std::string(fmt_res.format_detected), "ChordPro");
+    const std::string chordpro_id = fmt_res.first_item_id;
+
+    // 3. SongSelect (.usr)
+    const fs::path usr_path = work / "waymaker.usr";
+    {
+        std::ofstream f(usr_path);
+        f << "[File]\nType=SongSelect Import File\n[S A7115744]\nTitle=Way Maker\nAuthor=Osinachi Kalu Okoro Egbu\n"
+          << "CCLI=7115744\nFields=Verse 1/tChorus\nWords=You are here moving in our midst/nI worship You/tWay maker miracle worker\n";
+    }
+    EXPECT_EQ(prezent_import_format_file(engine, usr_path.string().c_str(), &fmt_res), PREZENT_OK);
+    EXPECT_EQ(fmt_res.ok, 1);
+    EXPECT_EQ(fmt_res.slides_imported, 2);
+
+    // 4. FreeShow (.show)
+    const fs::path freeshow_path = work / "cornerstone.show";
+    {
+        std::ofstream f(freeshow_path);
+        f << "{\"name\":\"Cornerstone\",\"meta\":{\"author\":\"Edward Mote\",\"CCLI\":\"6158927\"},"
+          << "\"slides\":{\"s1\":{\"group\":\"Verse 1\",\"items\":[{\"lines\":[{\"text\":[{\"value\":\"My hope is built on nothing less\"}]}]}]}}}";
+    }
+    EXPECT_EQ(prezent_import_format_file(engine, freeshow_path.string().c_str(), &fmt_res), PREZENT_OK);
+    EXPECT_EQ(fmt_res.ok, 1);
+    EXPECT_EQ(std::string(fmt_res.format_detected), "FreeShow");
+
+    // 5. OpenLP read-only SQLite (songs.sqlite)
+    const fs::path openlp_path = work / "songs.sqlite";
+    {
+        sqlite3* odb = nullptr;
+        EXPECT_EQ(sqlite3_open(openlp_path.string().c_str(), &odb), SQLITE_OK);
+        sqlite3_exec(odb,
+            "CREATE TABLE songs (id INTEGER PRIMARY KEY, title TEXT, lyrics TEXT, copyright TEXT, ccli_number TEXT);"
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY, display_name TEXT);"
+            "CREATE TABLE authors_songs (author_id INTEGER, song_id INTEGER);"
+            "INSERT INTO authors VALUES (1, 'Keith Getty');"
+            "INSERT INTO songs VALUES (1, 'In Christ Alone', '<song><lyrics><verse type=\"v\" label=\"1\"><![CDATA[In Christ alone my hope is found]]></verse></lyrics></song>', '2001 Thankyou Music', '3350395');"
+            "INSERT INTO authors_songs VALUES (1, 1);",
+            nullptr, nullptr, nullptr);
+        sqlite3_close(odb);
+    }
+    EXPECT_EQ(prezent_import_format_file(engine, openlp_path.string().c_str(), &fmt_res), PREZENT_OK);
+    EXPECT_EQ(fmt_res.ok, 1);
+    EXPECT_EQ(std::string(fmt_res.format_detected), "OpenLP");
+
+    // 6. PowerPoint (.pptx) ZIP container
+    const fs::path pptx_path = work / "SermonNotes.pptx";
+    {
+        const std::string s1 = "<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Point 1: Walk in Grace</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>";
+        const std::string s2 = "<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Point 2: Love Your Neighbor</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>";
+        std::vector<prezent::bundle::ZipEntry> z;
+        z.push_back({"ppt/slides/slide1.xml", std::vector<uint8_t>(s1.begin(), s1.end())});
+        z.push_back({"ppt/slides/slide2.xml", std::vector<uint8_t>(s2.begin(), s2.end())});
+        EXPECT_TRUE(prezent::bundle::write_zip_file(pptx_path.string(), z));
+    }
+    EXPECT_EQ(prezent_import_format_file(engine, pptx_path.string().c_str(), &fmt_res), PREZENT_OK);
+    EXPECT_EQ(fmt_res.ok, 1);
+    EXPECT_EQ(fmt_res.slides_imported, 2);
+    EXPECT_EQ(std::string(fmt_res.format_detected), "PowerPoint (.pptx)");
+
+    // Verify FTS5 finds imported ChordPro lyrics with chords cleanly stripped!
+    PrezentLibraryItemSummary found[8]{};
+    EXPECT_TRUE(prezent_search_library_items(engine, "Worship His holy name", found, 8) >= 1);
+    EXPECT_TRUE(prezent_search_library_items(engine, "Walk in Grace", found, 8) >= 1);
+
+    // 7. CCLI Usage Auto-Reporting (fire ChordPro song 2x -> 1 deduplicated row with display_count == 2)
+    EXPECT_EQ(prezent_fire_slide_live(engine, chordpro_id.c_str(), 0), PREZENT_OK);
+    EXPECT_EQ(prezent_fire_slide_live(engine, chordpro_id.c_str(), 0), PREZENT_OK);
+    PrezentCcliEntry ccli_rows[16]{};
+    const int32_t ccli_n = prezent_list_ccli_usage(engine, ccli_rows, 16);
+    EXPECT_EQ(ccli_n, 1);
+    EXPECT_EQ(std::string(ccli_rows[0].song_title), "10,000 Reasons");
+    EXPECT_EQ(std::string(ccli_rows[0].ccli_number), "6016351");
+    EXPECT_EQ(ccli_rows[0].display_count, 2);
+
+    const fs::path csv_report = work / "ccli.csv";
+    const fs::path json_report = work / "ccli.json";
+    EXPECT_EQ(prezent_export_ccli_report(engine, csv_report.string().c_str(), "csv"), PREZENT_OK);
+    EXPECT_EQ(prezent_export_ccli_report(engine, json_report.string().c_str(), "json"), PREZENT_OK);
+    {
+        std::ifstream cf(csv_report);
+        const std::string csv((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+        EXPECT_TRUE(csv.find("6016351") != std::string::npos);
+        EXPECT_TRUE(csv.find("\"10,000 Reasons\"") != std::string::npos); // RFC 4180 comma quoting!
+    }
+
+    // 8. Portable .pztpkg Self-Contained Bundle Export + Round-Trip Import into fresh Engine
+    const fs::path bundle_path = work / "SundayService.pztpkg";
+    PrezentBundleResult b_exp{}, b_imp{};
+    EXPECT_EQ(prezent_export_pztpkg(engine, bundle_path.string().c_str(), true, &b_exp), PREZENT_OK);
+    EXPECT_EQ(b_exp.ok, 1);
+    EXPECT_EQ(b_exp.items_count, 3);
+
+    PrezentEngine* clean_engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(clean_engine != nullptr);
+    EXPECT_EQ(prezent_import_pztpkg(clean_engine, bundle_path.string().c_str(), (work / "extracted").string().c_str(), &b_imp), PREZENT_OK);
+    EXPECT_EQ(b_imp.ok, 1);
+    EXPECT_EQ(b_imp.items_count, 3);
+    EXPECT_TRUE(b_imp.slides_count >= 5);
+    prezent_engine_destroy(clean_engine);
+
+    // 9. Planning Center Services (PCO) OAuth 2.0 PKCE + JSON:API Plan Sync
+    char pco_url[1024]{};
+    EXPECT_EQ(prezent_build_pco_oauth_url("cid_123", "prezent://oauth/pco", "chal_xyz", "st_99", pco_url, sizeof(pco_url)), PREZENT_OK);
+    EXPECT_TRUE(std::string(pco_url).find("code_challenge_method=S256") != std::string::npos);
+    EXPECT_TRUE(std::string(pco_url).find("redirect_uri=prezent%3A%2F%2Foauth%2Fpco") != std::string::npos);
+
+    const std::string pco_json = R"JSON({
+      "meta": {"plan_title": "Easter Sunday 2026"},
+      "data": [
+        {"type":"Item","id":"10","attributes":{"title":"Opening Song","item_type":"song"},"relationships":{"song":{"data":{"type":"Song","id":"s1"}},"arrangement":{"data":{"type":"Arrangement","id":"a1"}}}},
+        {"type":"Item","id":"11","attributes":{"title":"Welcome & Announcements","item_type":"item","description":"Welcome guests to Easter Worship"}}
+      ],
+      "included": [
+        {"type":"Song","id":"s1","attributes":{"title":"Living Hope","author":"Phil Wickham","ccli_number":7106807}},
+        {"type":"Arrangement","id":"a1","attributes":{"lyrics":"{soc}\n[G]Hallelujah praise the [C]One who set me free\n{eoc}"}}
+      ]
+    })JSON";
+    PrezentPcoSyncResult pco_res{};
+    EXPECT_EQ(prezent_import_pco_plan_json(engine, pco_json.data(), pco_json.size(), &pco_res), PREZENT_OK);
+    EXPECT_EQ(pco_res.ok, 1);
+    EXPECT_EQ(pco_res.items_imported, 2);
+    EXPECT_EQ(pco_res.songs_imported, 1);
+    EXPECT_TRUE(prezent_search_library_items(engine, "set me free", found, 8) >= 1);
+
+    // 10. BYOK Bible APIs (Crossway ESV + API.Bible)
+    char byok_url[1024]{};
+    EXPECT_EQ(prezent_build_byok_bible_url("esv", "", "John 3:16-17", byok_url, sizeof(byok_url)), PREZENT_OK);
+    EXPECT_TRUE(std::string(byok_url).find("api.esv.org/v3/passage/text") != std::string::npos);
+
+    EXPECT_EQ(prezent_build_byok_bible_url("api_bible", "de4e12af7f28f599-02", "John 3:16-17", byok_url, sizeof(byok_url)), PREZENT_OK);
+    EXPECT_TRUE(std::string(byok_url).find("JHN.3.16-JHN.3.17") != std::string::npos);
+
+    const std::string esv_json = R"JSON({"canonical":"John 3:16\u201317","passages":["[16] For God so loved the world, that he gave his only Son. [17] For God did not send his Son into the world to condemn the world."]})JSON";
+    PrezentBibleImportResult byok_res{};
+    EXPECT_EQ(prezent_ingest_byok_bible_json(engine, "esv", "ESV", esv_json.data(), esv_json.size(), &byok_res), PREZENT_OK);
+    EXPECT_EQ(byok_res.ok, 1);
+    EXPECT_EQ(byok_res.verses_imported, 2);
+
+    const std::string ab_json = R"JSON({"data":{"reference":"Romans 8:28","content":"<p>[28] And we know that for those who love God all things work together for good.</p>"}})JSON";
+    EXPECT_EQ(prezent_ingest_byok_bible_json(engine, "api_bible", "ESV", ab_json.data(), ab_json.size(), &byok_res), PREZENT_OK);
+    EXPECT_EQ(byok_res.ok, 1);
+
+    char out_ref[128]{}, out_txt[1024]{};
+    EXPECT_EQ(prezent_lookup_scripture_text(engine, "ESV", "John 3:16-17", out_ref, sizeof(out_ref), out_txt, sizeof(out_txt)), PREZENT_OK);
+    EXPECT_TRUE(std::string(out_txt).find("condemn the world") != std::string::npos);
+    EXPECT_EQ(prezent_lookup_scripture_text(engine, "ESV", "Romans 8:28", out_ref, sizeof(out_ref), out_txt, sizeof(out_txt)), PREZENT_OK);
+    EXPECT_TRUE(std::string(out_txt).find("work together for good") != std::string::npos);
+
+    prezent_engine_destroy(engine);
+    fs::remove_all(work, ec);
+}
+
+void test_phase4_fuzz_and_soak_chaos_hardening() {
+    namespace fs = std::filesystem;
+
+    // 1. Deterministic Fuzzing across every parser/decoder (zero crashes, zero UB)
+    uint32_t rng = 0x51A7C0DEu;
+    auto next_byte = [&]() -> uint8_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return static_cast<uint8_t>(rng & 0xFFu);
+    };
+
+    char rtf_out[256]{};
+    size_t rtf_written = 0;
+    PrezentScriptureRef sref{};
+    for (int iter = 0; iter < 300; ++iter) {
+        const size_t len = static_cast<size_t>((next_byte() % 96) + 1);
+        std::vector<uint8_t> junk(len);
+        for (size_t i = 0; i < len; ++i) junk[i] = next_byte();
+        const std::string as_str(reinterpret_cast<const char*>(junk.data()), junk.size());
+
+        (void)prezent_rtf_to_plain_text(as_str.data(), as_str.size(), rtf_out, sizeof(rtf_out), &rtf_written);
+        (void)prezent_parse_scripture_ref(as_str.c_str(), &sref);
+
+        prezent::media::HapDecodedFrame hap_out;
+        (void)prezent::media::hap_unpack_frame(junk, hap_out);
+        std::vector<uint8_t> raw_out;
+        (void)prezent::media::snappy_decompress(junk, raw_out);
+        (void)prezent::bundle::inflate_raw(junk, raw_out, 4096);
+        std::vector<prezent::bundle::ZipEntry> zentries;
+        (void)prezent::bundle::read_zip_memory(junk, zentries);
+
+        (void)prezent::importers::parse_openlyrics_xml(as_str);
+        (void)prezent::importers::parse_chordpro(as_str);
+        (void)prezent::importers::parse_songselect(as_str);
+        (void)prezent::importers::parse_freeshow_json(as_str);
+    }
+
+    // 2. Rapid Live Show Soak + Abrupt On-Disk WAL Crash-Recovery Test
+    const fs::path soak_db = fs::current_path() / "prezent_phase4_soak.sqlite3";
+    std::error_code ec;
+    fs::remove(soak_db, ec);
+    fs::remove(soak_db.string() + "-wal", ec);
+    fs::remove(soak_db.string() + "-shm", ec);
+
+    PrezentEngine* engine = prezent_engine_create(soak_db.string().c_str());
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    int32_t http_code = 0;
+    char http_buf[512]{};
+    for (int i = 0; i < 400; ++i) {
+        EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", i % 2), PREZENT_OK);
+        if (i % 20 == 0) {
+            EXPECT_EQ(prezent_dispatch_http_request(
+                engine, "POST", (i % 40 == 0) ? "/v1/macro/macro_sermon_mode/trigger" : "/v1/macro/macro_worship_mode/trigger",
+                &http_code, http_buf, sizeof(http_buf)), PREZENT_OK);
+            EXPECT_EQ(http_code, 200);
+        }
+    }
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 1), PREZENT_OK);
+
+    // Simulate crash reopen and verify WAL journal + deduplicated CCLI log
+    prezent_engine_destroy(engine);
+    PrezentEngine* recovered = prezent_engine_create(soak_db.string().c_str());
+    EXPECT_TRUE(recovered != nullptr);
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(recovered, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.live_item_id), "item_amazing_grace");
+    EXPECT_EQ(snap.live_slide_index, 1);
+
+    PrezentCcliEntry ccli[8]{};
+    EXPECT_EQ(prezent_list_ccli_usage(recovered, ccli, 8), 1);
+    EXPECT_EQ(ccli[0].display_count, 401);
+
+    prezent_engine_destroy(recovered);
+    fs::remove(soak_db, ec);
+    fs::remove(soak_db.string() + "-wal", ec);
+    fs::remove(soak_db.string() + "-shm", ec);
+}
+
+void test_phase5_edge_blend_recording_captions_rtl_i18n_and_plugin_sdk() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Multi-Projector Edge Blending, Corner-Pin Warping & LED Pixel Mapping
+    PrezentScreenWarpConfig warp{};
+    EXPECT_EQ(prezent_get_screen_warp(engine, "screen_main", &warp), PREZENT_OK);
+    EXPECT_TRUE(warp.tr_x > 0.99f && warp.blend_gamma > 2.1f && warp.led_crop_w > 0.99f);
+
+    warp.tl_x = 0.04f;
+    warp.blend_left = 0.20f;
+    warp.blend_right = 0.20f;
+    warp.led_crop_x = 0.50f;
+    warp.led_crop_w = 0.50f;
+    EXPECT_EQ(prezent_set_screen_warp(engine, &warp), PREZENT_OK);
+
+    PrezentScreenWarpConfig loaded{};
+    EXPECT_EQ(prezent_get_screen_warp(engine, "screen_main", &loaded), PREZENT_OK);
+    EXPECT_TRUE(loaded.blend_left > 0.19f && loaded.led_crop_x > 0.49f);
+
+    // Perceptual gamma edge blend math: 0.0 at edge, smooth mid-ramp, 1.0 in center!
+    EXPECT_TRUE(prezent::production::compute_edge_blend_alpha(0.0f, 0.5f, loaded) < 0.01f);
+    const float mid_blend = prezent::production::compute_edge_blend_alpha(0.10f, 0.5f, loaded);
+    EXPECT_TRUE(mid_blend > 0.40f && mid_blend < 0.85f);
+    EXPECT_TRUE(prezent::production::compute_edge_blend_alpha(0.50f, 0.5f, loaded) > 0.99f);
+
+    float wx = 0.0f, wy = 0.0f;
+    prezent::production::map_corner_pin_position(0.0f, 0.0f, loaded, wx, wy);
+    EXPECT_TRUE(wx > 0.035f && wx < 0.045f);
+    EXPECT_EQ(prezent_reset_screen_warp(engine, "screen_main"), PREZENT_OK);
+
+    // 2. Local Hardware Program Recording & RTMP Stream State
+    EXPECT_EQ(prezent_start_program_recording(engine, "/tmp/prezent_test_prog.mp4", 10000, true), PREZENT_OK);
+    EXPECT_EQ(prezent_report_recorded_frame(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_report_recorded_frame(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_set_rtmp_stream(engine, true, "rtmp://a.rtmp.youtube.com/live2/test", 6000), PREZENT_OK);
+    EXPECT_EQ(prezent_set_rtmp_stream(engine, true, "http://invalid-scheme", 6000), PREZENT_ERR_INVALID_ARG);
+
+    PrezentProductionStatus prod{};
+    EXPECT_EQ(prezent_get_production_status(engine, &prod), PREZENT_OK);
+    EXPECT_EQ(prod.is_recording, 1);
+    EXPECT_EQ(prod.use_hevc, 1);
+    EXPECT_EQ(prod.recorded_frames, 2u);
+    EXPECT_EQ(prod.is_streaming_rtmp, 1);
+    EXPECT_EQ(prezent_stop_program_recording(engine), PREZENT_OK);
+
+    // 3. Full i18n Localization + Automatic Arabic/Hebrew RTL Detection & HarfBuzz Shaping
+    EXPECT_EQ(prezent_set_locale(engine, "es"), PREZENT_OK);
+    char tr_buf[128]{};
+    EXPECT_EQ(prezent_translate_ui_key(engine, "go_live", tr_buf, sizeof(tr_buf)), PREZENT_OK);
+    EXPECT_EQ(std::string(tr_buf), "En Vivo");
+
+    EXPECT_EQ(prezent_set_locale(engine, "ar"), PREZENT_OK);
+    EXPECT_EQ(prezent_get_production_status(engine, &prod), PREZENT_OK);
+    EXPECT_EQ(prod.locale_is_rtl, 1);
+    EXPECT_EQ(prezent_translate_ui_key(engine, "live_captions", tr_buf, sizeof(tr_buf)), PREZENT_OK);
+    EXPECT_TRUE(prezent::production::contains_rtl_script(tr_buf));
+    EXPECT_TRUE(prezent::production::contains_rtl_script("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D")); // Hebrew "Shalom"
+    EXPECT_TRUE(!prezent::production::contains_rtl_script("Amazing Grace"));
+
+    // 4. Live Captions + REAL Compiled Native C ABI Plugin Dynamic Load & Two-Way Callback!
+    EXPECT_EQ(prezent_set_live_captions_enabled(engine, true), PREZENT_OK);
+    EXPECT_EQ(prezent_push_live_caption(engine, "Welcome to Sunday service.", true), PREZENT_OK);
+    EXPECT_EQ(prezent_get_production_status(engine, &prod), PREZENT_OK);
+    EXPECT_EQ(std::string(prod.active_caption_text), "Welcome to Sunday service.");
+
+#ifdef PREZENT_SAMPLE_PLUGIN_PATH
+    EXPECT_EQ(prezent_load_plugin(engine, PREZENT_SAMPLE_PLUGIN_PATH), PREZENT_OK);
+    PrezentPluginSummary plugins[4]{};
+    EXPECT_EQ(prezent_list_plugins(engine, plugins, 4), 1);
+    EXPECT_EQ(std::string(plugins[0].id), "org.prezent.sample.caption_echo");
+
+    // Fire slide -> plugin receives PREZENT_PLUGIN_EVENT_SLIDE_CHANGED -> plugin calls host->push_live_caption()!
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_list_plugins(engine, plugins, 4), 1);
+    EXPECT_EQ(plugins[0].events_received, 1u);
+
+    EXPECT_EQ(prezent_get_production_status(engine, &prod), PREZENT_OK);
+    EXPECT_TRUE(std::string(prod.active_caption_text).find("[Plugin]") != std::string::npos);
+
+    // Live Caption also propagates cleanly into Layer 7 of RenderSnapshot when no alert overrides it!
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(std::string(snap.active_message_text).find("[Plugin]") != std::string::npos);
+#endif
+
+    // Verify /v1/production OpenAPI endpoint
+    int32_t http_code = 0;
+    char body[2048]{};
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/v1/production", &http_code, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(http_code, 200);
+    EXPECT_TRUE(std::string(body).find("\"loaded_plugins\":1") != std::string::npos);
+
+    prezent_engine_destroy(engine);
+}
+
+} // namespace
+
+int main() {
+    EXPECT_EQ(prezent_abi_version(), PREZENT_ABI_VERSION);
+    test_scripture_reference_parser();
+    test_bible_importers_and_fts5_search();
+    test_propresenter_and_easyworship_importers();
+    test_deterministic_harfbuzz_text_and_schedule_crud();
+    test_crash_journal_recovery_and_dual_mode_hot_switch();
+    test_phase2_eight_layers_looks_timers_props_messages_stage();
+    test_phase3_macros_slide_actions_audio_broadcast_rest_hap_osc_dmx();
+    test_phase4_ecosystem_formats_bundles_ccli_pco_byok();
+    test_phase4_fuzz_and_soak_chaos_hardening();
+    test_phase5_edge_blend_recording_captions_rtl_i18n_and_plugin_sdk();
+
+    if (g_failures > 0) {
+        std::cerr << g_failures << " assertion(s) failed.\n";
+        return 1;
+    }
+    std::cout << "All Phase 5 (v1.0) prezent-core tests passed!\n";
+    return 0;
+}

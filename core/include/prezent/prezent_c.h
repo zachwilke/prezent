@@ -1,0 +1,658 @@
+#ifndef PREZENT_C_H
+#define PREZENT_C_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+  #ifdef PREZENT_CORE_EXPORTS
+    #define PREZENT_API __declspec(dllexport)
+  #else
+    #define PREZENT_API __declspec(dllimport)
+  #endif
+#else
+  #define PREZENT_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PREZENT_ABI_VERSION 6
+
+typedef struct PrezentEngine PrezentEngine;
+
+typedef enum PrezentStatus {
+    PREZENT_OK = 0,
+    PREZENT_ERR_INVALID_ARG = 1,
+    PREZENT_ERR_DB = 2,
+    PREZENT_ERR_NOT_FOUND = 3,
+    PREZENT_ERR_PARSE = 4,
+    PREZENT_ERR_IO = 5
+} PrezentStatus;
+
+typedef enum PrezentWorkspaceMode {
+    PREZENT_WORKSPACE_STUDIO = 0,   /* ProPresenter-familiar layout & direct-fire */
+    PREZENT_WORKSPACE_CLASSIC = 1   /* EasyWorship-familiar layout & Preview->Go Live */
+} PrezentWorkspaceMode;
+
+typedef enum PrezentLayerFlags {
+    PREZENT_LAYER_NONE          = 0,
+    PREZENT_LAYER_SCREEN_COLOR  = 1 << 0,
+    PREZENT_LAYER_VIDEO_INPUT   = 1 << 1,
+    PREZENT_LAYER_MEDIA         = 1 << 2,
+    PREZENT_LAYER_SLIDE         = 1 << 3,
+    PREZENT_LAYER_ANNOUNCEMENTS = 1 << 4,
+    PREZENT_LAYER_PROPS         = 1 << 5,
+    PREZENT_LAYER_MESSAGES      = 1 << 6,
+    PREZENT_LAYER_MASK          = 1 << 7,
+    PREZENT_LAYER_ALL           = 0xFF
+} PrezentLayerFlags;
+
+typedef enum PrezentThemeLayoutStyle {
+    PREZENT_THEME_FULLSCREEN  = 0,
+    PREZENT_THEME_LOWER_THIRD = 1,
+    PREZENT_THEME_SCRIPTURE   = 2
+} PrezentThemeLayoutStyle;
+
+typedef enum PrezentTimerKind {
+    PREZENT_TIMER_COUNTDOWN = 0,
+    PREZENT_TIMER_ELAPSED   = 1
+} PrezentTimerKind;
+
+typedef enum PrezentTimerState {
+    PREZENT_TIMER_STOPPED = 0,
+    PREZENT_TIMER_RUNNING = 1,
+    PREZENT_TIMER_PAUSED  = 2
+} PrezentTimerState;
+
+typedef struct PrezentScriptureRef {
+    int32_t book_num;
+    int32_t chapter;
+    int32_t verse_start;
+    int32_t verse_end;
+    char canonical_name[64];
+} PrezentScriptureRef;
+
+typedef struct PrezentScriptureSearchHit {
+    char bible_abbrev[16];
+    int32_t book_num;
+    int32_t chapter;
+    int32_t verse;
+    char reference[96];
+    char text[512];
+} PrezentScriptureSearchHit;
+
+typedef struct PrezentLibraryItemSummary {
+    char item_id[64];
+    char library_name[64];
+    char kind[24];
+    char title[256];
+    char author[128];
+    char ccli_number[32];
+    char source_origin[32];
+} PrezentLibraryItemSummary;
+
+typedef struct PrezentThemeSummary {
+    char id[64];
+    char name[128];
+    PrezentThemeLayoutStyle layout_style;
+    float font_size_ratio;
+    uint8_t transparent_bg;
+    uint8_t draw_shadow;
+    char text_color[16];
+    char scrim_color[16];
+} PrezentThemeSummary;
+
+typedef struct PrezentScreenSummary {
+    char id[64];
+    char name[128];
+    char role[32];
+    int32_t display_index;
+    uint32_t width;
+    uint32_t height;
+} PrezentScreenSummary;
+
+typedef struct PrezentLookSummary {
+    char id[64];
+    char name[128];
+    uint8_t is_active;
+} PrezentLookSummary;
+
+typedef struct PrezentTimerSummary {
+    char id[64];
+    char name[128];
+    PrezentTimerKind kind;
+    PrezentTimerState state;
+    int32_t duration_seconds;
+    int32_t current_seconds; /* remaining for countdown (can be negative on overrun), elapsed for elapsed */
+    uint8_t is_overrun;
+    char formatted_time[32];
+} PrezentTimerSummary;
+
+typedef struct PrezentPropSummary {
+    char id[64];
+    char name[128];
+    char text_content[256];
+    char position[32];
+    uint8_t is_active;
+} PrezentPropSummary;
+
+typedef struct PrezentMacroSummary {
+    char id[64];
+    char name[128];
+    char color[16];
+    int32_t action_count;
+} PrezentMacroSummary;
+
+typedef struct PrezentAudioBusSummary {
+    char id[64];
+    char name[128];
+    int32_t channel_start;
+    int32_t channel_count;
+    float gain_db;
+    uint8_t muted;
+} PrezentAudioBusSummary;
+
+typedef struct PrezentAudioTrackSummary {
+    char id[64];
+    char playlist_name[128];
+    char title[128];
+    char file_path[512];
+    char bus_id[64];
+    int32_t fade_ms;
+    uint8_t loop_enabled;
+    uint8_t is_playing;
+} PrezentAudioTrackSummary;
+
+typedef struct PrezentBroadcastStatus {
+    uint8_t ndi_runtime_available;
+    uint8_t ndi_sender_active;
+    uint8_t decklink_runtime_available;
+    uint8_t live_video_input_enabled;
+    char ndi_source_name[128];
+    char active_audio_track_path[512];
+    char active_audio_bus_id[64];
+    int32_t active_audio_channel_start;
+} PrezentBroadcastStatus;
+
+typedef struct PrezentStageSnapshot {
+    char layout_name[128];
+    char current_slide_text[2048];
+    char current_group_label[64];
+    char next_slide_text[2048];
+    char next_group_label[64];
+    char slide_notes[512];
+    char stage_message[512];
+    char system_clock[32];
+    char primary_timer_text[32];
+    uint8_t timer_is_overrun;
+    uint8_t stage_server_running;
+    uint16_t stage_server_port;
+} PrezentStageSnapshot;
+
+typedef struct PrezentMigrationScan {
+    uint8_t found;
+    int32_t presentations_count;
+    int32_t libraries_count;
+    int32_t playlists_count;
+    int32_t themes_count;
+    int32_t props_count;
+    int32_t stage_layouts_count;
+    int32_t media_count;
+    char source_kind[32];
+    char summary[512];
+} PrezentMigrationScan;
+
+typedef struct PrezentMigrationResult {
+    uint8_t ok;
+    int32_t items_imported;
+    int32_t slides_imported;
+    int32_t themes_imported;
+    int32_t props_imported;
+    int32_t stage_layouts_imported;
+    int32_t warnings_count;
+    char source_kind[32];
+    char message[512];
+} PrezentMigrationResult;
+
+typedef struct PrezentBibleImportResult {
+    uint8_t ok;
+    int32_t verses_imported;
+    char format_detected[32];
+    char abbreviation[32];
+    char message[256];
+} PrezentBibleImportResult;
+
+typedef struct PrezentFormatImportResult {
+    uint8_t ok;
+    int32_t items_imported;
+    int32_t slides_imported;
+    char format_detected[32];
+    char first_item_id[64];
+    char message[256];
+} PrezentFormatImportResult;
+
+typedef struct PrezentBundleResult {
+    uint8_t ok;
+    int32_t items_count;
+    int32_t slides_count;
+    int32_t media_files_count;
+    char message[256];
+} PrezentBundleResult;
+
+typedef struct PrezentCcliEntry {
+    char song_title[256];
+    char author[128];
+    char ccli_number[32];
+    char service_date[16];
+    int32_t display_count;
+} PrezentCcliEntry;
+
+typedef struct PrezentPcoSyncResult {
+    uint8_t ok;
+    int32_t items_imported;
+    int32_t songs_imported;
+    char plan_title[128];
+    char message[256];
+} PrezentPcoSyncResult;
+
+typedef struct PrezentScreenWarpConfig {
+    char screen_id[64];
+    float tl_x, tl_y;
+    float tr_x, tr_y;
+    float br_x, br_y;
+    float bl_x, bl_y;
+    float blend_left;
+    float blend_right;
+    float blend_top;
+    float blend_bottom;
+    float blend_gamma;
+    float black_level_lift;
+    float led_crop_x;
+    float led_crop_y;
+    float led_crop_w;
+    float led_crop_h;
+} PrezentScreenWarpConfig;
+
+typedef struct PrezentProductionStatus {
+    uint8_t is_recording;
+    uint8_t is_streaming_rtmp;
+    uint8_t live_captions_enabled;
+    uint8_t locale_is_rtl;
+    uint64_t recorded_frames;
+    uint32_t video_bitrate_kbps;
+    uint8_t use_hevc;
+    int32_t loaded_plugins_count;
+    char active_locale[16];
+    char recording_path[512];
+    char rtmp_url[256];
+    char active_caption_text[512];
+} PrezentProductionStatus;
+
+typedef struct PrezentPluginSummary {
+    char id[64];
+    char name[128];
+    char version[32];
+    char author[128];
+    char path[512];
+    uint32_t events_received;
+} PrezentPluginSummary;
+
+typedef struct PrezentRenderSnapshot {
+    uint64_t frame_revision;
+    uint64_t media_revision;
+    PrezentWorkspaceMode workspace_mode;
+    bool is_blackout;
+    bool is_logo_active;
+    uint32_t active_layers_mask;      /* Effective 8-layer bitmask after Look routing */
+    uint32_t transition_duration_ms;
+    PrezentThemeLayoutStyle theme_style;
+    bool transparent_background;
+    bool mask_enabled;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    float bg_a;
+    char screen_id[64];
+    char active_look_id[64];
+    char active_media_path[512];
+    char live_item_id[64];
+    int32_t live_slide_index;
+    char live_group_label[64];
+    char live_slide_text[2048];
+    char live_reference[128];
+    char announcement_text[1024];     /* Layer 5: Announcements */
+    char active_props_text[512];      /* Layer 6: Props overlay text (token-resolved) */
+    char active_message_text[512];    /* Layer 7: Real-time alert message */
+    char preview_item_id[64];
+    int32_t preview_slide_index;
+    char preview_slide_text[2048];
+} PrezentRenderSnapshot;
+
+/* Lifecycle */
+PREZENT_API uint32_t prezent_abi_version(void);
+PREZENT_API const char* prezent_version_string(void);
+PREZENT_API PrezentEngine* prezent_engine_create(const char* db_path);
+PREZENT_API void prezent_engine_destroy(PrezentEngine* engine);
+
+/* Workspace Familiarity Switcher */
+PREZENT_API PrezentWorkspaceMode prezent_get_workspace_mode(const PrezentEngine* engine);
+PREZENT_API PrezentStatus prezent_set_workspace_mode(PrezentEngine* engine, PrezentWorkspaceMode mode);
+
+/* Sample / Library / Schedule CRUD */
+PREZENT_API PrezentStatus prezent_seed_demo_data(PrezentEngine* engine);
+PREZENT_API int32_t prezent_get_schedule_item_count(const PrezentEngine* engine);
+PREZENT_API PrezentStatus prezent_get_schedule_item_summary(
+    const PrezentEngine* engine,
+    int32_t index,
+    char* out_item_id, size_t item_id_cap,
+    char* out_title, size_t title_cap,
+    char* out_kind, size_t kind_cap);
+
+PREZENT_API PrezentStatus prezent_add_item_to_schedule(PrezentEngine* engine, const char* item_id, int32_t insert_index);
+PREZENT_API PrezentStatus prezent_reorder_schedule_item(PrezentEngine* engine, int32_t from_index, int32_t to_index);
+PREZENT_API PrezentStatus prezent_remove_schedule_item(PrezentEngine* engine, int32_t index);
+
+PREZENT_API int32_t prezent_search_library_items(
+    const PrezentEngine* engine,
+    const char* query,
+    PrezentLibraryItemSummary* out_items,
+    int32_t max_items);
+
+PREZENT_API PrezentStatus prezent_create_song_from_text(
+    PrezentEngine* engine,
+    const char* title,
+    const char* author,
+    const char* raw_lyrics_or_chordpro,
+    char* out_item_id, size_t out_id_cap);
+
+PREZENT_API PrezentStatus prezent_update_slide_text(
+    PrezentEngine* engine,
+    const char* item_id,
+    int32_t slide_index,
+    const char* new_plain_text);
+
+PREZENT_API int32_t prezent_get_item_slide_count(const PrezentEngine* engine, const char* item_id);
+PREZENT_API PrezentStatus prezent_get_item_slide_summary(
+    const PrezentEngine* engine,
+    const char* item_id,
+    int32_t slide_index,
+    char* out_group_label, size_t group_label_cap,
+    char* out_group_color, size_t group_color_cap,
+    char* out_text, size_t text_cap);
+
+/* Dual-Deck Preview, Live Show Control & 8-Layer Operations */
+PREZENT_API PrezentStatus prezent_select_preview(PrezentEngine* engine, const char* item_id, int32_t slide_index);
+PREZENT_API PrezentStatus prezent_go_live_from_preview(PrezentEngine* engine);
+PREZENT_API PrezentStatus prezent_fire_slide_live(PrezentEngine* engine, const char* item_id, int32_t slide_index);
+PREZENT_API PrezentStatus prezent_set_active_media_background(PrezentEngine* engine, const char* media_path);
+PREZENT_API PrezentStatus prezent_set_announcement_text(PrezentEngine* engine, const char* announcement_text);
+PREZENT_API PrezentStatus prezent_set_mask_enabled(PrezentEngine* engine, bool enabled);
+PREZENT_API PrezentStatus prezent_clear_layers(PrezentEngine* engine, uint32_t layer_mask);
+PREZENT_API PrezentStatus prezent_set_blackout(PrezentEngine* engine, bool enabled);
+PREZENT_API PrezentStatus prezent_set_logo(PrezentEngine* engine, bool enabled);
+
+/* Phase 2: Multi-Screen, Audience Looks & Themes */
+PREZENT_API int32_t prezent_list_screens(const PrezentEngine* engine, PrezentScreenSummary* out_screens, int32_t max_screens);
+PREZENT_API int32_t prezent_list_looks(const PrezentEngine* engine, PrezentLookSummary* out_looks, int32_t max_looks);
+PREZENT_API PrezentStatus prezent_set_active_look(PrezentEngine* engine, const char* look_id);
+PREZENT_API int32_t prezent_list_themes(const PrezentEngine* engine, PrezentThemeSummary* out_themes, int32_t max_themes);
+PREZENT_API PrezentStatus prezent_set_active_preview_screen(PrezentEngine* engine, const char* screen_id);
+
+/* Phase 2: Timers, Props & Messages */
+PREZENT_API int32_t prezent_list_timers(const PrezentEngine* engine, PrezentTimerSummary* out_timers, int32_t max_timers);
+PREZENT_API PrezentStatus prezent_timer_control(PrezentEngine* engine, const char* timer_id, PrezentTimerState target_state);
+PREZENT_API PrezentStatus prezent_timer_reset(PrezentEngine* engine, const char* timer_id, int32_t new_duration_seconds);
+
+PREZENT_API int32_t prezent_list_props(const PrezentEngine* engine, PrezentPropSummary* out_props, int32_t max_props);
+PREZENT_API PrezentStatus prezent_set_prop_active(PrezentEngine* engine, const char* prop_id, bool active);
+PREZENT_API PrezentStatus prezent_create_prop(PrezentEngine* engine, const char* name, const char* text_content, const char* position, char* out_id, size_t out_cap);
+
+PREZENT_API PrezentStatus prezent_fire_message(PrezentEngine* engine, const char* message_text, int32_t auto_clear_seconds);
+PREZENT_API PrezentStatus prezent_clear_message(PrezentEngine* engine);
+
+/* Phase 2: Stage Display & Embedded LAN Stage Web Server */
+PREZENT_API PrezentStatus prezent_set_stage_message(PrezentEngine* engine, const char* stage_message);
+PREZENT_API PrezentStatus prezent_get_stage_snapshot(const PrezentEngine* engine, PrezentStageSnapshot* out_stage);
+PREZENT_API PrezentStatus prezent_start_stage_server(PrezentEngine* engine, uint16_t port, uint16_t* out_bound_port);
+PREZENT_API PrezentStatus prezent_stop_stage_server(PrezentEngine* engine);
+
+/* Phase 3: Slide Navigation, Macros, Slide Actions, Audio Routing, Broadcast I/O & OpenAPI REST */
+PREZENT_API PrezentStatus prezent_next_slide(PrezentEngine* engine);
+PREZENT_API PrezentStatus prezent_previous_slide(PrezentEngine* engine);
+
+PREZENT_API int32_t prezent_list_macros(const PrezentEngine* engine, PrezentMacroSummary* out_macros, int32_t max_macros);
+PREZENT_API PrezentStatus prezent_trigger_macro(PrezentEngine* engine, const char* macro_id);
+PREZENT_API PrezentStatus prezent_attach_macro_to_slide(PrezentEngine* engine, const char* item_id, int32_t slide_index, const char* macro_id);
+
+PREZENT_API int32_t prezent_list_audio_buses(const PrezentEngine* engine, PrezentAudioBusSummary* out_buses, int32_t max_buses);
+PREZENT_API int32_t prezent_list_audio_tracks(const PrezentEngine* engine, PrezentAudioTrackSummary* out_tracks, int32_t max_tracks);
+PREZENT_API PrezentStatus prezent_add_audio_track(
+    PrezentEngine* engine,
+    const char* title,
+    const char* file_path,
+    const char* bus_id,
+    bool loop_enabled,
+    char* out_track_id,
+    size_t out_cap);
+PREZENT_API PrezentStatus prezent_play_audio_track(PrezentEngine* engine, const char* track_id);
+PREZENT_API PrezentStatus prezent_stop_audio(PrezentEngine* engine);
+
+PREZENT_API PrezentStatus prezent_get_broadcast_status(PrezentEngine* engine, PrezentBroadcastStatus* out_status);
+PREZENT_API PrezentStatus prezent_set_ndi_enabled(PrezentEngine* engine, bool enabled, const char* source_name);
+PREZENT_API PrezentStatus prezent_submit_ndi_rgba_frame(
+    PrezentEngine* engine,
+    const uint8_t* rgba,
+    uint32_t width,
+    uint32_t height);
+PREZENT_API PrezentStatus prezent_set_live_video_input_enabled(PrezentEngine* engine, bool enabled);
+
+PREZENT_API PrezentStatus prezent_send_osc_int(const char* ipv4_host, uint16_t port, const char* address, int32_t value);
+PREZENT_API PrezentStatus prezent_send_artnet_dmx_channel(const char* ipv4_host, uint16_t universe, uint16_t channel_1_based, uint8_t value);
+
+/* Directly invokes the OpenAPI 3.1 REST / Companion router (also served over HTTP under /v1/ routes) */
+PREZENT_API PrezentStatus prezent_dispatch_http_request(
+    PrezentEngine* engine,
+    const char* method,
+    const char* path,
+    int32_t* out_http_status,
+    char* out_body,
+    size_t body_cap);
+
+/* Dynamic Linked-Text Token Resolver ({timer:countdown}, {clock:12h}, {slide:current}, {slide:next}, {scripture:ref}) */
+PREZENT_API PrezentStatus prezent_resolve_linked_text(
+    const PrezentEngine* engine,
+    const char* input_template,
+    char* out_resolved,
+    size_t out_cap);
+
+/* Render Frame Snapshots (default preview screen OR explicit screen_id for Look-routed multi-screen) */
+PREZENT_API PrezentStatus prezent_get_render_snapshot(const PrezentEngine* engine, PrezentRenderSnapshot* out_snapshot);
+PREZENT_API PrezentStatus prezent_get_screen_render_snapshot(
+    const PrezentEngine* engine,
+    const char* screen_id,
+    PrezentRenderSnapshot* out_snapshot);
+
+PREZENT_API bool prezent_has_deterministic_text_engine(const PrezentEngine* engine);
+
+PREZENT_API PrezentStatus prezent_render_slide_bitmap(
+    PrezentEngine* engine,
+    const char* main_text,
+    const char* reference_footer,
+    uint32_t width,
+    uint32_t height,
+    uint8_t* out_rgba,
+    size_t rgba_byte_cap,
+    int32_t* out_lines_laid_out,
+    float* out_final_font_size);
+
+PREZENT_API PrezentStatus prezent_render_styled_overlay_bitmap(
+    PrezentEngine* engine,
+    const PrezentRenderSnapshot* snapshot,
+    uint32_t width,
+    uint32_t height,
+    uint8_t* out_rgba,
+    size_t rgba_byte_cap);
+
+/* Scripture */
+PREZENT_API PrezentStatus prezent_parse_scripture_ref(const char* query, PrezentScriptureRef* out_ref);
+PREZENT_API PrezentStatus prezent_lookup_scripture_text(
+    const PrezentEngine* engine,
+    const char* bible_abbrev,
+    const char* query,
+    char* out_reference, size_t ref_cap,
+    char* out_text, size_t text_cap);
+
+PREZENT_API int32_t prezent_search_scripture_keyword(
+    const PrezentEngine* engine,
+    const char* bible_abbrev,
+    const char* keyword_query,
+    PrezentScriptureSearchHit* out_hits,
+    int32_t max_hits);
+
+PREZENT_API PrezentStatus prezent_add_scripture_to_schedule(
+    PrezentEngine* engine,
+    const char* bible_abbrev,
+    const char* query,
+    int32_t insert_index,
+    char* out_new_item_id, size_t out_id_cap);
+
+PREZENT_API PrezentStatus prezent_import_bible_file(
+    PrezentEngine* engine,
+    const char* path,
+    const char* abbrev_override,
+    const char* name_override,
+    PrezentBibleImportResult* out_result);
+
+/* Hardened ProPresenter & EasyWorship Onboarding / Migration */
+PREZENT_API PrezentStatus prezent_scan_propresenter_workspace(const char* root_dir, PrezentMigrationScan* out_scan);
+PREZENT_API PrezentStatus prezent_import_propresenter_workspace(PrezentEngine* engine, const char* root_dir, PrezentMigrationResult* out_result);
+PREZENT_API PrezentStatus prezent_scan_easyworship_workspace(const char* root_dir, PrezentMigrationScan* out_scan);
+PREZENT_API PrezentStatus prezent_import_easyworship_workspace(PrezentEngine* engine, const char* root_dir, PrezentMigrationResult* out_result);
+
+/* Shared RTF Parser */
+PREZENT_API PrezentStatus prezent_rtf_to_plain_text(
+    const char* rtf_input, size_t rtf_len,
+    char* out_text, size_t out_cap, size_t* out_written);
+
+/* Phase 4: Ecosystem Format Importers (OpenLyrics, ChordPro, SongSelect, FreeShow, OpenLP, PPTX) */
+PREZENT_API PrezentStatus prezent_import_format_file(
+    PrezentEngine* engine,
+    const char* file_path,
+    PrezentFormatImportResult* out_result);
+
+/* Phase 4: Self-Contained Portable .pztpkg Schedule/Show Bundles */
+PREZENT_API PrezentStatus prezent_export_pztpkg(
+    const PrezentEngine* engine,
+    const char* dest_pztpkg_path,
+    bool include_media,
+    PrezentBundleResult* out_result);
+
+PREZENT_API PrezentStatus prezent_import_pztpkg(
+    PrezentEngine* engine,
+    const char* src_pztpkg_path,
+    const char* media_extract_dir,
+    PrezentBundleResult* out_result);
+
+/* Phase 4: CCLI Usage Auto-Reporting (CSV & JSON export) */
+PREZENT_API int32_t prezent_list_ccli_usage(
+    const PrezentEngine* engine,
+    PrezentCcliEntry* out_entries,
+    int32_t max_entries);
+
+PREZENT_API PrezentStatus prezent_export_ccli_report(
+    const PrezentEngine* engine,
+    const char* dest_path,
+    const char* format_csv_or_json);
+
+/* Phase 4: Planning Center Services (PCO) OAuth 2.0 PKCE + JSON:API Plan Sync */
+PREZENT_API PrezentStatus prezent_build_pco_oauth_url(
+    const char* client_id,
+    const char* redirect_uri,
+    const char* code_challenge,
+    const char* state,
+    char* out_url,
+    size_t url_cap);
+
+PREZENT_API PrezentStatus prezent_import_pco_plan_json(
+    PrezentEngine* engine,
+    const char* pco_json,
+    size_t pco_json_len,
+    PrezentPcoSyncResult* out_result);
+
+/* Phase 4: BYOK Bible API Connectors (Crossway ESV API & API.Bible) */
+PREZENT_API PrezentStatus prezent_build_byok_bible_url(
+    const char* provider,
+    const char* bible_id,
+    const char* reference_query,
+    char* out_url,
+    size_t url_cap);
+
+PREZENT_API PrezentStatus prezent_ingest_byok_bible_json(
+    PrezentEngine* engine,
+    const char* provider,
+    const char* bible_abbrev,
+    const char* response_json,
+    size_t json_len,
+    PrezentBibleImportResult* out_result);
+
+/* Phase 5: Multi-Projector Edge Blending, Corner-Pin Warping & LED Wall Pixel Mapping */
+PREZENT_API PrezentStatus prezent_get_screen_warp(
+    const PrezentEngine* engine,
+    const char* screen_id,
+    PrezentScreenWarpConfig* out_config);
+
+PREZENT_API PrezentStatus prezent_set_screen_warp(
+    PrezentEngine* engine,
+    const PrezentScreenWarpConfig* config);
+
+PREZENT_API PrezentStatus prezent_reset_screen_warp(
+    PrezentEngine* engine,
+    const char* screen_id);
+
+/* Phase 5: Hardware Local Program Recording & RTMP Streaming */
+PREZENT_API PrezentStatus prezent_start_program_recording(
+    PrezentEngine* engine,
+    const char* output_mp4_path,
+    uint32_t bitrate_kbps,
+    bool use_hevc);
+
+PREZENT_API PrezentStatus prezent_stop_program_recording(PrezentEngine* engine);
+
+PREZENT_API PrezentStatus prezent_set_rtmp_stream(
+    PrezentEngine* engine,
+    bool enabled,
+    const char* rtmp_url,
+    uint32_t bitrate_kbps);
+
+PREZENT_API PrezentStatus prezent_report_recorded_frame(PrezentEngine* engine);
+
+/* Phase 5: Live Captions (On-Device Whisper / Speech Bridge) & i18n / RTL Localization */
+PREZENT_API PrezentStatus prezent_set_live_captions_enabled(PrezentEngine* engine, bool enabled);
+PREZENT_API PrezentStatus prezent_push_live_caption(PrezentEngine* engine, const char* caption_text, bool is_final);
+
+PREZENT_API PrezentStatus prezent_set_locale(PrezentEngine* engine, const char* locale_code);
+PREZENT_API PrezentStatus prezent_translate_ui_key(
+    const PrezentEngine* engine,
+    const char* key,
+    char* out_text,
+    size_t out_cap);
+
+/* Phase 5: Native C ABI Plugin Host */
+PREZENT_API PrezentStatus prezent_load_plugin(PrezentEngine* engine, const char* library_path);
+PREZENT_API int32_t prezent_list_plugins(
+    const PrezentEngine* engine,
+    PrezentPluginSummary* out_plugins,
+    int32_t max_plugins);
+
+PREZENT_API PrezentStatus prezent_get_production_status(
+    const PrezentEngine* engine,
+    PrezentProductionStatus* out_status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PREZENT_C_H */

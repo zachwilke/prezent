@@ -1,0 +1,101 @@
+openapi: 3.1.0
+info:
+  title: Prezent Live Show Control API
+  version: 0.4.0
+  description: >
+    Open-source HTTP REST API for Bitfocus Companion, Elgato Stream Deck,
+    custom show controllers, and LAN Stage/Remote web clients.
+servers:
+  - url: http://localhost:50050
+paths:
+  /v1/status:
+    get:
+      summary: Current show engine, live slide, look, timer, and broadcast status
+      responses:
+        "200":
+          description: Live status JSON
+  /v1/looks:
+    get:
+      summary: List configured Audience Looks
+      responses:
+        "200":
+          description: Array of Audience Looks
+  /v1/look/{id}/trigger:
+    post:
+      summary: Activate an Audience Look across all configured screens
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Look activated }
+  /v1/macros:
+    get:
+      summary: List configured Macros
+      responses:
+        "200": { description: Array of Macros }
+  /v1/macro/{id}/trigger:
+    post:
+      summary: Execute all actions in a Macro atomically
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Macro triggered }
+  /v1/timers:
+    get:
+      summary: List live Timers and formatted remaining/elapsed values
+      responses:
+        "200": { description: Array of Timers }
+  /v1/timer/{id}/{operation}:
+    post:
+      summary: Start, pause, stop, or reset a Timer
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: operation
+          in: path
+          required: true
+          schema: { type: string, enum: [start, pause, stop, reset] }
+      responses:
+        "200": { description: Timer updated }
+  /v1/slide/{direction}:
+    post:
+      summary: Trigger next or previous slide in the active presentation
+      parameters:
+        - name: direction
+          in: path
+          required: true
+          schema: { type: string, enum: [next, previous] }
+      responses:
+        "200": { description: Slide advanced }
+  /v1/clear/{layer}:
+    post:
+      summary: Clear one or all 8 output layers
+      parameters:
+        - name: layer
+          in: path
+          required: true
+          schema: { type: string, enum: [all, slide, media, announcements, props, messages, mask] }
+      responses:
+        "200": { description: Layer cleared }
+  /api/stage/state:
+    get:
+      summary: Real-time Stage Display JSON snapshot
+      responses:
+        "200": { description: Stage confidence snapshot }
+  /stage:
+    get:
+      summary: Zero-install HTML5 Stage Display web app
+      responses:
+        "200": { description: HTML5 Stage Display }
+  /remote:
+    get:
+      summary: Zero-install mobile/tablet Wi-Fi Remote Control web app
+      responses:
+        "200": { description: HTML5 Remote Control }

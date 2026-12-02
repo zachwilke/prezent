@@ -1,0 +1,726 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace Prezent.CoreInterop;
+
+public sealed record ScheduleItemDto(string ItemId, string Title, string Kind);
+public sealed record LibraryItemDto(string ItemId, string LibraryName, string Kind, string Title, string Author, string CcliNumber, string SourceOrigin);
+public sealed record SlideDto(string ItemId, int Index, string GroupLabel, string GroupColorHex, string Text);
+public sealed record ScriptureHitDto(string BibleAbbrev, string Reference, string Text);
+public sealed record MacroDto(string Id, string Name, string ColorHex, int ActionCount);
+public sealed record AudioBusDto(string Id, string Name, int ChannelStart, int ChannelCount, float GainDb, bool Muted);
+public sealed record AudioTrackDto(string Id, string Title, string FilePath, string BusId, bool LoopEnabled, bool IsPlaying);
+public sealed record CcliUsageDto(string SongTitle, string Author, string CcliNumber, string ServiceDate, int DisplayCount);
+
+public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
+{
+    private nint _core;
+    private nint _renderer;
+    private bool _disposed;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public ObservableCollection<ScheduleItemDto> ScheduleItems { get; } = new();
+    public ObservableCollection<LibraryItemDto> LibraryItems { get; } = new();
+    public ObservableCollection<SlideDto> SelectedSlides { get; } = new();
+    public ObservableCollection<SlideDto> LiveSlides { get; } = new();
+    public ObservableCollection<MacroDto> Macros { get; } = new();
+    public ObservableCollection<AudioBusDto> AudioBuses { get; } = new();
+    public ObservableCollection<AudioTrackDto> AudioTracks { get; } = new();
+    public ObservableCollection<CcliUsageDto> CcliUsage { get; } = new();
+
+    private PrezentWorkspaceMode _workspaceMode = PrezentWorkspaceMode.Studio;
+    public PrezentWorkspaceMode WorkspaceMode
+    {
+        get => _workspaceMode;
+        private set { if (_workspaceMode != value) { _workspaceMode = value; OnPropertyChanged(); } }
+    }
+
+    private string _selectedItemId = string.Empty;
+    public string SelectedItemId
+    {
+        get => _selectedItemId;
+        private set { if (_selectedItemId != value) { _selectedItemId = value; OnPropertyChanged(); } }
+    }
+
+    private string _liveItemId = string.Empty;
+    public string LiveItemId
+    {
+        get => _liveItemId;
+        private set { if (_liveItemId != value) { _liveItemId = value; OnPropertyChanged(); } }
+    }
+
+    private int _liveSlideIndex = -1;
+    public int LiveSlideIndex
+    {
+        get => _liveSlideIndex;
+        private set { if (_liveSlideIndex != value) { _liveSlideIndex = value; OnPropertyChanged(); } }
+    }
+
+    private string _liveSlideText = string.Empty;
+    public string LiveSlideText
+    {
+        get => _liveSlideText;
+        private set { if (_liveSlideText != value) { _liveSlideText = value; OnPropertyChanged(); } }
+    }
+
+    private string _liveReference = string.Empty;
+    public string LiveReference
+    {
+        get => _liveReference;
+        private set { if (_liveReference != value) { _liveReference = value; OnPropertyChanged(); } }
+    }
+
+    private string _activeMediaPath = string.Empty;
+    public string ActiveMediaPath
+    {
+        get => _activeMediaPath;
+        private set { if (_activeMediaPath != value) { _activeMediaPath = value; OnPropertyChanged(); } }
+    }
+
+    private string _previewSlideText = string.Empty;
+    public string PreviewSlideText
+    {
+        get => _previewSlideText;
+        private set { if (_previewSlideText != value) { _previewSlideText = value; OnPropertyChanged(); } }
+    }
+
+    private bool _isAudienceOutputOpen;
+    public bool IsAudienceOutputOpen
+    {
+        get => _isAudienceOutputOpen;
+        private set { if (_isAudienceOutputOpen != value) { _isAudienceOutputOpen = value; OnPropertyChanged(); } }
+    }
+
+    public bool HasDeterministicTextEngine => PrezentNative.HasDeterministicTextEngine(_core);
+
+    public EngineViewModel(string dbPath, bool enableGpuRenderer = false)
+    {
+        _core = PrezentNative.EngineCreate(dbPath);
+        if (_core == 0)
+            throw new InvalidOperationException($"Failed to initialize prezent-core database at '{dbPath}'.");
+
+        PrezentNative.SeedDemoData(_core);
+        if (enableGpuRenderer)
+        {
+            _renderer = PrezentNative.RenderCreate(_core);
+        }
+        RefreshAll();
+    }
+
+    public void SetWorkspaceMode(PrezentWorkspaceMode mode)
+    {
+        if (PrezentNative.SetWorkspaceMode(_core, mode) == PrezentStatus.Ok)
+        {
+            WorkspaceMode = mode;
+        }
+    }
+
+    public void SelectScheduleItem(string itemId)
+    {
+        SelectedItemId = itemId;
+        ReloadSlides(itemId, SelectedSlides);
+        if (WorkspaceMode == PrezentWorkspaceMode.Classic && SelectedSlides.Count > 0)
+        {
+            PrezentNative.SelectPreview(_core, itemId, 0);
+            SyncSnapshot();
+        }
+    }
+
+    public bool AddItemToSchedule(string itemId, int insertIndex = -1)
+    {
+        if (PrezentNative.AddItemToSchedule(_core, itemId, insertIndex) != PrezentStatus.Ok) return false;
+        RefreshSchedule();
+        return true;
+    }
+
+    public bool ReorderScheduleItem(int fromIndex, int toIndex)
+    {
+        if (PrezentNative.ReorderScheduleItem(_core, fromIndex, toIndex) != PrezentStatus.Ok) return false;
+        RefreshSchedule();
+        return true;
+    }
+
+    public bool RemoveScheduleItem(int index)
+    {
+        if (PrezentNative.RemoveScheduleItem(_core, index) != PrezentStatus.Ok) return false;
+        RefreshSchedule();
+        return true;
+    }
+
+    public unsafe string? CreateSong(string title, string author, string lyrics)
+    {
+        Span<byte> idBuf = stackalloc byte[64];
+        fixed (byte* p = idBuf)
+        {
+            if (PrezentNative.CreateSongFromText(_core, title, author, lyrics, p, (nuint)idBuf.Length) == PrezentStatus.Ok)
+            {
+                var id = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                SearchLibrary("");
+                return id;
+            }
+        }
+        return null;
+    }
+
+    public unsafe void SearchLibrary(string query = "")
+    {
+        LibraryItems.Clear();
+        var buf = new PrezentLibraryItemSummary[250];
+        fixed (PrezentLibraryItemSummary* ptr = buf)
+        {
+            int n = PrezentNative.SearchLibraryItems(_core, query, ptr, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                LibraryItems.Add(new LibraryItemDto(
+                    buf[i].GetItemId(),
+                    buf[i].GetLibraryName(),
+                    buf[i].GetKind(),
+                    buf[i].GetTitle(),
+                    buf[i].GetAuthor(),
+                    buf[i].GetCcliNumber(),
+                    buf[i].GetSourceOrigin()
+                ));
+            }
+        }
+    }
+
+    public unsafe List<ScriptureHitDto> SearchScriptureKeyword(string bibleAbbrev, string keyword, int maxHits = 20)
+    {
+        var results = new List<ScriptureHitDto>();
+        var buf = new PrezentScriptureSearchHit[Math.Max(1, maxHits)];
+        fixed (PrezentScriptureSearchHit* ptr = buf)
+        {
+            int n = PrezentNative.SearchScriptureKeyword(_core, bibleAbbrev, keyword, ptr, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                results.Add(new ScriptureHitDto(buf[i].GetBibleAbbrev(), buf[i].GetReference(), buf[i].GetText()));
+            }
+        }
+        return results;
+    }
+
+    public PrezentBibleImportResult ImportBible(string path, string? abbrev = null, string? name = null)
+    {
+        PrezentNative.ImportBibleFile(_core, path, abbrev, name, out var result);
+        return result;
+    }
+
+    public PrezentMigrationResult ImportProPresenter(string rootDir)
+    {
+        PrezentNative.ImportProPresenterWorkspace(_core, rootDir, out var res);
+        if (res.Ok != 0) SearchLibrary("");
+        return res;
+    }
+
+    public PrezentMigrationResult ImportEasyWorship(string rootDir)
+    {
+        PrezentNative.ImportEasyWorshipWorkspace(_core, rootDir, out var res);
+        if (res.Ok != 0) SearchLibrary("");
+        return res;
+    }
+
+    public void HandleSlideClick(string itemId, int slideIndex)
+    {
+        if (WorkspaceMode == PrezentWorkspaceMode.Studio)
+            PrezentNative.FireSlideLive(_core, itemId, slideIndex);
+        else
+            PrezentNative.SelectPreview(_core, itemId, slideIndex);
+
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    public void GoLiveFromPreview()
+    {
+        PrezentNative.GoLiveFromPreview(_core);
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    public void FireSlideLive(string itemId, int slideIndex)
+    {
+        PrezentNative.FireSlideLive(_core, itemId, slideIndex);
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    public void SetActiveMediaBackground(string path)
+    {
+        PrezentNative.SetActiveMediaBackground(_core, path);
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    public void ClearLayers(PrezentLayerFlags mask)
+    {
+        PrezentNative.ClearLayers(_core, (uint)mask);
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    public void SetBlackout(bool enabled)
+    {
+        PrezentNative.SetBlackout(_core, enabled);
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    public void SetLogo(bool enabled)
+    {
+        PrezentNative.SetLogo(_core, enabled);
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    // Phase 2 Show Control helpers
+    public PrezentRenderSnapshot GetSnapshotForScreen(string screenId)
+    {
+        PrezentNative.GetScreenRenderSnapshot(_core, screenId, out var snap);
+        return snap;
+    }
+
+    public bool SetActiveLook(string lookId)
+    {
+        if (PrezentNative.SetActiveLook(_core, lookId) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool SetPropActive(string propId, bool active)
+    {
+        if (PrezentNative.SetPropActive(_core, propId, active) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public void FireMessage(string text, int autoClearSeconds = 30)
+    {
+        PrezentNative.FireMessage(_core, text, autoClearSeconds);
+        SyncSnapshot();
+        PresentGpuFrame();
+    }
+
+    public void SetStageMessage(string text) => PrezentNative.SetStageMessage(_core, text);
+
+    public PrezentStageSnapshot GetStageSnapshot()
+    {
+        PrezentNative.GetStageSnapshot(_core, out var snap);
+        return snap;
+    }
+
+    public ushort StartStageServer(ushort port = 50050)
+    {
+        return PrezentNative.StartStageServer(_core, port, out var bound) == PrezentStatus.Ok ? bound : (ushort)0;
+    }
+
+    public void StopStageServer() => PrezentNative.StopStageServer(_core);
+
+    // Phase 3: Slide Navigation, Macros, Audio Routing, Broadcast I/O & OpenAPI REST
+    public bool NextSlide()
+    {
+        if (PrezentNative.NextSlide(_core) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool PreviousSlide()
+    {
+        if (PrezentNative.PreviousSlide(_core) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool TriggerMacro(string macroId)
+    {
+        if (PrezentNative.TriggerMacro(_core, macroId) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool AttachMacroToSlide(string itemId, int slideIndex, string macroId) =>
+        PrezentNative.AttachMacroToSlide(_core, itemId, slideIndex, macroId) == PrezentStatus.Ok;
+
+    public unsafe string? AddAudioTrack(string title, string filePath, string busId, bool loopEnabled = false)
+    {
+        Span<byte> idBuf = stackalloc byte[64];
+        fixed (byte* p = idBuf)
+        {
+            if (PrezentNative.AddAudioTrack(_core, title, filePath, busId, loopEnabled, p, (nuint)idBuf.Length) == PrezentStatus.Ok)
+            {
+                RefreshPhase3();
+                return Marshal.PtrToStringUTF8((nint)p) ?? "";
+            }
+        }
+        return null;
+    }
+
+    public bool PlayAudioTrack(string trackId)
+    {
+        if (PrezentNative.PlayAudioTrack(_core, trackId) != PrezentStatus.Ok) return false;
+        RefreshPhase3();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public void StopAudio()
+    {
+        PrezentNative.StopAudio(_core);
+        RefreshPhase3();
+        PresentGpuFrame();
+    }
+
+    public PrezentBroadcastStatus GetBroadcastStatus()
+    {
+        PrezentNative.GetBroadcastStatus(_core, out var st);
+        return st;
+    }
+
+    public bool SetLiveVideoInputEnabled(bool enabled)
+    {
+        if (PrezentNative.SetLiveVideoInputEnabled(_core, enabled) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public unsafe (int StatusCode, string Body) DispatchHttpRequest(string method, string path)
+    {
+        var buf = new byte[16384];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.DispatchHttpRequest(_core, method, path, out int code, p, (nuint)buf.Length) == PrezentStatus.Ok)
+            {
+                return (code, Marshal.PtrToStringUTF8((nint)p) ?? string.Empty);
+            }
+        }
+        return (500, string.Empty);
+    }
+
+    public unsafe void RefreshPhase3()
+    {
+        Macros.Clear();
+        var mBuf = new PrezentMacroSummary[32];
+        fixed (PrezentMacroSummary* mp = mBuf)
+        {
+            int n = PrezentNative.ListMacros(_core, mp, mBuf.Length);
+            for (int i = 0; i < n; ++i)
+                Macros.Add(new MacroDto(mBuf[i].GetId(), mBuf[i].GetName(), mBuf[i].GetColor(), mBuf[i].ActionCount));
+        }
+
+        AudioBuses.Clear();
+        var bBuf = new PrezentAudioBusSummary[16];
+        fixed (PrezentAudioBusSummary* bp = bBuf)
+        {
+            int n = PrezentNative.ListAudioBuses(_core, bp, bBuf.Length);
+            for (int i = 0; i < n; ++i)
+                AudioBuses.Add(new AudioBusDto(bBuf[i].GetId(), bBuf[i].GetName(), bBuf[i].ChannelStart, bBuf[i].ChannelCount, bBuf[i].GainDb, bBuf[i].Muted != 0));
+        }
+
+        AudioTracks.Clear();
+        var tBuf = new PrezentAudioTrackSummary[64];
+        fixed (PrezentAudioTrackSummary* tp = tBuf)
+        {
+            int n = PrezentNative.ListAudioTracks(_core, tp, tBuf.Length);
+            for (int i = 0; i < n; ++i)
+                AudioTracks.Add(new AudioTrackDto(tBuf[i].GetId(), tBuf[i].GetTitle(), tBuf[i].GetFilePath(), tBuf[i].GetBusId(), tBuf[i].LoopEnabled != 0, tBuf[i].IsPlaying != 0));
+        }
+    }
+
+    // Phase 4: Ecosystem Formats, .pztpkg Bundles, CCLI Reporting, PCO Sync & BYOK Bible APIs
+    public PrezentFormatImportResult ImportFormatFile(string filePath)
+    {
+        PrezentNative.ImportFormatFile(_core, filePath, out var res);
+        if (res.Ok != 0) SearchLibrary("");
+        return res;
+    }
+
+    public PrezentBundleResult ExportPztpkg(string destPath, bool includeMedia = true)
+    {
+        PrezentNative.ExportPztpkg(_core, destPath, includeMedia, out var res);
+        return res;
+    }
+
+    public PrezentBundleResult ImportPztpkg(string srcPath, string mediaExtractDir)
+    {
+        PrezentNative.ImportPztpkg(_core, srcPath, mediaExtractDir, out var res);
+        if (res.Ok != 0) { RefreshSchedule(); SearchLibrary(""); }
+        return res;
+    }
+
+    public unsafe void RefreshCcliUsage()
+    {
+        CcliUsage.Clear();
+        var buf = new PrezentCcliEntry[128];
+        fixed (PrezentCcliEntry* p = buf)
+        {
+            int n = PrezentNative.ListCcliUsage(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i)
+                CcliUsage.Add(new CcliUsageDto(buf[i].GetSongTitle(), buf[i].GetAuthor(), buf[i].GetCcliNumber(), buf[i].GetServiceDate(), buf[i].DisplayCount));
+        }
+    }
+
+    public bool ExportCcliReport(string destPath, string format = "csv") =>
+        PrezentNative.ExportCcliReport(_core, destPath, format) == PrezentStatus.Ok;
+
+    public unsafe string BuildPcoOAuthUrl(string clientId, string redirectUri, string codeChallenge, string state)
+    {
+        var buf = new byte[1024];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.BuildPcoOAuthUrl(clientId, redirectUri, codeChallenge, state, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? "";
+        }
+        return "";
+    }
+
+    public unsafe PrezentPcoSyncResult ImportPcoPlanJson(string json)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+        fixed (byte* p = bytes)
+        {
+            PrezentNative.ImportPcoPlanJson(_core, p, (nuint)bytes.Length, out var res);
+            if (res.Ok != 0) { RefreshSchedule(); SearchLibrary(""); }
+            return res;
+        }
+    }
+
+    public unsafe string BuildByokBibleUrl(string provider, string bibleId, string referenceQuery)
+    {
+        var buf = new byte[1024];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.BuildByokBibleUrl(provider, bibleId, referenceQuery, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? "";
+        }
+        return "";
+    }
+
+    public unsafe PrezentBibleImportResult IngestByokBibleJson(string provider, string bibleAbbrev, string json)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+        fixed (byte* p = bytes)
+        {
+            PrezentNative.IngestByokBibleJson(_core, provider, bibleAbbrev, p, (nuint)bytes.Length, out var res);
+            return res;
+        }
+    }
+
+    // Phase 5: Edge Blend/Warp, Hardware Recording/RTMP, Live Captions, RTL/i18n & C ABI Plugin Host
+    public PrezentScreenWarpConfig GetScreenWarp(string screenId)
+    {
+        PrezentNative.GetScreenWarp(_core, screenId, out var cfg);
+        return cfg;
+    }
+
+    public bool SetScreenWarp(PrezentScreenWarpConfig cfg) =>
+        PrezentNative.SetScreenWarp(_core, in cfg) == PrezentStatus.Ok;
+
+    public bool StartProgramRecording(string outputMp4Path, uint bitrateKbps = 8000, bool useHevc = false) =>
+        PrezentNative.StartProgramRecording(_core, outputMp4Path, bitrateKbps, useHevc) == PrezentStatus.Ok;
+
+    public void StopProgramRecording() => PrezentNative.StopProgramRecording(_core);
+
+    public bool SetRtmpStream(bool enabled, string rtmpUrl, uint bitrateKbps = 6000) =>
+        PrezentNative.SetRtmpStream(_core, enabled, rtmpUrl, bitrateKbps) == PrezentStatus.Ok;
+
+    public bool SetLiveCaptionsEnabled(bool enabled)
+    {
+        if (PrezentNative.SetLiveCaptionsEnabled(_core, enabled) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        return true;
+    }
+
+    public bool PushLiveCaption(string text, bool isFinal = true)
+    {
+        if (PrezentNative.PushLiveCaption(_core, text, isFinal) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        return true;
+    }
+
+    public bool SetLocale(string localeCode) => PrezentNative.SetLocale(_core, localeCode) == PrezentStatus.Ok;
+
+    public unsafe string TranslateUiKey(string key)
+    {
+        Span<byte> buf = stackalloc byte[128];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.TranslateUiKey(_core, key, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? key;
+        }
+        return key;
+    }
+
+    public bool LoadPlugin(string libraryPath) => PrezentNative.LoadPlugin(_core, libraryPath) == PrezentStatus.Ok;
+
+    public PrezentProductionStatus GetProductionStatus()
+    {
+        PrezentNative.GetProductionStatus(_core, out var st);
+        return st;
+    }
+
+    public void ToggleAudienceOutput()
+    {
+        if (_renderer == 0) return;
+        if (IsAudienceOutputOpen)
+        {
+            PrezentNative.RenderCloseAudienceOutput(_renderer);
+            IsAudienceOutputOpen = false;
+        }
+        else if (PrezentNative.RenderOpenAudienceOutput(_renderer, -1) == PrezentStatus.Ok)
+        {
+            IsAudienceOutputOpen = true;
+        }
+    }
+
+    public unsafe (string Reference, string Text)? LookupScripture(string bibleAbbrev, string query)
+    {
+        Span<byte> refBuf = stackalloc byte[128];
+        Span<byte> textBuf = stackalloc byte[2048];
+        fixed (byte* rPtr = refBuf)
+        fixed (byte* tPtr = textBuf)
+        {
+            if (PrezentNative.LookupScriptureText(_core, bibleAbbrev, query, rPtr, (nuint)refBuf.Length, tPtr, (nuint)textBuf.Length) == PrezentStatus.Ok)
+            {
+                return (
+                    Marshal.PtrToStringUTF8((nint)rPtr) ?? string.Empty,
+                    Marshal.PtrToStringUTF8((nint)tPtr) ?? string.Empty
+                );
+            }
+        }
+        return null;
+    }
+
+    public unsafe string? AddScriptureToSchedule(string bibleAbbrev, string query, int insertIndex = -1)
+    {
+        Span<byte> idBuf = stackalloc byte[64];
+        fixed (byte* idPtr = idBuf)
+        {
+            if (PrezentNative.AddScriptureToSchedule(_core, bibleAbbrev, query, insertIndex, idPtr, (nuint)idBuf.Length) == PrezentStatus.Ok)
+            {
+                var newId = Marshal.PtrToStringUTF8((nint)idPtr) ?? string.Empty;
+                RefreshSchedule();
+                SelectScheduleItem(newId);
+                return newId;
+            }
+        }
+        return null;
+    }
+
+    public void PresentGpuFrame()
+    {
+        if (_renderer != 0)
+        {
+            PrezentNative.RenderPresentFrame(_renderer);
+        }
+    }
+
+    private void RefreshAll()
+    {
+        WorkspaceMode = PrezentNative.GetWorkspaceMode(_core);
+        RefreshSchedule();
+        SearchLibrary("");
+        RefreshPhase3();
+        SyncSnapshot();
+        if (string.IsNullOrEmpty(SelectedItemId) && ScheduleItems.Count > 0)
+        {
+            SelectScheduleItem(ScheduleItems[0].ItemId);
+        }
+    }
+
+    private unsafe void RefreshSchedule()
+    {
+        ScheduleItems.Clear();
+        int count = PrezentNative.GetScheduleItemCount(_core);
+        Span<byte> idBuf = stackalloc byte[64];
+        Span<byte> titleBuf = stackalloc byte[256];
+        Span<byte> kindBuf = stackalloc byte[32];
+
+        fixed (byte* idPtr = idBuf)
+        fixed (byte* titlePtr = titleBuf)
+        fixed (byte* kindPtr = kindBuf)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                if (PrezentNative.GetScheduleItemSummary(
+                        _core, i,
+                        idPtr, (nuint)idBuf.Length,
+                        titlePtr, (nuint)titleBuf.Length,
+                        kindPtr, (nuint)kindBuf.Length) == PrezentStatus.Ok)
+                {
+                    ScheduleItems.Add(new ScheduleItemDto(
+                        Marshal.PtrToStringUTF8((nint)idPtr) ?? "",
+                        Marshal.PtrToStringUTF8((nint)titlePtr) ?? "",
+                        Marshal.PtrToStringUTF8((nint)kindPtr) ?? ""
+                    ));
+                }
+            }
+        }
+    }
+
+    private unsafe void ReloadSlides(string itemId, ObservableCollection<SlideDto> target)
+    {
+        target.Clear();
+        if (string.IsNullOrEmpty(itemId)) return;
+
+        int count = PrezentNative.GetItemSlideCount(_core, itemId);
+        Span<byte> labelBuf = stackalloc byte[64];
+        Span<byte> colorBuf = stackalloc byte[16];
+        Span<byte> textBuf = stackalloc byte[2048];
+
+        fixed (byte* labelPtr = labelBuf)
+        fixed (byte* colorPtr = colorBuf)
+        fixed (byte* textPtr = textBuf)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                if (PrezentNative.GetItemSlideSummary(
+                        _core, itemId, i,
+                        labelPtr, (nuint)labelBuf.Length,
+                        colorPtr, (nuint)colorBuf.Length,
+                        textPtr, (nuint)textBuf.Length) == PrezentStatus.Ok)
+                {
+                    target.Add(new SlideDto(
+                        itemId,
+                        i,
+                        Marshal.PtrToStringUTF8((nint)labelPtr) ?? "",
+                        Marshal.PtrToStringUTF8((nint)colorPtr) ?? "#4F46E5",
+                        Marshal.PtrToStringUTF8((nint)textPtr) ?? ""
+                    ));
+                }
+            }
+        }
+    }
+
+    private void SyncSnapshot()
+    {
+        if (PrezentNative.GetRenderSnapshot(_core, out var snap) == PrezentStatus.Ok)
+        {
+            LiveItemId = snap.GetLiveItemId();
+            LiveSlideIndex = snap.LiveSlideIndex;
+            LiveSlideText = snap.GetLiveSlideText();
+            LiveReference = snap.GetLiveReference();
+            ActiveMediaPath = snap.GetActiveMediaPath();
+            PreviewSlideText = snap.GetPreviewSlideText();
+            ReloadSlides(LiveItemId, LiveSlides);
+        }
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_renderer != 0) { PrezentNative.RenderDestroy(_renderer); _renderer = 0; }
+        if (_core != 0) { PrezentNative.EngineDestroy(_core); _core = 0; }
+    }
+}

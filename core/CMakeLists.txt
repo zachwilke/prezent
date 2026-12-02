@@ -1,0 +1,57 @@
+set(PREZENT_CORE_SOURCES
+    src/scripture/reference_parser.cpp
+    src/scripture/bible_importer.cpp
+    src/importers/common/rtf_parser.cpp
+    src/importers/common/protobuf_reader.cpp
+    src/importers/propresenter/propresenter_importer.cpp
+    src/importers/easyworship/easyworship_importer.cpp
+    src/importers/formats/ecosystem_importers.cpp
+    src/bundle/mini_zip.cpp
+    src/bundle/pztpkg.cpp
+    src/ecosystem/pco_sync.cpp
+    src/ecosystem/byok_bible.cpp
+    src/ecosystem/ccli_reporter.cpp
+    src/production/edge_blend.cpp
+    src/production/captions_i18n.cpp
+    src/plugins/plugin_host.cpp
+    src/layout/text_layout.cpp
+    src/network/stage_server.cpp
+    src/network/osc_dmx.cpp
+    src/broadcast/ndi_dynamic.cpp
+    src/db/database.cpp
+    src/show/show_engine.cpp
+    src/prezent_c_api.cpp
+)
+
+add_library(prezent_core SHARED ${PREZENT_CORE_SOURCES})
+add_library(prezent_core_static STATIC ${PREZENT_CORE_SOURCES})
+
+foreach(tgt IN ITEMS prezent_core prezent_core_static)
+    target_include_directories(${tgt}
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(${tgt} PRIVATE ${PREZENT_SQLITE_TARGET})
+    if(WIN32)
+        target_link_libraries(${tgt} PRIVATE ws2_32)
+    endif()
+    if(PREZENT_HAS_HARFBUZZ)
+        target_compile_definitions(${tgt} PRIVATE PREZENT_HAS_HARFBUZZ=1)
+        target_link_libraries(${tgt} PRIVATE ${PREZENT_TEXT_LIBS})
+    endif()
+    target_compile_definitions(${tgt} PRIVATE PREZENT_CORE_EXPORTS)
+    if(MSVC)
+        target_compile_options(${tgt} PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endforeach()
+
+set_target_properties(prezent_core PROPERTIES
+    OUTPUT_NAME "prezent_core"
+    VERSION ${PROJECT_VERSION}
+    SOVERSION 0
+)

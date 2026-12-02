@@ -1,0 +1,66 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace prezent::broadcast {
+
+struct BroadcastRuntimeStatus {
+    bool ndi_runtime_available = false;
+    bool ndi_sender_active = false;
+    std::string ndi_library_path;
+    std::string ndi_source_name;
+
+    bool decklink_runtime_available = false;
+    bool decklink_key_fill_enabled = false;
+    std::string decklink_library_path;
+};
+
+// Apache-2.0-safe runtime loader for Vizrt NDI (loads libndi.dylib / Processing.NDI.Lib.x64.dll via dlopen/LoadLibrary).
+class NdiDynamicBridge {
+public:
+    NdiDynamicBridge() = default;
+    ~NdiDynamicBridge();
+
+    NdiDynamicBridge(const NdiDynamicBridge&) = delete;
+    NdiDynamicBridge& operator=(const NdiDynamicBridge&) = delete;
+
+    bool probe();
+    bool start_sender(const std::string& source_name);
+    void stop_sender();
+    bool send_rgba_frame(const uint8_t* rgba, uint32_t width, uint32_t height, int32_t fps_n = 60, int32_t fps_d = 1);
+
+    bool is_runtime_available() const { return loaded_; }
+    bool is_sender_active() const { return sender_ != nullptr; }
+    const std::string& library_path() const { return library_path_; }
+    const std::string& source_name() const { return source_name_; }
+
+private:
+    void* dll_handle_ = nullptr;
+    const void* ndi_vtable_ = nullptr;
+    void* sender_ = nullptr;
+    bool loaded_ = false;
+    std::string library_path_;
+    std::string source_name_;
+};
+
+// Apache-2.0-safe runtime probe for Blackmagic Desktop Video / DeckLink SDI (with Hardware Key + Fill capability).
+class DeckLinkDynamicBridge {
+public:
+    DeckLinkDynamicBridge() = default;
+    ~DeckLinkDynamicBridge();
+
+    DeckLinkDynamicBridge(const DeckLinkDynamicBridge&) = delete;
+    DeckLinkDynamicBridge& operator=(const DeckLinkDynamicBridge&) = delete;
+
+    bool probe();
+    bool is_runtime_available() const { return loaded_; }
+    const std::string& library_path() const { return library_path_; }
+
+private:
+    void* dll_handle_ = nullptr;
+    bool loaded_ = false;
+    std::string library_path_;
+};
+
+} // namespace prezent::broadcast

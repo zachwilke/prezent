@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="cyanGrad" x1="160" y1="100" x2="290" y2="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="270" y1="150" x2="410" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="45%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="whiteRibbon" x1="100" y1="44" x2="310" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+    <linearGradient id="glassGrad" x1="312" y1="44" x2="424" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#67E8F9" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#FED7AA" stop-opacity="0.22"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Centered standalone Luminous Prism "P" mark (transparent canvas) -->
+  <g>
+    <!-- Cyan inner layer -->
+    <path d="M 164 114 L 314 114 L 314 170 L 220 170 L 220 398 L 164 444 Z" fill="url(#cyanGrad)"/>
+    <!-- Coral-amber right folded facet -->
+    <path d="M 412 138 L 412 278 L 310 348 L 224 348 L 280 300 L 354 246 L 354 170 Z" fill="url(#coralGrad)"/>
+    <!-- Crisp white outer frame -->
+    <polygon points="98,48 314,48 314,106 154,106" fill="url(#whiteRibbon)"/>
+    <polygon points="98,62 154,118 154,292 98,334" fill="url(#whiteRibbon)"/>
+    <!-- Ascending light beam + lower leg -->
+    <path d="M 98 350 L 336 172 L 336 232 L 154 368 L 154 414 L 98 460 Z" fill="url(#whiteRibbon)"/>
+    <!-- Translucent prism glass facet -->
+    <polygon points="314,48 412,138 412,278 314,344" fill="url(#glassGrad)"/>
+    <polyline points="314,48 412,138 412,278 314,344" stroke="#FFFFFF" stroke-opacity="0.58" stroke-width="2.5" stroke-linejoin="round"/>
+  </g>
+</svg>

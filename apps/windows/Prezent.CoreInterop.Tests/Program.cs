@@ -1,0 +1,172 @@
+using Prezent.CoreInterop;
+
+static void AssertTrue(bool condition, string message)
+{
+    if (!condition)
+    {
+        Console.Error.WriteLine($"[FAIL] {message}");
+        Environment.Exit(1);
+    }
+}
+
+AssertTrue(PrezentNative.AbiVersion() == 6, "ABI version must equal 6");
+AssertTrue(PrezentNative.VersionString().StartsWith("1.0.0"), "Version string must start with 1.0.0");
+
+var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
+AssertTrue(plain.Contains("Be Thou my Vision\nO Lord of my heart"), $"Unexpected RTF output: {plain}");
+
+using var vm = new EngineViewModel(":memory:", enableGpuRenderer: false);
+AssertTrue(vm.ScheduleItems.Count == 3, "Demo schedule should contain 3 items");
+AssertTrue(vm.HasDeterministicTextEngine, "HarfBuzz + FreeType deterministic text engine should be enabled");
+
+// Classic Mode -> Go Live -> Hot-switch to Studio
+vm.SetWorkspaceMode(PrezentWorkspaceMode.Classic);
+vm.SelectScheduleItem("item_amazing_grace");
+AssertTrue(vm.LiveSlideIndex == -1, "Preview selection in Classic mode must not disturb Live");
+vm.GoLiveFromPreview();
+AssertTrue(vm.LiveItemId == "item_amazing_grace" && vm.LiveSlideIndex == 0, "GoLive must commit Preview to Live");
+
+vm.SetWorkspaceMode(PrezentWorkspaceMode.Studio);
+AssertTrue(vm.LiveItemId == "item_amazing_grace" && vm.LiveSlideIndex == 0, "Hot-switch must keep Live untouched");
+
+// Phase 2: Multi-Screen Audience Looks + Props + Messages + Stage Display via C# P/Invoke!
+vm.SetActiveMediaBackground("/tmp/loop.mp4");
+AssertTrue(vm.SetPropActive("prop_countdown", true), "Activating prop_countdown must succeed");
+vm.FireMessage("Nursery Alert: #104", 30);
+vm.SetStageMessage("Repeat Chorus 2x");
+
+var mainSnap = vm.GetSnapshotForScreen("screen_main");
+var streamSnap = vm.GetSnapshotForScreen("screen_livestream");
+AssertTrue(mainSnap.ThemeStyle == PrezentThemeLayoutStyle.Fullscreen && !mainSnap.TransparentBackground,
+    "Main Sanctuary must use Fullscreen opaque theme");
+AssertTrue(mainSnap.GetActivePropsText() == "Service begins in 05:00",
+    $"Prop linked timer token must resolve, got: {mainSnap.GetActivePropsText()}");
+AssertTrue(mainSnap.GetActiveMessageText() == "Nursery Alert: #104",
+    "Active message text must propagate");
+AssertTrue(streamSnap.ThemeStyle == PrezentThemeLayoutStyle.LowerThird && streamSnap.TransparentBackground,
+    "Livestream screen must receive Lower-Third transparent alpha-key Look override");
+AssertTrue((streamSnap.ActiveLayersMask & (uint)PrezentLayerFlags.Media) == 0,
+    "Livestream Lower-Third Look must suppress background media layer");
+
+var stage = vm.GetStageSnapshot();
+AssertTrue(stage.GetCurrentSlideText().Contains("Amazing grace"), "Stage current slide must match Live");
+AssertTrue(stage.GetNextSlideText().Contains("grace that taught"), "Stage next slide must show Verse 2");
+AssertTrue(stage.GetStageMessage() == "Repeat Chorus 2x", "Stage message must match");
+AssertTrue(stage.GetPrimaryTimerText() == "05:00", "Stage primary timer must report 05:00");
+
+// Phase 3: Macros, Slide Actions, Multi-Channel Audio, Live Camera Input & OpenAPI 3.1 REST via C# P/Invoke!
+AssertTrue(vm.Macros.Count >= 4, "Default Sunday macros must be seeded");
+AssertTrue(vm.AudioBuses.Count == 3, "Default 3 audio buses (FOH, Stream, Stage) must be seeded");
+
+AssertTrue(vm.TriggerMacro("macro_sermon_mode"), "Triggering macro_sermon_mode must succeed");
+var sermonSnap = vm.GetSnapshotForScreen("screen_main");
+AssertTrue(sermonSnap.GetActiveLookId() == "look_sermon", "Sermon macro must switch Look to look_sermon");
+
+AssertTrue(vm.AttachMacroToSlide("item_amazing_grace", 1, "macro_worship_mode"), "Attaching macro to slide 1 must succeed");
+AssertTrue(vm.NextSlide(), "NextSlide must advance to slide 1");
+AssertTrue(vm.LiveSlideIndex == 1, "Live slide index must now be 1");
+AssertTrue(vm.GetSnapshotForScreen("screen_main").GetActiveLookId() == "look_worship",
+    "Advancing to slide 1 must auto-fire attached macro_worship_mode");
+
+var (httpCode, httpBody) = vm.DispatchHttpRequest("POST", "/v1/macro/macro_sermon_mode/trigger");
+AssertTrue(httpCode == 200 && httpBody.Contains("\"ok\":true"), $"OpenAPI macro trigger failed: {httpCode} {httpBody}");
+AssertTrue(vm.GetSnapshotForScreen("screen_main").GetActiveLookId() == "look_sermon",
+    "OpenAPI REST macro trigger must update active look");
+
+var (remoteCode, remoteHtml) = vm.DispatchHttpRequest("GET", "/remote");
+AssertTrue(remoteCode == 200 && remoteHtml.Contains("Prezent Remote"), "Wi-Fi Remote HTML5 page must render");
+
+var trackId = vm.AddAudioTrack("Walk-In Acoustic", "/tmp/walk_in.wav", "bus_stream", loopEnabled: true);
+AssertTrue(!string.IsNullOrEmpty(trackId) && vm.PlayAudioTrack(trackId!), "Adding & playing audio track must succeed");
+AssertTrue(vm.SetLiveVideoInputEnabled(true), "Enabling live video input Layer 2 must succeed");
+
+var bstatus = vm.GetBroadcastStatus();
+AssertTrue(bstatus.GetActiveAudioBusId() == "bus_stream" && bstatus.ActiveAudioChannelStart == 3,
+    "Stream audio bus must route to channel 3");
+AssertTrue(bstatus.LiveVideoInputEnabled == 1, "Live video input Layer 2 flag must be active");
+AssertTrue((vm.GetSnapshotForScreen("screen_main").ActiveLayersMask & (uint)PrezentLayerFlags.VideoInput) != 0,
+    "Main snapshot must include Layer 2 VideoInput bit");
+vm.StopAudio();
+
+// Phase 4: Ecosystem Formats, .pztpkg Bundles, CCLI Auto-Reporting, PCO Sync & BYOK Bible APIs via C# P/Invoke!
+var tmpDir = Path.Combine(Path.GetTempPath(), $"prezent_cs_p4_{Guid.NewGuid():N}");
+Directory.CreateDirectory(tmpDir);
+try
+{
+    // 1. ChordPro import
+    var choPath = Path.Combine(tmpDir, "holy.cho");
+    File.WriteAllText(choPath, "{title: Holy Forever}\n{artist: Chris Tomlin}\n{ccli: 7201044}\n{soc}\n[G]Jesus Your name is the [C]highest\n{eoc}\n");
+    var fmt = vm.ImportFormatFile(choPath);
+    AssertTrue(fmt.Ok == 1 && fmt.GetFormatDetected() == "ChordPro", $"ChordPro import failed: {fmt.GetMessage()}");
+    vm.FireSlideLive(fmt.GetFirstItemId(), 0);
+
+    // 2. CCLI Auto-Reporting + CSV export
+    vm.RefreshCcliUsage();
+    AssertTrue(vm.CcliUsage.Any(c => c.CcliNumber == "7201044" && c.SongTitle == "Holy Forever"),
+        "Firing imported song live must auto-record CCLI usage");
+    var csvPath = Path.Combine(tmpDir, "ccli.csv");
+    AssertTrue(vm.ExportCcliReport(csvPath, "csv") && File.ReadAllText(csvPath).Contains("7201044"),
+        "CCLI CSV report export must contain song CCLI number");
+
+    // 3. .pztpkg Bundle export + round-trip import into clean EngineViewModel
+    var pkgPath = Path.Combine(tmpDir, "Sunday.pztpkg");
+    var exp = vm.ExportPztpkg(pkgPath, includeMedia: false);
+    AssertTrue(exp.Ok == 1 && exp.ItemsCount == 3, $"ExportPztpkg failed: {exp.GetMessage()}");
+    using (var vm2 = new EngineViewModel(":memory:", enableGpuRenderer: false))
+    {
+        var imp = vm2.ImportPztpkg(pkgPath, Path.Combine(tmpDir, "media"));
+        AssertTrue(imp.Ok == 1 && imp.ItemsCount == 3, $"ImportPztpkg failed: {imp.GetMessage()}");
+    }
+
+    // 4. Planning Center OAuth2 PKCE URL + JSON:API Plan sync
+    var pcoUrl = vm.BuildPcoOAuthUrl("cid_win", "prezent://pco", "chal_123", "state_ok");
+    AssertTrue(pcoUrl.Contains("code_challenge_method=S256"), $"Unexpected PCO OAuth URL: {pcoUrl}");
+    var pcoJson = """{"data":[{"type":"Item","id":"1","attributes":{"title":"Gratitude","item_type":"song"},"relationships":{"song":{"data":{"type":"Song","id":"s1"}},"arrangement":{"data":{"type":"Arrangement","id":"a1"}}}}],"included":[{"type":"Song","id":"s1","attributes":{"title":"Gratitude","author":"Brandon Lake","ccli_number":7158417}},{"type":"Arrangement","id":"a1","attributes":{"lyrics":"So I throw up my hands and praise You again"}}]}""";
+    var pcoRes = vm.ImportPcoPlanJson(pcoJson);
+    AssertTrue(pcoRes.Ok == 1 && pcoRes.SongsImported == 1, $"PCO plan sync failed: {pcoRes.GetMessage()}");
+
+    // 5. BYOK Bible API URL + Crossway ESV JSON ingestion
+    var esvUrl = vm.BuildByokBibleUrl("esv", "", "John 3:16");
+    AssertTrue(esvUrl.Contains("api.esv.org/v3/passage/text"), $"Unexpected ESV URL: {esvUrl}");
+    var esvJson = """{"canonical":"John 3:16","passages":["[16] For God so loved the world, that he gave his only Son."]}""";
+    var esvRes = vm.IngestByokBibleJson("esv", "ESV", esvJson);
+    AssertTrue(esvRes.Ok == 1 && esvRes.VersesImported == 1, "BYOK ESV JSON ingestion must cache verse");
+    var esvLookup = vm.LookupScripture("ESV", "John 3:16");
+    AssertTrue(esvLookup.HasValue && esvLookup.Value.Text.Contains("gave his only Son"), "Cached BYOK ESV verse must resolve");
+}
+finally
+{
+    if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+}
+
+// FTS5 Scripture keyword search & Drag-and-Drop to Schedule
+var hits = vm.SearchScriptureKeyword("BSB", "shepherd");
+AssertTrue(hits.Count >= 1 && hits[0].Reference == "Psalms 23:1", "FTS5 Scripture search must find Psalm 23:1");
+var scrId = vm.AddScriptureToSchedule("BSB", "jn 3:16-17", insertIndex: 1);
+AssertTrue(!string.IsNullOrEmpty(scrId) && vm.ScheduleItems.Count >= 5, "Scripture schedule insert must succeed");
+
+// Phase 5: Edge Blending/Warping, Program Recording/RTMP, Live Captions, RTL/i18n & C ABI Plugin SDK via C# P/Invoke!
+var warp = vm.GetScreenWarp("screen_main");
+warp.BlendLeft = 0.15f;
+warp.BlendRight = 0.15f;
+warp.LedCropW = 0.5f;
+AssertTrue(vm.SetScreenWarp(warp), "Persisting screen warp/edge-blend must succeed");
+var warpRead = vm.GetScreenWarp("screen_main");
+AssertTrue(MathF.Abs(warpRead.BlendLeft - 0.15f) < 0.001f && MathF.Abs(warpRead.LedCropW - 0.5f) < 0.001f,
+    "Screen warp/LED crop must round-trip cleanly");
+
+AssertTrue(vm.StartProgramRecording("/tmp/prezent_cs_prog.mp4", 8000, useHevc: false), "Starting program recording must succeed");
+AssertTrue(vm.SetRtmpStream(true, "rtmp://live.example.org/app/stream"), "Enabling RTMP stream must succeed");
+AssertTrue(vm.SetLiveCaptionsEnabled(true), "Enabling live captions must succeed");
+AssertTrue(vm.PushLiveCaption("Grace and peace to you today.", isFinal: true), "Pushing live caption must succeed");
+
+AssertTrue(vm.SetLocale("es"), "Setting locale to Spanish must succeed");
+AssertTrue(vm.TranslateUiKey("go_live") == "En Vivo", $"Unexpected ES translation: {vm.TranslateUiKey("go_live")}");
+AssertTrue(vm.SetLocale("he"), "Setting locale to Hebrew must succeed");
+var prodStatus = vm.GetProductionStatus();
+AssertTrue(prodStatus.IsRecording == 1 && prodStatus.IsStreamingRtmp == 1 && prodStatus.LiveCaptionsEnabled == 1 && prodStatus.LocaleIsRtl == 1,
+    "Production status flags must match active recording, RTMP, captions, and Hebrew RTL");
+AssertTrue(prodStatus.GetActiveCaptionText().Contains("Grace and peace"), "Active caption text must propagate");
+vm.StopProgramRecording();
+
+Console.WriteLine("All Phase 5 (v1.0) C# Prezent.CoreInterop P/Invoke tests passed!");

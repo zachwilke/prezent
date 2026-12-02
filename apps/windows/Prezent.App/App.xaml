@@ -1,0 +1,23 @@
+<Application
+    x:Class="Prezent.App.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    RequestedTheme="Dark">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+            <!-- Luminous Prism Booth Dark Brushes -->
+            <SolidColorBrush x:Key="BoothCanvasBrush" Color="#0B0D12" />
+            <SolidColorBrush x:Key="BoothPanelBrush" Color="#121620" />
+            <SolidColorBrush x:Key="BoothElevatedBrush" Color="#1A202E" />
+            <SolidColorBrush x:Key="BoothBorderBrush" Color="#252C3D" />
+            <SolidColorBrush x:Key="PrismCyanBrush" Color="#22D3EE" />
+            <SolidColorBrush x:Key="PrismCoralBrush" Color="#FB923C" />
+            <SolidColorBrush x:Key="TallyLiveBrush" Color="#EF4444" />
+            <SolidColorBrush x:Key="TallyPreviewBrush" Color="#10B981" />
+            <SolidColorBrush x:Key="ScriptureAmberBrush" Color="#F59E0B" />
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

@@ -1,0 +1,8 @@
+add_library(prezent_sample_plugin SHARED hello_plugin.cpp)
+target_include_directories(prezent_sample_plugin PRIVATE ${CMAKE_SOURCE_DIR}/core/include)
+set_target_properties(prezent_sample_plugin PROPERTIES OUTPUT_NAME "prezent_sample_plugin")
+if(MSVC)
+    target_compile_options(prezent_sample_plugin PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(prezent_sample_plugin PRIVATE -Wall -Wextra -Wpedantic)
+endif()

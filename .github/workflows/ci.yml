@@ -1,0 +1,71 @@
+name: Prezent Cross-Platform CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos-arm64:
+    name: macOS (C++20 Core + Metal + Swift App + C# Interop)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install sqlite cmake pkg-config harfbuzz freetype
+
+      - name: Verify Brand Token Codegen
+        run: python3 assets/brand/generate_assets.py
+
+      - name: Configure & Build C++20 Core + Metal Engine
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Run prezent-core C++ Unit Tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Build Native macOS Swift App
+        run: swift build --package-path apps/macos -c release
+
+  windows-x64:
+    name: Windows (C++20 Core + D3D11/Win32 + C# WinUI 3 App)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install SQLite3, HarfBuzz & FreeType via vcpkg
+        shell: pwsh
+        run: |
+          vcpkg install sqlite3:x64-windows harfbuzz:x64-windows freetype:x64-windows
+
+      - name: Configure & Build C++20 Core + Direct3D 11 / Win32 Engine
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build --config Release --parallel
+
+      - name: Run prezent-core C++ Unit Tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\build\core\Release;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:PATH"
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Run C# P/Invoke Interop Verification Tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\build\core\Release;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:PATH"
+          dotnet run --project apps\windows\Prezent.CoreInterop.Tests\Prezent.CoreInterop.Tests.csproj -c Release
+
+      - name: Build Native Windows C# WinUI 3 App
+        shell: pwsh
+        run: |
+          dotnet build apps\windows\Prezent.App\Prezent.App.csproj -c Release -p:Platform=x64

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <!-- Single-color template mark (uses currentColor for macOS menu bar, Windows tray & monochrome lockups) -->
+  <g fill="currentColor">
+    <!-- Top bar & chamfered outer bowl -->
+    <path d="M 96 48 L 318 48 L 416 138 L 416 280 L 312 350 L 214 350 L 274 304 L 354 248 L 354 166 L 296 112 L 160 112 Z"/>
+    <!-- Left vertical upper stem -->
+    <polygon points="96,72 154,128 154,288 96,332"/>
+    <!-- Inner stepped counter accent -->
+    <polygon points="178,136 226,136 226,246 178,282"/>
+    <!-- Diagonal projection beam + lower stem -->
+    <path d="M 96 356 L 328 182 L 328 240 L 154 372 L 154 416 L 96 462 Z"/>
+    <!-- Inner stepped lower foot -->
+    <polygon points="178,378 226,342 226,404 178,440"/>
+  </g>
+</svg>

@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Deep obsidian squircle surface -->
+    <linearGradient id="bgGrad" x1="160" y1="80" x2="864" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A202E"/>
+      <stop offset="55%" stop-color="#121620"/>
+      <stop offset="100%" stop-color="#0B0E15"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="180" y1="80" x2="844" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#475569" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#252D3F" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#1E2534" stop-opacity="0.85"/>
+    </linearGradient>
+    <!-- Subtle ambient light bleed behind prism -->
+    <radialGradient id="ambientCyan" cx="460" cy="480" r="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ambientCoral" cx="640" cy="540" r="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FB923C" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Layered Prism Gradients -->
+    <linearGradient id="cyanGrad" x1="360" y1="260" x2="540" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="45%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="560" y1="360" x2="730" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="45%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="whiteRibbon" x1="270" y1="220" x2="560" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="beamGrad" x1="280" y1="730" x2="650" y2="410" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#E0F7FA"/>
+      <stop offset="100%" stop-color="#A5F3FC"/>
+    </linearGradient>
+    <linearGradient id="glassGrad" x1="570" y1="224" x2="740" y2="575" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.52"/>
+      <stop offset="50%" stop-color="#67E8F9" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FED7AA" stop-opacity="0.22"/>
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#020617" flood-opacity="0.58"/>
+    </filter>
+  </defs>
+
+  <!-- Apple-proportioned continuous rounded squircle container -->
+  <rect x="64" y="64" width="896" height="896" rx="206" fill="url(#bgGrad)"/>
+  <rect x="74" y="74" width="876" height="876" rx="196" stroke="url(#rimGrad)" stroke-width="5"/>
+  <rect x="92" y="92" width="840" height="840" rx="180" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="2"/>
+
+  <!-- Soft ambient stage glow -->
+  <circle cx="460" cy="480" r="310" fill="url(#ambientCyan)"/>
+  <circle cx="640" cy="540" r="250" fill="url(#ambientCoral)"/>
+
+  <!-- Luminous Prism "P" Emblem -->
+  <g filter="url(#softShadow)">
+    <!-- Layer 1: Recessed Cyan Depth Ribbon (inner counter + stepped lower leg) -->
+    <path d="M 380 318 L 598 318 L 598 398 L 460 398 L 460 726 L 380 792 Z" fill="url(#cyanGrad)"/>
+    <!-- Subtle inner cavity shadow for dimensional depth -->
+    <polygon points="460,398 598,398 598,468 460,552" fill="#0B1120" fill-opacity="0.45"/>
+
+    <!-- Layer 2: Warm Coral-Amber Folded Right Facet -->
+    <path d="M 738 352 L 738 552 L 592 652 L 466 652 L 548 584 L 656 508 L 656 398 Z" fill="url(#coralGrad)"/>
+    <!-- Crisp internal bevel highlight on coral plane -->
+    <polygon points="656,398 738,352 738,552 656,508" fill="#FFFFFF" fill-opacity="0.08"/>
+
+    <!-- Layer 3: Crisp Primary White Outer Stem & Top Header -->
+    <!-- Top beam -->
+    <polygon points="286,224 598,224 598,308 368,308" fill="url(#whiteRibbon)"/>
+    <!-- Upper outer stem -->
+    <polygon points="286,244 368,324 368,572 286,634" fill="url(#whiteRibbon)"/>
+
+    <!-- Layer 4: Diagonal Projection Beam slicing across into the lower stem & bowl -->
+    <path d="M 286 656 L 630 400 L 630 486 L 368 682 L 368 746 L 286 812 Z" fill="url(#beamGrad)"/>
+
+    <!-- Layer 5: Frosted Translucent Prism Glass Facet (overlapping right-upper junction) -->
+    <polygon points="598,224 738,352 738,552 598,648" fill="url(#glassGrad)"/>
+    <!-- Crisp refractive glass edge lines -->
+    <polyline points="598,224 738,352 738,552 598,648" stroke="#FFFFFF" stroke-opacity="0.52" stroke-width="3.5" stroke-linejoin="round"/>
+    <line x1="598" y1="224" x2="598" y2="648" stroke="#E0F2FE" stroke-opacity="0.42" stroke-width="2.5"/>
+  </g>
+</svg>

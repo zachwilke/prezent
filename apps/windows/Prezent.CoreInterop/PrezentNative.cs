@@ -1,0 +1,752 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+
+[assembly: DisableRuntimeMarshalling]
+
+namespace Prezent.CoreInterop;
+
+public enum PrezentStatus
+{
+    Ok = 0,
+    InvalidArg = 1,
+    DbError = 2,
+    NotFound = 3,
+    ParseError = 4,
+    IoError = 5
+}
+
+public enum PrezentWorkspaceMode
+{
+    Studio = 0,
+    Classic = 1
+}
+
+[Flags]
+public enum PrezentLayerFlags : uint
+{
+    None = 0,
+    ScreenColor = 1 << 0,
+    VideoInput = 1 << 1,
+    Media = 1 << 2,
+    Slide = 1 << 3,
+    Announcements = 1 << 4,
+    Props = 1 << 5,
+    Messages = 1 << 6,
+    Mask = 1 << 7,
+    All = 0xFF
+}
+
+public enum PrezentThemeLayoutStyle
+{
+    Fullscreen = 0,
+    LowerThird = 1,
+    Scripture = 2
+}
+
+public enum PrezentTimerKind
+{
+    Countdown = 0,
+    Elapsed = 1
+}
+
+public enum PrezentTimerState
+{
+    Stopped = 0,
+    Running = 1,
+    Paused = 2
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentScriptureRef
+{
+    public int BookNum;
+    public int Chapter;
+    public int VerseStart;
+    public int VerseEnd;
+    public fixed byte CanonicalName[64];
+    public string GetCanonicalName() { fixed (byte* p = CanonicalName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentScriptureSearchHit
+{
+    public fixed byte BibleAbbrev[16];
+    public int BookNum;
+    public int Chapter;
+    public int Verse;
+    public fixed byte Reference[96];
+    public fixed byte Text[512];
+
+    public string GetBibleAbbrev() { fixed (byte* p = BibleAbbrev) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetReference() { fixed (byte* p = Reference) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetText() { fixed (byte* p = Text) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentLibraryItemSummary
+{
+    public fixed byte ItemId[64];
+    public fixed byte LibraryName[64];
+    public fixed byte Kind[24];
+    public fixed byte Title[256];
+    public fixed byte Author[128];
+    public fixed byte CcliNumber[32];
+    public fixed byte SourceOrigin[32];
+
+    public string GetItemId() { fixed (byte* p = ItemId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLibraryName() { fixed (byte* p = LibraryName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetKind() { fixed (byte* p = Kind) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetTitle() { fixed (byte* p = Title) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetAuthor() { fixed (byte* p = Author) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCcliNumber() { fixed (byte* p = CcliNumber) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetSourceOrigin() { fixed (byte* p = SourceOrigin) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentScreenSummary
+{
+    public fixed byte Id[64];
+    public fixed byte Name[128];
+    public fixed byte Role[32];
+    public int DisplayIndex;
+    public uint Width;
+    public uint Height;
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetRole() { fixed (byte* p = Role) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentLookSummary
+{
+    public fixed byte Id[64];
+    public fixed byte Name[128];
+    public byte IsActive;
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentTimerSummary
+{
+    public fixed byte Id[64];
+    public fixed byte Name[128];
+    public PrezentTimerKind Kind;
+    public PrezentTimerState State;
+    public int DurationSeconds;
+    public int CurrentSeconds;
+    public byte IsOverrun;
+    public fixed byte FormattedTime[32];
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetFormattedTime() { fixed (byte* p = FormattedTime) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentPropSummary
+{
+    public fixed byte Id[64];
+    public fixed byte Name[128];
+    public fixed byte TextContent[256];
+    public fixed byte Position[32];
+    public byte IsActive;
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetTextContent() { fixed (byte* p = TextContent) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentMacroSummary
+{
+    public fixed byte Id[64];
+    public fixed byte Name[128];
+    public fixed byte Color[16];
+    public int ActionCount;
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetColor() { fixed (byte* p = Color) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentAudioBusSummary
+{
+    public fixed byte Id[64];
+    public fixed byte Name[128];
+    public int ChannelStart;
+    public int ChannelCount;
+    public float GainDb;
+    public byte Muted;
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentAudioTrackSummary
+{
+    public fixed byte Id[64];
+    public fixed byte PlaylistName[128];
+    public fixed byte Title[128];
+    public fixed byte FilePath[512];
+    public fixed byte BusId[64];
+    public int FadeMs;
+    public byte LoopEnabled;
+    public byte IsPlaying;
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetPlaylistName() { fixed (byte* p = PlaylistName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetTitle() { fixed (byte* p = Title) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetFilePath() { fixed (byte* p = FilePath) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetBusId() { fixed (byte* p = BusId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentBroadcastStatus
+{
+    public byte NdiRuntimeAvailable;
+    public byte NdiSenderActive;
+    public byte DeckLinkRuntimeAvailable;
+    public byte LiveVideoInputEnabled;
+    public fixed byte NdiSourceName[128];
+    public fixed byte ActiveAudioTrackPath[512];
+    public fixed byte ActiveAudioBusId[64];
+    public int ActiveAudioChannelStart;
+
+    public string GetNdiSourceName() { fixed (byte* p = NdiSourceName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetActiveAudioTrackPath() { fixed (byte* p = ActiveAudioTrackPath) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetActiveAudioBusId() { fixed (byte* p = ActiveAudioBusId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentStageSnapshot
+{
+    public fixed byte LayoutName[128];
+    public fixed byte CurrentSlideText[2048];
+    public fixed byte CurrentGroupLabel[64];
+    public fixed byte NextSlideText[2048];
+    public fixed byte NextGroupLabel[64];
+    public fixed byte SlideNotes[512];
+    public fixed byte StageMessage[512];
+    public fixed byte SystemClock[32];
+    public fixed byte PrimaryTimerText[32];
+    public byte TimerIsOverrun;
+    public byte StageServerRunning;
+    public ushort StageServerPort;
+
+    public string GetCurrentSlideText() { fixed (byte* p = CurrentSlideText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetNextSlideText() { fixed (byte* p = NextSlideText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetStageMessage() { fixed (byte* p = StageMessage) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetPrimaryTimerText() { fixed (byte* p = PrimaryTimerText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentMigrationScan
+{
+    public byte Found;
+    public int PresentationsCount;
+    public int LibrariesCount;
+    public int PlaylistsCount;
+    public int ThemesCount;
+    public int PropsCount;
+    public int StageLayoutsCount;
+    public int MediaCount;
+    public fixed byte SourceKind[32];
+    public fixed byte Summary[512];
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentMigrationResult
+{
+    public byte Ok;
+    public int ItemsImported;
+    public int SlidesImported;
+    public int ThemesImported;
+    public int PropsImported;
+    public int StageLayoutsImported;
+    public int WarningsCount;
+    public fixed byte SourceKind[32];
+    public fixed byte Message[512];
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentBibleImportResult
+{
+    public byte Ok;
+    public int VersesImported;
+    public fixed byte FormatDetected[32];
+    public fixed byte Abbreviation[32];
+    public fixed byte Message[256];
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentFormatImportResult
+{
+    public byte Ok;
+    public int ItemsImported;
+    public int SlidesImported;
+    public fixed byte FormatDetected[32];
+    public fixed byte FirstItemId[64];
+    public fixed byte Message[256];
+
+    public string GetFormatDetected() { fixed (byte* p = FormatDetected) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetFirstItemId() { fixed (byte* p = FirstItemId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentBundleResult
+{
+    public byte Ok;
+    public int ItemsCount;
+    public int SlidesCount;
+    public int MediaFilesCount;
+    public fixed byte Message[256];
+
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentCcliEntry
+{
+    public fixed byte SongTitle[256];
+    public fixed byte Author[128];
+    public fixed byte CcliNumber[32];
+    public fixed byte ServiceDate[16];
+    public int DisplayCount;
+
+    public string GetSongTitle() { fixed (byte* p = SongTitle) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetAuthor() { fixed (byte* p = Author) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCcliNumber() { fixed (byte* p = CcliNumber) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetServiceDate() { fixed (byte* p = ServiceDate) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentPcoSyncResult
+{
+    public byte Ok;
+    public int ItemsImported;
+    public int SongsImported;
+    public fixed byte PlanTitle[128];
+    public fixed byte Message[256];
+
+    public string GetPlanTitle() { fixed (byte* p = PlanTitle) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentScreenWarpConfig
+{
+    public fixed byte ScreenId[64];
+    public float TlX, TlY, TrX, TrY, BrX, BrY, BlX, BlY;
+    public float BlendLeft, BlendRight, BlendTop, BlendBottom;
+    public float BlendGamma, BlackLevelLift;
+    public float LedCropX, LedCropY, LedCropW, LedCropH;
+
+    public string GetScreenId() { fixed (byte* p = ScreenId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentProductionStatus
+{
+    public byte IsRecording;
+    public byte IsStreamingRtmp;
+    public byte LiveCaptionsEnabled;
+    public byte LocaleIsRtl;
+    public ulong RecordedFrames;
+    public uint VideoBitrateKbps;
+    public byte UseHevc;
+    public int LoadedPluginsCount;
+    public fixed byte ActiveLocale[16];
+    public fixed byte RecordingPath[512];
+    public fixed byte RtmpUrl[256];
+    public fixed byte ActiveCaptionText[512];
+
+    public string GetActiveLocale() { fixed (byte* p = ActiveLocale) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetRecordingPath() { fixed (byte* p = RecordingPath) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetActiveCaptionText() { fixed (byte* p = ActiveCaptionText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentPluginSummary
+{
+    public fixed byte Id[64];
+    public fixed byte Name[128];
+    public fixed byte Version[32];
+    public fixed byte Author[128];
+    public fixed byte Path[512];
+    public uint EventsReceived;
+
+    public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentRenderSnapshot
+{
+    public ulong FrameRevision;
+    public ulong MediaRevision;
+    public PrezentWorkspaceMode WorkspaceMode;
+    private byte _isBlackout;
+    private byte _isLogoActive;
+    public uint ActiveLayersMask;
+    public uint TransitionDurationMs;
+    public PrezentThemeLayoutStyle ThemeStyle;
+    private byte _transparentBackground;
+    private byte _maskEnabled;
+    public float BgR;
+    public float BgG;
+    public float BgB;
+    public float BgA;
+    public fixed byte ScreenId[64];
+    public fixed byte ActiveLookId[64];
+    public fixed byte ActiveMediaPath[512];
+    public fixed byte LiveItemId[64];
+    public int LiveSlideIndex;
+    public fixed byte LiveGroupLabel[64];
+    public fixed byte LiveSlideText[2048];
+    public fixed byte LiveReference[128];
+    public fixed byte AnnouncementText[1024];
+    public fixed byte ActivePropsText[512];
+    public fixed byte ActiveMessageText[512];
+    public fixed byte PreviewItemId[64];
+    public int PreviewSlideIndex;
+    public fixed byte PreviewSlideText[2048];
+
+    public bool IsBlackout => _isBlackout != 0;
+    public bool IsLogoActive => _isLogoActive != 0;
+    public bool TransparentBackground => _transparentBackground != 0;
+    public bool MaskEnabled => _maskEnabled != 0;
+    public string GetScreenId() { fixed (byte* p = ScreenId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetActiveLookId() { fixed (byte* p = ActiveLookId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetActiveMediaPath() { fixed (byte* p = ActiveMediaPath) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLiveItemId() { fixed (byte* p = LiveItemId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLiveSlideText() { fixed (byte* p = LiveSlideText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLiveReference() { fixed (byte* p = LiveReference) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetActivePropsText() { fixed (byte* p = ActivePropsText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetActiveMessageText() { fixed (byte* p = ActiveMessageText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetPreviewSlideText() { fixed (byte* p = PreviewSlideText) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+public static partial class PrezentNative
+{
+    private const string CoreLib = "prezent_core";
+    private const string EngineLib = "prezent_engine";
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_abi_version")]
+    public static partial uint AbiVersion();
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_version_string")]
+    public static partial nint VersionStringPtr();
+    public static string VersionString() => Marshal.PtrToStringUTF8(VersionStringPtr()) ?? "unknown";
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_engine_create", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial nint EngineCreate(string dbPath);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_engine_destroy")]
+    public static partial void EngineDestroy(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_workspace_mode")]
+    public static partial PrezentWorkspaceMode GetWorkspaceMode(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_workspace_mode")]
+    public static partial PrezentStatus SetWorkspaceMode(nint engine, PrezentWorkspaceMode mode);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_seed_demo_data")]
+    public static partial PrezentStatus SeedDemoData(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_schedule_item_count")]
+    public static partial int GetScheduleItemCount(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_schedule_item_summary")]
+    public static unsafe partial PrezentStatus GetScheduleItemSummary(
+        nint engine, int index, byte* outItemId, nuint itemIdCap, byte* outTitle, nuint titleCap, byte* outKind, nuint kindCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_add_item_to_schedule", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus AddItemToSchedule(nint engine, string itemId, int insertIndex);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_reorder_schedule_item")]
+    public static partial PrezentStatus ReorderScheduleItem(nint engine, int fromIndex, int toIndex);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_remove_schedule_item")]
+    public static partial PrezentStatus RemoveScheduleItem(nint engine, int index);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_search_library_items", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial int SearchLibraryItems(nint engine, string query, PrezentLibraryItemSummary* outItems, int maxItems);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_create_song_from_text", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus CreateSongFromText(nint engine, string title, string author, string rawLyrics, byte* outItemId, nuint outIdCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_item_slide_count", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int GetItemSlideCount(nint engine, string itemId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_item_slide_summary", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus GetItemSlideSummary(
+        nint engine, string itemId, int slideIndex, byte* outGroupLabel, nuint groupLabelCap, byte* outGroupColor, nuint groupColorCap, byte* outText, nuint textCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_select_preview", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SelectPreview(nint engine, string itemId, int slideIndex);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_go_live_from_preview")]
+    public static partial PrezentStatus GoLiveFromPreview(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_fire_slide_live", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus FireSlideLive(nint engine, string itemId, int slideIndex);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_active_media_background", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetActiveMediaBackground(nint engine, string mediaPath);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_announcement_text", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetAnnouncementText(nint engine, string text);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_mask_enabled")]
+    public static partial PrezentStatus SetMaskEnabled(nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_clear_layers")]
+    public static partial PrezentStatus ClearLayers(nint engine, uint layerMask);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_blackout")]
+    public static partial PrezentStatus SetBlackout(nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_logo")]
+    public static partial PrezentStatus SetLogo(nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+    // Phase 2: Looks, Screens, Timers, Props, Messages & Stage
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_screens")]
+    public static unsafe partial int ListScreens(nint engine, PrezentScreenSummary* outScreens, int maxScreens);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_looks")]
+    public static unsafe partial int ListLooks(nint engine, PrezentLookSummary* outLooks, int maxLooks);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_active_look", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetActiveLook(nint engine, string lookId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_active_preview_screen", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetActivePreviewScreen(nint engine, string screenId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_timers")]
+    public static unsafe partial int ListTimers(nint engine, PrezentTimerSummary* outTimers, int maxTimers);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_timer_control", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus TimerControl(nint engine, string timerId, PrezentTimerState state);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_props")]
+    public static unsafe partial int ListProps(nint engine, PrezentPropSummary* outProps, int maxProps);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_prop_active", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetPropActive(nint engine, string propId, [MarshalAs(UnmanagedType.I1)] bool active);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_fire_message", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus FireMessage(nint engine, string text, int autoClearSeconds);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_clear_message")]
+    public static partial PrezentStatus ClearMessage(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_stage_message", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetStageMessage(nint engine, string stageMessage);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_stage_snapshot")]
+    public static partial PrezentStatus GetStageSnapshot(nint engine, out PrezentStageSnapshot snapshot);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_start_stage_server")]
+    public static partial PrezentStatus StartStageServer(nint engine, ushort port, out ushort boundPort);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_stop_stage_server")]
+    public static partial PrezentStatus StopStageServer(nint engine);
+
+    // Phase 3: Slide Navigation, Macros, Slide Actions, Multi-Channel Audio, Broadcast I/O & OpenAPI REST
+    [LibraryImport(CoreLib, EntryPoint = "prezent_next_slide")]
+    public static partial PrezentStatus NextSlide(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_previous_slide")]
+    public static partial PrezentStatus PreviousSlide(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_macros")]
+    public static unsafe partial int ListMacros(nint engine, PrezentMacroSummary* outMacros, int maxMacros);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_trigger_macro", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus TriggerMacro(nint engine, string macroId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_attach_macro_to_slide", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus AttachMacroToSlide(nint engine, string itemId, int slideIndex, string macroId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_audio_buses")]
+    public static unsafe partial int ListAudioBuses(nint engine, PrezentAudioBusSummary* outBuses, int maxBuses);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_audio_tracks")]
+    public static unsafe partial int ListAudioTracks(nint engine, PrezentAudioTrackSummary* outTracks, int maxTracks);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_add_audio_track", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus AddAudioTrack(
+        nint engine, string title, string filePath, string busId,
+        [MarshalAs(UnmanagedType.I1)] bool loopEnabled, byte* outTrackId, nuint outCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_play_audio_track", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus PlayAudioTrack(nint engine, string trackId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_stop_audio")]
+    public static partial PrezentStatus StopAudio(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_broadcast_status")]
+    public static partial PrezentStatus GetBroadcastStatus(nint engine, out PrezentBroadcastStatus outStatus);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_ndi_enabled", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetNdiEnabled(nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled, string sourceName);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_live_video_input_enabled")]
+    public static partial PrezentStatus SetLiveVideoInputEnabled(nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_send_osc_int", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SendOscInt(string ipv4Host, ushort port, string address, int value);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_send_artnet_dmx_channel", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SendArtNetDmxChannel(string ipv4Host, ushort universe, ushort channel1Based, byte value);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_dispatch_http_request", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus DispatchHttpRequest(
+        nint engine, string method, string path, out int outHttpStatus, byte* outBody, nuint bodyCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_render_snapshot")]
+    public static partial PrezentStatus GetRenderSnapshot(nint engine, out PrezentRenderSnapshot snapshot);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_screen_render_snapshot", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus GetScreenRenderSnapshot(nint engine, string screenId, out PrezentRenderSnapshot snapshot);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_has_deterministic_text_engine")]
+    [return: MarshalAs(UnmanagedType.I1)]
+    public static partial bool HasDeterministicTextEngine(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_lookup_scripture_text", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus LookupScriptureText(nint engine, string bibleAbbrev, string query, byte* outRef, nuint refCap, byte* outText, nuint textCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_search_scripture_keyword", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial int SearchScriptureKeyword(nint engine, string bibleAbbrev, string keywordQuery, PrezentScriptureSearchHit* outHits, int maxHits);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_add_scripture_to_schedule", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus AddScriptureToSchedule(nint engine, string bibleAbbrev, string query, int insertIndex, byte* outNewItemId, nuint outIdCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_bible_file", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ImportBibleFile(nint engine, string path, string? abbrevOverride, string? nameOverride, out PrezentBibleImportResult result);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_propresenter_workspace", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ImportProPresenterWorkspace(nint engine, string rootDir, out PrezentMigrationResult result);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_easyworship_workspace", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ImportEasyWorshipWorkspace(nint engine, string rootDir, out PrezentMigrationResult result);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_rtf_to_plain_text")]
+    public static unsafe partial PrezentStatus RtfToPlainText(byte* rtfInput, nuint rtfLen, byte* outText, nuint outCap, out nuint outWritten);
+
+    // Phase 4: Ecosystem Formats, .pztpkg Bundles, CCLI Reporting, PCO Sync & BYOK Bible APIs
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_format_file", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ImportFormatFile(nint engine, string filePath, out PrezentFormatImportResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_export_pztpkg", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ExportPztpkg(
+        nint engine, string destPath, [MarshalAs(UnmanagedType.I1)] bool includeMedia, out PrezentBundleResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_pztpkg", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ImportPztpkg(
+        nint engine, string srcPath, string mediaExtractDir, out PrezentBundleResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_ccli_usage")]
+    public static unsafe partial int ListCcliUsage(nint engine, PrezentCcliEntry* outEntries, int maxEntries);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_export_ccli_report", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ExportCcliReport(nint engine, string destPath, string formatCsvOrJson);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_build_pco_oauth_url", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus BuildPcoOAuthUrl(
+        string clientId, string redirectUri, string codeChallenge, string state, byte* outUrl, nuint urlCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_import_pco_plan_json")]
+    public static unsafe partial PrezentStatus ImportPcoPlanJson(
+        nint engine, byte* pcoJson, nuint pcoJsonLen, out PrezentPcoSyncResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_build_byok_bible_url", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus BuildByokBibleUrl(
+        string provider, string bibleId, string referenceQuery, byte* outUrl, nuint urlCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_ingest_byok_bible_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus IngestByokBibleJson(
+        nint engine, string provider, string bibleAbbrev, byte* responseJson, nuint jsonLen, out PrezentBibleImportResult outResult);
+
+    // Phase 5: Edge Blending/Warping, Program Recording/RTMP, Live Captions, RTL/i18n & Native C ABI Plugin Host
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_screen_warp", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus GetScreenWarp(nint engine, string screenId, out PrezentScreenWarpConfig outConfig);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_screen_warp")]
+    public static partial PrezentStatus SetScreenWarp(nint engine, in PrezentScreenWarpConfig config);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_reset_screen_warp", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus ResetScreenWarp(nint engine, string screenId);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_start_program_recording", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus StartProgramRecording(
+        nint engine, string outputMp4Path, uint bitrateKbps, [MarshalAs(UnmanagedType.I1)] bool useHevc);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_stop_program_recording")]
+    public static partial PrezentStatus StopProgramRecording(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_rtmp_stream", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetRtmpStream(
+        nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled, string rtmpUrl, uint bitrateKbps);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_live_captions_enabled")]
+    public static partial PrezentStatus SetLiveCaptionsEnabled(nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_push_live_caption", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus PushLiveCaption(
+        nint engine, string captionText, [MarshalAs(UnmanagedType.I1)] bool isFinal);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_locale", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetLocale(nint engine, string localeCode);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_translate_ui_key", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus TranslateUiKey(nint engine, string key, byte* outText, nuint outCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_load_plugin", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus LoadPlugin(nint engine, string libraryPath);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_plugins")]
+    public static unsafe partial int ListPlugins(nint engine, PrezentPluginSummary* outPlugins, int maxPlugins);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_production_status")]
+    public static partial PrezentStatus GetProductionStatus(nint engine, out PrezentProductionStatus outStatus);
+
+    // Direct3D 11 / Win32 Decoupled Output Engine
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_create")]
+    public static partial nint RenderCreate(nint core);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_destroy")]
+    public static partial void RenderDestroy(nint renderer);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_open_audience_output")]
+    public static partial PrezentStatus RenderOpenAudienceOutput(nint renderer, int displayIndex);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_close_audience_output")]
+    public static partial PrezentStatus RenderCloseAudienceOutput(nint renderer);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_present_frame")]
+    public static partial PrezentStatus RenderPresentFrame(nint renderer);
+
+    public static unsafe string ConvertRtfToPlainText(string rtf)
+    {
+        var inputBytes = Encoding.UTF8.GetBytes(rtf);
+        var outBuf = new byte[Math.Max(256, inputBytes.Length * 2)];
+        fixed (byte* inPtr = inputBytes)
+        fixed (byte* outPtr = outBuf)
+        {
+            if (RtfToPlainText(inPtr, (nuint)inputBytes.Length, outPtr, (nuint)outBuf.Length, out var written) == PrezentStatus.Ok)
+            {
+                return Encoding.UTF8.GetString(outBuf, 0, (int)written);
+            }
+        }
+        return string.Empty;
+    }
+}
