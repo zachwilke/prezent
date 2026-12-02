@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define PREZENT_ABI_VERSION 8
+#define PREZENT_ABI_VERSION 9
 
 typedef struct PrezentEngine PrezentEngine;
 
@@ -330,6 +330,28 @@ typedef struct PrezentBibleTranslationSummary {
     uint8_t requires_api_key;
     int32_t cached_verse_count;
 } PrezentBibleTranslationSummary;
+
+typedef enum PrezentLyricFormatFlags {
+    PREZENT_LYRIC_FMT_NONE               = 0,
+    PREZENT_LYRIC_FMT_NORMALIZE_SECTIONS = 1 << 0,
+    PREZENT_LYRIC_FMT_STRIP_CHORDS       = 1 << 1,
+    PREZENT_LYRIC_FMT_STRIP_PUNCTUATION  = 1 << 2,
+    PREZENT_LYRIC_FMT_TITLE_CASE_LINES   = 1 << 3,
+    PREZENT_LYRIC_FMT_REFLOW_SLIDES      = 1 << 4,
+    PREZENT_LYRIC_FMT_CLEAN_ALL          = 0x1F
+} PrezentLyricFormatFlags;
+
+typedef struct PrezentExtractedWebLyrics {
+    uint8_t ok;
+    uint8_t blocked_by_captcha;
+    char title[256];
+    char author[128];
+    char ccli_number[32];
+    char copyright[256];
+    char source_host[128];
+    char extraction_method[48];
+    char message[256];
+} PrezentExtractedWebLyrics;
 
 typedef struct PrezentRenderSnapshot {
     uint64_t frame_revision;
@@ -732,6 +754,41 @@ PREZENT_API PrezentStatus prezent_ingest_scripture_paste(
     const char* raw_text,
     size_t raw_len,
     PrezentBibleImportResult* out_result);
+
+/* Web URL Lyric Extractor & Interactive Lyric Editor (ABI v9) */
+PREZENT_API PrezentStatus prezent_validate_public_url(
+    const char* raw_url,
+    char* out_normalized_url,
+    size_t out_cap);
+
+PREZENT_API PrezentStatus prezent_extract_lyrics_from_web_html(
+    const char* source_url,
+    const char* html_or_text,
+    size_t html_len,
+    PrezentExtractedWebLyrics* out_result,
+    char* out_lyrics,
+    size_t lyrics_cap);
+
+PREZENT_API PrezentStatus prezent_format_lyrics(
+    const char* raw_lyrics,
+    size_t raw_len,
+    uint32_t format_flags,
+    int32_t max_lines_per_slide,
+    char* out_formatted,
+    size_t out_cap);
+
+PREZENT_API PrezentStatus prezent_save_edited_song(
+    PrezentEngine* engine,
+    const char* title,
+    const char* author,
+    const char* copyright,
+    const char* ccli_number,
+    const char* source_origin,
+    const char* lyrics_text,
+    int32_t max_lines_per_slide,
+    bool add_to_schedule,
+    char* out_item_id,
+    size_t out_id_cap);
 
 #ifdef __cplusplus
 }

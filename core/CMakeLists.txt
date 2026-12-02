@@ -13,6 +13,7 @@ set(PREZENT_CORE_SOURCES
     src/ecosystem/ccli_reporter.cpp
     src/ecosystem/song_providers.cpp
     src/ecosystem/public_domain_hymnal.cpp
+    src/ecosystem/web_lyric_extractor.cpp
     src/production/edge_blend.cpp
     src/production/captions_i18n.cpp
     src/plugins/plugin_host.cpp

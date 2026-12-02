@@ -737,7 +737,7 @@ network::HttpResponse ShowEngine::dispatch_http_request(std::string_view method,
     if (path == "/v1/status") {
         const PrezentRenderSnapshot snap = render_snapshot();
         std::string json = "{";
-        json += "\"version\":\"1.2.0-bible-translations\",";
+        json += "\"version\":\"1.3.0-web-lyric-editor\",";
         json += "\"active_look_id\":\"" + StageServer::json_escape(snap.active_look_id) + "\",";
         json += "\"screen_id\":\"" + StageServer::json_escape(snap.screen_id) + "\",";
         json += "\"live_item_id\":\"" + StageServer::json_escape(snap.live_item_id) + "\",";
@@ -1099,6 +1099,22 @@ scripture::BibleImportReport ShowEngine::ingest_scripture_paste(
     std::string_view bible_abbrev, std::string_view reference_hint, std::string_view raw_text) {
     std::lock_guard<std::mutex> lock(mu_);
     return ecosystem::ingest_scripture_paste(db_, bible_abbrev, reference_hint, raw_text);
+}
+
+std::optional<std::string> ShowEngine::save_edited_song(
+    std::string_view title,
+    std::string_view author,
+    std::string_view copyright,
+    std::string_view ccli_number,
+    std::string_view source_origin,
+    std::string_view lyrics_text,
+    int32_t max_lines_per_slide,
+    bool add_to_schedule) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
+    return ecosystem::save_edited_song(
+        db_, state_.active_schedule_id, title, author, copyright, ccli_number,
+        source_origin, lyrics_text, max_lines_per_slide, add_to_schedule);
 }
 
 bool ShowEngine::has_deterministic_text_engine() const {

@@ -65,7 +65,7 @@ void fill_import(const prezent::importers::MigrationImportReport& src, PrezentMi
 extern "C" {
 
 uint32_t prezent_abi_version(void) { return PREZENT_ABI_VERSION; }
-const char* prezent_version_string(void) { return "1.2.0-bible-translations"; }
+const char* prezent_version_string(void) { return "1.3.0-web-lyric-editor"; }
 
 PrezentEngine* prezent_engine_create(const char* db_path) {
     auto engine = std::make_unique<PrezentEngine>();
@@ -933,6 +933,66 @@ PrezentStatus prezent_ingest_scripture_paste(
     write_cstr(out_result->message, sizeof(out_result->message),
                rep.ok ? ("Cached " + std::to_string(rep.verses_imported) + " verse(s) in " + rep.abbreviation + ".") : rep.error_message);
     return rep.ok ? PREZENT_OK : PREZENT_ERR_PARSE;
+}
+
+PrezentStatus prezent_validate_public_url(const char* raw_url, char* out_normalized_url, size_t out_cap) {
+    if (!raw_url || !out_normalized_url || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    auto norm = prezent::ecosystem::validate_public_lyric_url(raw_url);
+    if (!norm) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_normalized_url, out_cap, *norm);
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_extract_lyrics_from_web_html(
+    const char* source_url, const char* html_or_text, size_t html_len,
+    PrezentExtractedWebLyrics* out_result, char* out_lyrics, size_t lyrics_cap) {
+    if (!html_or_text || !out_result) return PREZENT_ERR_INVALID_ARG;
+    std::string lyrics;
+    *out_result = prezent::ecosystem::extract_lyrics_from_web_html(
+        source_url ? source_url : "",
+        std::string_view(html_or_text, html_len),
+        &lyrics);
+    if (out_lyrics && lyrics_cap > 0) {
+        write_cstr(out_lyrics, lyrics_cap, lyrics);
+    }
+    return out_result->ok ? PREZENT_OK : PREZENT_ERR_PARSE;
+}
+
+PrezentStatus prezent_format_lyrics(
+    const char* raw_lyrics, size_t raw_len, uint32_t format_flags, int32_t max_lines_per_slide,
+    char* out_formatted, size_t out_cap) {
+    if (!raw_lyrics || !out_formatted || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    const std::string formatted = prezent::ecosystem::format_lyrics_text(
+        std::string_view(raw_lyrics, raw_len), format_flags, max_lines_per_slide);
+    write_cstr(out_formatted, out_cap, formatted);
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_save_edited_song(
+    PrezentEngine* engine,
+    const char* title,
+    const char* author,
+    const char* copyright,
+    const char* ccli_number,
+    const char* source_origin,
+    const char* lyrics_text,
+    int32_t max_lines_per_slide,
+    bool add_to_schedule,
+    char* out_item_id,
+    size_t out_id_cap) {
+    if (!engine || !engine->impl || !lyrics_text) return PREZENT_ERR_INVALID_ARG;
+    auto id = engine->impl->save_edited_song(
+        title ? title : "",
+        author ? author : "",
+        copyright ? copyright : "",
+        ccli_number ? ccli_number : "",
+        source_origin ? source_origin : "web_editor",
+        lyrics_text,
+        max_lines_per_slide,
+        add_to_schedule);
+    if (!id) return PREZENT_ERR_PARSE;
+    write_cstr(out_item_id, out_id_cap, *id);
+    return PREZENT_OK;
 }
 
 } // extern "C"

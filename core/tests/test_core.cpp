@@ -535,7 +535,7 @@ void test_phase3_macros_slide_actions_audio_broadcast_rest_hap_osc_dmx() {
     char body[8192]{};
     EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/v1/status", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
-    EXPECT_EQ(std::string(body).find("1.2.0-bible-translations") != std::string::npos, true);
+    EXPECT_EQ(std::string(body).find("1.3.0-web-lyric-editor") != std::string::npos, true);
 
     EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/macro/macro_sermon_mode/trigger", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
@@ -872,6 +872,12 @@ void test_phase4_fuzz_and_soak_chaos_hardening() {
         (void)prezent::importers::parse_chordpro(as_str);
         (void)prezent::importers::parse_songselect(as_str);
         (void)prezent::importers::parse_freeshow_json(as_str);
+
+        PrezentExtractedWebLyrics fuzzed_web{};
+        char fuzzed_lyrics[512]{};
+        (void)prezent_extract_lyrics_from_web_html("https://example.org/song", as_str.data(), as_str.size(), &fuzzed_web, fuzzed_lyrics, sizeof(fuzzed_lyrics));
+        char fuzzed_fmt[512]{};
+        (void)prezent_format_lyrics(as_str.data(), as_str.size(), PREZENT_LYRIC_FMT_CLEAN_ALL, 4, fuzzed_fmt, sizeof(fuzzed_fmt));
     }
 
     // 2. Rapid Live Show Soak + Abrupt On-Disk WAL Crash-Recovery Test
@@ -1216,6 +1222,139 @@ void test_first_class_bible_translations_esv_niv_nlt_nasb() {
     prezent_engine_destroy(engine);
 }
 
+void test_web_url_lyric_extractor_and_lyric_editor() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Public URL Validator & SSRF / Scheme Guard
+    char norm[512]{};
+    EXPECT_EQ(prezent_validate_public_url("https://hymnary.org/text/be_thou_my_vision", norm, sizeof(norm)), PREZENT_OK);
+    EXPECT_EQ(std::string(norm), "https://hymnary.org/text/be_thou_my_vision");
+    EXPECT_EQ(prezent_validate_public_url("hymnary.org/text/amazing_grace", norm, sizeof(norm)), PREZENT_OK);
+    EXPECT_EQ(std::string(norm), "https://hymnary.org/text/amazing_grace");
+    EXPECT_EQ(prezent_validate_public_url("file:///etc/passwd", norm, sizeof(norm)), PREZENT_ERR_INVALID_ARG);
+    EXPECT_EQ(prezent_validate_public_url("javascript:alert(1)", norm, sizeof(norm)), PREZENT_ERR_INVALID_ARG);
+    EXPECT_EQ(prezent_validate_public_url("http://127.0.0.1:8080/local", norm, sizeof(norm)), PREZENT_ERR_INVALID_ARG);
+    EXPECT_EQ(prezent_validate_public_url("http://localhost/admin", norm, sizeof(norm)), PREZENT_ERR_INVALID_ARG);
+    EXPECT_EQ(prezent_validate_public_url("http://192.168.1.5/song", norm, sizeof(norm)), PREZENT_ERR_INVALID_ARG);
+
+    // 2. Strategy 1: Schema.org JSON-LD MusicComposition page
+    const std::string jsonld_html = R"HTML(
+      <!doctype html><html><head>
+        <title>Be Thou My Vision | Hymnary.org</title>
+        <script type="application/ld+json">
+          {"@type":"MusicComposition","name":"Be Thou My Vision","byArtist":{"@type":"Person","name":"Eleanor Hull"},
+           "lyrics":{"@type":"CreativeWork","text":"[Verse 1]\nBe Thou my vision, O Lord of my heart;\nNaught be all else to me, save that Thou art.\n\n[Verse 2]\nBe Thou my wisdom, and Thou my true word;\nI ever with Thee and Thou with me, Lord."}}
+        </script>
+      </head><body><nav><a href="/">Home</a></nav></body></html>
+    )HTML";
+    PrezentExtractedWebLyrics ex{};
+    char ex_lyrics[16384]{};
+    EXPECT_EQ(prezent_extract_lyrics_from_web_html("https://hymnary.org/text/be_thou_my_vision", jsonld_html.data(), jsonld_html.size(), &ex, ex_lyrics, sizeof(ex_lyrics)), PREZENT_OK);
+    EXPECT_EQ(ex.ok, 1);
+    EXPECT_EQ(ex.blocked_by_captcha, 0);
+    EXPECT_EQ(std::string(ex.title), "Be Thou My Vision");
+    EXPECT_EQ(std::string(ex.author), "Eleanor Hull");
+    EXPECT_EQ(std::string(ex.source_host), "hymnary.org");
+    EXPECT_TRUE(std::string(ex_lyrics).find("Verse 1\nBe Thou my vision") != std::string::npos);
+
+    // 3. Strategy 2: Multi-container Genius-style data-lyrics-container + Embed/noise stripping
+    const std::string genius_html = R"HTML(
+      <html><head><title>Phil Wickham - Living Hope | Genius Lyrics</title></head>
+      <body>
+        <nav><a href="/charts">Top Songs</a> <a href="/login">Sign In</a></nav>
+        <div data-lyrics-container="true">
+          [Verse 1: Phil Wickham]<br/>
+          How great the chasm that lay between us<br/>
+          How high the mountain I could not climb<br/>
+          In desperation I turned to heaven<br/>
+          And spoke Your name into the night
+        </div>
+        <div data-lyrics-container="true">
+          You might also like<br/>
+          [Chorus]<br/>
+          <span>Hallelujah, praise the One who set me free</span><br/>
+          Hallelujah, death has lost its grip on me42Embed
+        </div>
+        <footer>CCLI Song # 7106807 • © 2017 Phil Wickham Music</footer>
+      </body></html>
+    )HTML";
+    EXPECT_EQ(prezent_extract_lyrics_from_web_html("https://genius.com/Phil-wickham-living-hope-lyrics", genius_html.data(), genius_html.size(), &ex, ex_lyrics, sizeof(ex_lyrics)), PREZENT_OK);
+    EXPECT_EQ(ex.ok, 1);
+    EXPECT_EQ(std::string(ex.title), "Living Hope");
+    EXPECT_EQ(std::string(ex.author), "Phil Wickham");
+    EXPECT_EQ(std::string(ex.ccli_number), "7106807");
+    EXPECT_TRUE(std::string(ex_lyrics).find("Verse 1\nHow great the chasm that lay between us\nHow high the mountain") != std::string::npos);
+    EXPECT_TRUE(std::string(ex_lyrics).find("grip on me") != std::string::npos);
+    EXPECT_TRUE(std::string(ex_lyrics).find("42Embed") == std::string::npos);
+    EXPECT_TRUE(std::string(ex_lyrics).find("You might also like") == std::string::npos);
+
+    // 4. Strategy 4: Generic Lyric-Density Heuristic (no semantic class, strips nav/footer)
+    const std::string blog_html = R"HTML(
+      <html><head><title>Holy Forever - Chris Tomlin</title></head>
+      <body>
+        <header><nav><a href="/">Home</a><a href="/songs">Songs</a><a href="/about">About</a></nav></header>
+        <article>
+          <div>
+            A thousand generations falling down in worship<br>
+            To sing the song of ages to the Lamb<br>
+            And all who&#39;ve gone before us and all who will believe<br>
+            Will sing the song of ages to the Lamb<br><br>
+            Your name is the highest<br>
+            Your name is the greatest<br>
+            Your name stands above them all
+          </div>
+        </article>
+        <footer>Privacy Policy • Terms of Use • All Rights Reserved</footer>
+      </body></html>
+    )HTML";
+    EXPECT_EQ(prezent_extract_lyrics_from_web_html("https://worshipblog.example.org/holy-forever", blog_html.data(), blog_html.size(), &ex, ex_lyrics, sizeof(ex_lyrics)), PREZENT_OK);
+    EXPECT_EQ(ex.ok, 1);
+    EXPECT_TRUE(std::string(ex_lyrics).find("all who've gone before us") != std::string::npos);
+    EXPECT_TRUE(std::string(ex_lyrics).find("Privacy Policy") == std::string::npos);
+
+    // 5. Honest CAPTCHA / Cloudflare Bot-Wall Detection (never bypasses)
+    const std::string captcha_html = "<html><head><title>Just a moment...</title></head><body><div id=\"cf-browser-verification\">Checking your browser before accessing</div></body></html>";
+    EXPECT_EQ(prezent_extract_lyrics_from_web_html("https://protected.example.com/lyrics", captcha_html.data(), captcha_html.size(), &ex, ex_lyrics, sizeof(ex_lyrics)), PREZENT_ERR_PARSE);
+    EXPECT_EQ(ex.ok, 0);
+    EXPECT_EQ(ex.blocked_by_captcha, 1);
+
+    // 6. Lyric Editor Formatter (strip overhead chords + inline [G] chords, normalize sections, clean punctuation, capitalize, reflow to 2 lines/slide!)
+    const std::string messy_lyrics =
+        "[V1:]\n"
+        "G        D/F#        Em7       Cadd9\n"
+        "a mighty fortress is our God,\n"
+        "[G]a bulwark never [C]failing;\n"
+        "our helper He amid the flood,\n"
+        "of mortal ills prevailing!\n"
+        "CHORUS:\n"
+        "Am  F  C  G\n"
+        "lord Sabaoth His name?\n";
+    char formatted[4096]{};
+    EXPECT_EQ(prezent_format_lyrics(messy_lyrics.data(), messy_lyrics.size(), PREZENT_LYRIC_FMT_CLEAN_ALL, 2, formatted, sizeof(formatted)), PREZENT_OK);
+    const std::string fmt_s(formatted);
+    EXPECT_TRUE(fmt_s.find("Verse 1\nA mighty fortress is our God\nA bulwark never failing\n\nOur helper He amid the flood\nOf mortal ills prevailing!") != std::string::npos);
+    EXPECT_TRUE(fmt_s.find("Chorus\nLord Sabaoth His name?") != std::string::npos);
+    EXPECT_TRUE(fmt_s.find("Cadd9") == std::string::npos);
+    EXPECT_TRUE(fmt_s.find("[G]") == std::string::npos);
+
+    // 7. Save Edited Song to SQLite + Active Schedule with 2 lines/slide & verify CCLI auto-report
+    char new_id[64]{};
+    EXPECT_EQ(prezent_save_edited_song(
+        engine, "A Mighty Fortress", "Martin Luther", "Public Domain", "42964",
+        "hymnary.org", formatted, 2, true, new_id, sizeof(new_id)), PREZENT_OK);
+    EXPECT_TRUE(std::strlen(new_id) > 0);
+    EXPECT_EQ(prezent_get_item_slide_count(engine, new_id), 3); // 2 lines + 2 lines + 1 chorus line = 3 slides!
+
+    EXPECT_EQ(prezent_fire_slide_live(engine, new_id, 0), PREZENT_OK);
+    PrezentCcliEntry ccli[4]{};
+    EXPECT_EQ(prezent_list_ccli_usage(engine, ccli, 4), 1);
+    EXPECT_EQ(std::string(ccli[0].ccli_number), "42964");
+
+    prezent_engine_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -1232,11 +1371,12 @@ int main() {
     test_phase5_edge_blend_recording_captions_rtl_i18n_and_plugin_sdk();
     test_songselect_dropin_lrclib_hymnary_and_offline_hymnal();
     test_first_class_bible_translations_esv_niv_nlt_nasb();
+    test_web_url_lyric_extractor_and_lyric_editor();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";
         return 1;
     }
-    std::cout << "All Prezent v1.2 (ABI v8 + NLT/ESV/NIV/NASB Bible Translations) tests passed!\n";
+    std::cout << "All Prezent v1.3 (ABI v9 + Web URL Lyric Importer & Lyric Editor) tests passed!\n";
     return 0;
 }

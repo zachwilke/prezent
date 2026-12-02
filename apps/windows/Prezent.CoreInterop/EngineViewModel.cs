@@ -33,9 +33,21 @@ public sealed record MacroDto(string Id, string Name, string ColorHex, int Actio
 public sealed record AudioBusDto(string Id, string Name, int ChannelStart, int ChannelCount, float GainDb, bool Muted);
 public sealed record AudioTrackDto(string Id, string Title, string FilePath, string BusId, bool LoopEnabled, bool IsPlaying);
 public sealed record CcliUsageDto(string SongTitle, string Author, string CcliNumber, string ServiceDate, int DisplayCount);
+public sealed record WebLyricsDraftDto(
+    bool Ok,
+    bool BlockedByCaptcha,
+    string Title,
+    string Author,
+    string CcliNumber,
+    string Copyright,
+    string SourceHost,
+    string ExtractionMethod,
+    string Message,
+    string Lyrics);
 
 public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 {
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
     private nint _core;
     private nint _renderer;
     private bool _disposed;
@@ -705,6 +717,112 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             return added;
         }
         return 0;
+    }
+
+    // Web URL Lyric Extractor & Interactive Lyric Editor (ABI v9)
+    public unsafe string? ValidatePublicUrl(string rawUrl)
+    {
+        var buf = new byte[2048];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.ValidatePublicUrl(rawUrl, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p);
+        }
+        return null;
+    }
+
+    public unsafe WebLyricsDraftDto ExtractLyricsFromWebHtml(string sourceUrl, string htmlOrText)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(htmlOrText);
+        var lyricsBuf = new byte[32768];
+        fixed (byte* p = bytes)
+        fixed (byte* lp = lyricsBuf)
+        {
+            PrezentNative.ExtractLyricsFromWebHtml(sourceUrl, p, (nuint)bytes.Length, out var res, lp, (nuint)lyricsBuf.Length);
+            return new WebLyricsDraftDto(
+                res.Ok != 0,
+                res.BlockedByCaptcha != 0,
+                res.GetTitle(),
+                res.GetAuthor(),
+                res.GetCcliNumber(),
+                res.GetCopyright(),
+                res.GetSourceHost(),
+                res.GetExtractionMethod(),
+                res.GetMessage(),
+                Marshal.PtrToStringUTF8((nint)lp) ?? ""
+            );
+        }
+    }
+
+    public async Task<WebLyricsDraftDto> FetchLyricsFromUrlAsync(string rawUrl, CancellationToken ct = default)
+    {
+        var normalized = ValidatePublicUrl(rawUrl);
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
+                "Invalid or non-public URL. Enter a public http:// or https:// webpage.", "");
+        }
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, normalized);
+            req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8");
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Prezent/1.3");
+            using var resp = await SharedHttp.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var code = (int)resp.StatusCode;
+                return new WebLyricsDraftDto(false, code == 403 || code == 429, "", "", "", "", "", "",
+                    $"Website returned HTTP {code}. Open it in your browser, copy the lyrics, and paste them into the editor.", "");
+            }
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            return ExtractLyricsFromWebHtml(normalized, body);
+        }
+        catch (Exception ex)
+        {
+            return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
+                $"Could not fetch URL: {ex.Message}", "");
+        }
+    }
+
+    public unsafe string FormatLyrics(string rawLyrics, PrezentLyricFormatFlags flags, int maxLinesPerSlide = 4)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(rawLyrics);
+        var outBuf = new byte[Math.Max(16384, bytes.Length * 2 + 256)];
+        fixed (byte* inPtr = bytes)
+        fixed (byte* outPtr = outBuf)
+        {
+            if (PrezentNative.FormatLyrics(inPtr, (nuint)bytes.Length, (uint)flags, maxLinesPerSlide, outPtr, (nuint)outBuf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)outPtr) ?? rawLyrics;
+        }
+        return rawLyrics;
+    }
+
+    public unsafe string? SaveEditedSong(
+        string title,
+        string author,
+        string copyright,
+        string ccliNumber,
+        string sourceOrigin,
+        string lyricsText,
+        int maxLinesPerSlide = 4,
+        bool addToSchedule = true)
+    {
+        Span<byte> idBuf = stackalloc byte[64];
+        fixed (byte* p = idBuf)
+        {
+            if (PrezentNative.SaveEditedSong(
+                    _core, title, author, copyright, ccliNumber, sourceOrigin,
+                    lyricsText, maxLinesPerSlide, addToSchedule, p, (nuint)idBuf.Length) == PrezentStatus.Ok)
+            {
+                var newId = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                SearchLibrary("");
+                if (addToSchedule) RefreshSchedule();
+                if (!string.IsNullOrEmpty(newId)) SelectScheduleItem(newId);
+                return newId;
+            }
+        }
+        return null;
     }
 
     public void ToggleAudienceOutput()

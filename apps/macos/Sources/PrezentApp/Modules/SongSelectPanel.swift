@@ -282,6 +282,18 @@ public struct SongSelectPanel: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(hit.isPublicDomain ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                             Spacer()
+                            Button("Edit in Lyric Editor") {
+                                dismiss()
+                                store.openLyricEditor(
+                                    title: hit.title,
+                                    author: hit.author,
+                                    ccli: ccliManualInput.isEmpty ? hit.ccliNumber : ccliManualInput,
+                                    copyright: hit.copyright,
+                                    sourceOrigin: hit.provider,
+                                    lyrics: hit.previewLyrics
+                                )
+                            }
+                            .buttonStyle(.bordered)
                             Button("Import to Library") {
                                 store.importOnlineSongHit(hit, ccliOverride: ccliManualInput, addToSchedule: false)
                             }

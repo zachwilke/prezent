@@ -8,6 +8,7 @@
 #include "ecosystem/pco_sync.hpp"
 #include "ecosystem/public_domain_hymnal.hpp"
 #include "ecosystem/song_providers.hpp"
+#include "ecosystem/web_lyric_extractor.hpp"
 #include "importers/formats/ecosystem_importers.hpp"
 #include "importers/propresenter/propresenter_importer.hpp"
 #include "layout/text_layout.hpp"
@@ -169,6 +170,17 @@ public:
     std::vector<PrezentBibleTranslationSummary> list_bible_translations() const;
     scripture::BibleImportReport ingest_scripture_paste(
         std::string_view bible_abbrev, std::string_view reference_hint, std::string_view raw_text);
+
+    // Web URL Lyric Extractor & Interactive Lyric Editor
+    std::optional<std::string> save_edited_song(
+        std::string_view title,
+        std::string_view author,
+        std::string_view copyright,
+        std::string_view ccli_number,
+        std::string_view source_origin,
+        std::string_view lyrics_text,
+        int32_t max_lines_per_slide,
+        bool add_to_schedule);
 
     bool has_deterministic_text_engine() const;
     layout::RenderedBitmap render_slide_bitmap(std::string_view main_text, std::string_view reference_footer, uint32_t width, uint32_t height);

@@ -9,8 +9,8 @@ static void AssertTrue(bool condition, string message)
     }
 }
 
-AssertTrue(PrezentNative.AbiVersion() == 8, "ABI version must equal 8");
-AssertTrue(PrezentNative.VersionString().StartsWith("1.2.0"), "Version string must start with 1.2.0");
+AssertTrue(PrezentNative.AbiVersion() == 9, "ABI version must equal 9");
+AssertTrue(PrezentNative.VersionString().StartsWith("1.3.0"), "Version string must start with 1.3.0");
 
 var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
 AssertTrue(plain.Contains("Be Thou my Vision\nO Lord of my heart"), $"Unexpected RTF output: {plain}");
@@ -214,4 +214,38 @@ AssertTrue(!string.IsNullOrEmpty(nasbScheduleId), "Adding pasted NASB passage to
 AssertTrue(vm.BibleTranslations.First(b => b.Abbreviation == "NLT").CachedVerseCount == 1, "NLT cached verse count must update live");
 AssertTrue(vm.BibleTranslations.First(b => b.Abbreviation == "NASB").CachedVerseCount == 1, "NASB cached verse count must update live");
 
-Console.WriteLine("All Prezent v1.2 (ABI v8 + NLT/ESV/NIV/NASB Bible Translations) C# Prezent.CoreInterop P/Invoke tests passed!");
+// Web URL Lyric Importer & Interactive Lyric Editor via C# P/Invoke (ABI v9)!
+AssertTrue(vm.ValidatePublicUrl("hymnary.org/text/be_thou_my_vision") == "https://hymnary.org/text/be_thou_my_vision", "Public URL normalizer must prepend https://");
+AssertTrue(vm.ValidatePublicUrl("file:///etc/passwd") is null, "Non-HTTP schemes must be rejected");
+AssertTrue(vm.ValidatePublicUrl("http://127.0.0.1/internal") is null, "Loopback URLs must be rejected");
+
+var sampleWebHtml = """
+    <html><head><title>Elevation Worship - Praise | Genius Lyrics</title></head>
+    <body>
+      <div data-lyrics-container="true">
+        [Verse 1]<br/>
+        G   D   Em   C<br/>
+        let everything that has breath,<br/>
+        [G]praise the [C]Lord!<br/>
+        [Chorus]<br/>
+        I&#39;ll praise in the valley, praise on the mountain99Embed
+      </div>
+    </body></html>
+    """;
+var draft = vm.ExtractLyricsFromWebHtml("https://genius.com/Elevation-worship-praise-lyrics", sampleWebHtml);
+AssertTrue(draft.Ok && draft.Title == "Praise" && draft.Author == "Elevation Worship",
+    $"Web lyric extraction failed: {draft.Message} ({draft.Title} / {draft.Author})");
+AssertTrue(draft.Lyrics.Contains("I'll praise in the valley") && !draft.Lyrics.Contains("99Embed"),
+    "Extracted lyrics must decode entities and strip Embed suffix");
+
+var cleaned = vm.FormatLyrics(draft.Lyrics, PrezentLyricFormatFlags.CleanAll, maxLinesPerSlide: 2);
+AssertTrue(cleaned.Contains("Let everything that has breath\nPraise the Lord!") && !cleaned.Contains("[G]") && !cleaned.Contains("Em"),
+    $"Lyric improvement formatter failed: {cleaned}");
+
+var savedSongId = vm.SaveEditedSong(draft.Title, draft.Author, "© 2023 Elevation Worship", "7213077", draft.SourceHost, cleaned, maxLinesPerSlide: 2, addToSchedule: true);
+AssertTrue(!string.IsNullOrEmpty(savedSongId), "Saving edited song to library & schedule must succeed");
+
+var captchaDraft = vm.ExtractLyricsFromWebHtml("https://protected.example.org/song", "<html><title>Just a moment...</title><body><div class=\"cf-turnstile\">Verify you are human</div></body></html>");
+AssertTrue(!captchaDraft.Ok && captchaDraft.BlockedByCaptcha, "CAPTCHA page must be flagged honestly without bypass");
+
+Console.WriteLine("All Prezent v1.3 (ABI v9 + Web URL Lyric Importer & Lyric Editor) C# Prezent.CoreInterop P/Invoke tests passed!");

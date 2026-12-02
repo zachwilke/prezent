@@ -38,6 +38,11 @@ struct PrezentMacApp: App {
 
                     Spacer()
 
+                    Button("URL / Lyric Editor") {
+                        store.openLyricEditor()
+                    }
+                    .buttonStyle(.bordered)
+
                     Button("SongSelect / Online Songs") {
                         store.showSongSelect = true
                     }
@@ -72,6 +77,9 @@ struct PrezentMacApp: App {
             }
             .sheet(isPresented: $store.showSongSelect) {
                 SongSelectPanel(store: store)
+            }
+            .sheet(isPresented: $store.showLyricEditor) {
+                LyricEditorView(store: store)
             }
         }
         .windowStyle(.titleBar)

@@ -209,6 +209,19 @@ public struct SmartPastePreviewModel: Equatable {
     public let estimatedSlides: Int
 }
 
+public struct ExtractedWebLyricsModel: Equatable {
+    public let ok: Bool
+    public let blockedByCaptcha: Bool
+    public let title: String
+    public let author: String
+    public let ccliNumber: String
+    public let copyright: String
+    public let sourceHost: String
+    public let extractionMethod: String
+    public let message: String
+    public let lyrics: String
+}
+
 @MainActor
 public final class EngineStore: ObservableObject {
     private var core: OpaquePointer?
@@ -261,8 +274,22 @@ public final class EngineStore: ObservableObject {
 
     @Published public var showOnboarding: Bool = false
     @Published public var showSongSelect: Bool = false
+    @Published public var showLyricEditor: Bool = false
     @Published public var migrationScan: MigrationScanModel?
     @Published public var migrationStatusMessage: String = ""
+
+    // Web URL Lyric Importer & Interactive Lyric Editor state
+    @Published public var editorUrlInput: String = ""
+    @Published public var editorTitle: String = ""
+    @Published public var editorAuthor: String = ""
+    @Published public var editorCcliNumber: String = ""
+    @Published public var editorCopyright: String = ""
+    @Published public var editorSourceOrigin: String = "web_editor"
+    @Published public var editorLyrics: String = ""
+    @Published public var editorMaxLinesPerSlide: Int = 4
+    @Published public var editorStatusMessage: String = ""
+    @Published public var editorBlockedByCaptcha: Bool = false
+    @Published public var editorFetchingUrl: Bool = false
 
     // SongSelect Drop-In & Online Lyrics state
     @Published public var onlineSongHits: [OnlineSongHitModel] = []
@@ -1066,6 +1093,175 @@ public final class EngineStore: ObservableObject {
                 ? "Loaded \(added) Public Domain hymns into offline FTS5 library."
                 : "Offline Public Domain Hymnal is already loaded."
         }
+    }
+
+    // Web URL Lyric Importer & Interactive Lyric Editor (ABI v9)
+    public func openLyricEditor(
+        url: String = "",
+        title: String = "",
+        author: String = "",
+        ccli: String = "",
+        copyright: String = "",
+        sourceOrigin: String = "web_editor",
+        lyrics: String = ""
+    ) {
+        editorUrlInput = url
+        editorTitle = title
+        editorAuthor = author
+        editorCcliNumber = ccli
+        editorCopyright = copyright
+        editorSourceOrigin = sourceOrigin
+        editorLyrics = lyrics
+        editorStatusMessage = lyrics.isEmpty
+            ? "Paste a public website URL containing song lyrics, or type/paste lyrics directly to edit."
+            : "Loaded '\(title.isEmpty ? "Song" : title)' into Lyric Editor."
+        editorBlockedByCaptcha = false
+        showLyricEditor = true
+    }
+
+    public func openExistingSongInLyricEditor(itemId: String) {
+        let slides = fetchSlides(for: itemId)
+        let meta = libraryItems.first { $0.id == itemId }
+        var lines: [String] = []
+        var lastLabel = ""
+        for sl in slides {
+            if !sl.groupLabel.isEmpty && sl.groupLabel != lastLabel && !sl.groupLabel.hasSuffix("(cont.)") {
+                lines.append(sl.groupLabel)
+                lastLabel = sl.groupLabel
+            }
+            lines.append(sl.text)
+            lines.append("")
+        }
+        openLyricEditor(
+            title: meta?.title ?? "Edited Song",
+            author: meta?.author ?? "",
+            ccli: meta?.ccliNumber ?? "",
+            sourceOrigin: meta?.sourceOrigin ?? "web_editor",
+            lyrics: lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    public func extractLyricsFromHtml(url: String, htmlOrText: String) -> ExtractedWebLyricsModel {
+        var res = PrezentExtractedWebLyrics()
+        var lyricsBuf = [CChar](repeating: 0, count: 32768)
+        _ = htmlOrText.withCString { cHtml in
+            prezent_extract_lyrics_from_web_html(url, cHtml, htmlOrText.utf8.count, &res, &lyricsBuf, lyricsBuf.count)
+        }
+        return ExtractedWebLyricsModel(
+            ok: res.ok != 0,
+            blockedByCaptcha: res.blocked_by_captcha != 0,
+            title: cTupleToString(res.title, capacity: 256),
+            author: cTupleToString(res.author, capacity: 128),
+            ccliNumber: cTupleToString(res.ccli_number, capacity: 32),
+            copyright: cTupleToString(res.copyright, capacity: 256),
+            sourceHost: cTupleToString(res.source_host, capacity: 128),
+            extractionMethod: cTupleToString(res.extraction_method, capacity: 48),
+            message: cTupleToString(res.message, capacity: 256),
+            lyrics: String(cString: lyricsBuf)
+        )
+    }
+
+    public func fetchLyricsFromUrl(_ rawUrl: String) {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            editorStatusMessage = "Enter a public http:// or https:// website URL."
+            return
+        }
+        var normBuf = [CChar](repeating: 0, count: 2048)
+        guard prezent_validate_public_url(trimmed, &normBuf, normBuf.count) == PREZENT_OK,
+              let url = URL(string: String(cString: normBuf)) else {
+            editorStatusMessage = "Invalid or non-public URL. Enter a public http:// or https:// webpage."
+            return
+        }
+
+        editorUrlInput = url.absoluteString
+        editorFetchingUrl = true
+        editorBlockedByCaptcha = false
+        editorStatusMessage = "Fetching \(url.host ?? url.absoluteString)…"
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Prezent/1.3", forHTTPHeaderField: "User-Agent")
+
+        Task {
+            defer { editorFetchingUrl = false }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: req)
+                if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                    editorBlockedByCaptcha = (http.statusCode == 403 || http.statusCode == 429)
+                    editorStatusMessage = "Website returned HTTP \(http.statusCode). If it blocks direct fetching, open the page in your browser, copy the lyrics, and paste them below."
+                    return
+                }
+                let rawBody = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1)
+                    ?? ""
+                let extracted = extractLyricsFromHtml(url: url.absoluteString, htmlOrText: rawBody)
+                editorBlockedByCaptcha = extracted.blockedByCaptcha
+                editorStatusMessage = extracted.message
+                if extracted.ok {
+                    editorTitle = extracted.title
+                    editorAuthor = extracted.author
+                    editorCcliNumber = extracted.ccliNumber
+                    editorCopyright = extracted.copyright
+                    editorSourceOrigin = extracted.sourceHost.isEmpty ? "web_url" : extracted.sourceHost
+                    editorLyrics = extracted.lyrics
+                    statusBanner = extracted.message
+                }
+            } catch {
+                editorStatusMessage = "Could not fetch URL: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func applyLyricFormatting(flags: UInt32) {
+        let raw = editorLyrics
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        var outBuf = [CChar](repeating: 0, count: 16384)
+        let rc = raw.withCString { cstr in
+            prezent_format_lyrics(cstr, raw.utf8.count, flags, Int32(editorMaxLinesPerSlide), &outBuf, outBuf.count)
+        }
+        if rc == PREZENT_OK {
+            editorLyrics = String(cString: outBuf)
+            editorStatusMessage = "Formatted lyrics for projection (\(editorMaxLinesPerSlide) lines/slide)."
+        }
+    }
+
+    @discardableResult
+    public func saveEditedSong(addToSchedule: Bool) -> Bool {
+        guard let core else { return false }
+        let trimmedLyrics = editorLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLyrics.isEmpty else {
+            editorStatusMessage = "Add or fetch some lyrics before saving."
+            return false
+        }
+        let title = editorTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Song" : editorTitle
+        var idBuf = [CChar](repeating: 0, count: 64)
+        let rc = prezent_save_edited_song(
+            core,
+            title,
+            editorAuthor,
+            editorCopyright,
+            editorCcliNumber,
+            editorSourceOrigin,
+            trimmedLyrics,
+            Int32(editorMaxLinesPerSlide),
+            addToSchedule,
+            &idBuf,
+            idBuf.count
+        )
+        if rc == PREZENT_OK {
+            let newId = String(cString: idBuf)
+            refreshLibrary()
+            if addToSchedule { refreshSchedule() }
+            if !newId.isEmpty { selectScheduleItem(newId) }
+            statusBanner = "Saved '\(title)' to Library\(addToSchedule ? " & \(workspaceMode.scheduleLabel)" : "")."
+            editorStatusMessage = statusBanner
+            return true
+        }
+        editorStatusMessage = "Failed to save song — make sure lyrics contain at least one slide."
+        return false
     }
 
     private func copyStringToTuple<T>(_ value: String, into tuple: inout T, capacity: Int) {

@@ -444,6 +444,40 @@ public unsafe struct PrezentBibleTranslationSummary
     public string GetCopyrightNotice() { fixed (byte* p = CopyrightNotice) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
+[Flags]
+public enum PrezentLyricFormatFlags : uint
+{
+    None              = 0,
+    NormalizeSections = 1u << 0,
+    StripChords       = 1u << 1,
+    StripPunctuation  = 1u << 2,
+    TitleCaseLines    = 1u << 3,
+    ReflowSlides      = 1u << 4,
+    CleanAll          = 0x1Fu
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentExtractedWebLyrics
+{
+    public byte Ok;
+    public byte BlockedByCaptcha;
+    public fixed byte Title[256];
+    public fixed byte Author[128];
+    public fixed byte CcliNumber[32];
+    public fixed byte Copyright[256];
+    public fixed byte SourceHost[128];
+    public fixed byte ExtractionMethod[48];
+    public fixed byte Message[256];
+
+    public string GetTitle() { fixed (byte* p = Title) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetAuthor() { fixed (byte* p = Author) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCcliNumber() { fixed (byte* p = CcliNumber) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCopyright() { fixed (byte* p = Copyright) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetSourceHost() { fixed (byte* p = SourceHost) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetExtractionMethod() { fixed (byte* p = ExtractionMethod) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PrezentRenderSnapshot
 {
@@ -807,6 +841,32 @@ public static partial class PrezentNative
     [LibraryImport(CoreLib, EntryPoint = "prezent_ingest_scripture_paste", StringMarshalling = StringMarshalling.Utf8)]
     public static unsafe partial PrezentStatus IngestScripturePaste(
         nint engine, string bibleAbbrev, string referenceHint, byte* rawText, nuint rawLen, out PrezentBibleImportResult outResult);
+
+    // Web URL Lyric Extractor & Interactive Lyric Editor (ABI v9)
+    [LibraryImport(CoreLib, EntryPoint = "prezent_validate_public_url", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus ValidatePublicUrl(string rawUrl, byte* outNormalizedUrl, nuint outCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_extract_lyrics_from_web_html", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus ExtractLyricsFromWebHtml(
+        string sourceUrl, byte* htmlOrText, nuint htmlLen, out PrezentExtractedWebLyrics outResult, byte* outLyrics, nuint lyricsCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_format_lyrics")]
+    public static unsafe partial PrezentStatus FormatLyrics(
+        byte* rawLyrics, nuint rawLen, uint formatFlags, int maxLinesPerSlide, byte* outFormatted, nuint outCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_save_edited_song", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus SaveEditedSong(
+        nint engine,
+        string title,
+        string author,
+        string copyright,
+        string ccliNumber,
+        string sourceOrigin,
+        string lyricsText,
+        int maxLinesPerSlide,
+        [MarshalAs(UnmanagedType.I1)] bool addToSchedule,
+        byte* outItemId,
+        nuint outIdCap);
 
     // Direct3D 11 / Win32 Decoupled Output Engine
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_create")]

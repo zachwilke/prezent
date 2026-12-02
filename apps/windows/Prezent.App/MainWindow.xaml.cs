@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Prezent.App.Shells;
 using Prezent.CoreInterop;
 
@@ -51,5 +52,110 @@ public sealed partial class MainWindow : Window
         AudienceOutputButton.Content = _vm.IsAudienceOutputOpen
             ? "Close Audience Output"
             : "Audience Fullscreen (D3D11)";
+    }
+
+    private async void OnOpenUrlLyricEditor(object sender, RoutedEventArgs e)
+    {
+        var urlBox = new TextBox { PlaceholderText = "Paste public song lyrics URL (https://...)", Width = 440 };
+        var grabBtn = new Button { Content = "Grab Lyrics" };
+        var statusText = new TextBlock { Text = "Paste a public URL containing lyrics or edit directly below.", TextWrapping = TextWrapping.Wrap, FontSize = 12 };
+        var titleBox = new TextBox { PlaceholderText = "Song Title", Width = 240 };
+        var authorBox = new TextBox { PlaceholderText = "Author / Artist", Width = 180 };
+        var ccliBox = new TextBox { PlaceholderText = "CCLI #", Width = 95 };
+        var linesBox = new ComboBox { Width = 100 };
+        linesBox.Items.Add("2 / slide");
+        linesBox.Items.Add("4 / slide");
+        linesBox.Items.Add("6 / slide");
+        linesBox.SelectedIndex = 1;
+
+        var lyricsBox = new TextBox
+        {
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Height = 280,
+            PlaceholderText = "Verse 1\nAmazing grace how sweet the sound..."
+        };
+
+        string sourceOrigin = "web_editor";
+        string copyrightText = "";
+        int GetMaxLines() => linesBox.SelectedIndex switch { 0 => 2, 2 => 6, _ => 4 };
+
+        grabBtn.Click += async (_, _) =>
+        {
+            grabBtn.IsEnabled = false;
+            statusText.Text = "Fetching lyrics…";
+            var draft = await _vm.FetchLyricsFromUrlAsync(urlBox.Text);
+            statusText.Text = draft.Message;
+            if (draft.Ok)
+            {
+                titleBox.Text = draft.Title;
+                authorBox.Text = draft.Author;
+                ccliBox.Text = draft.CcliNumber;
+                copyrightText = draft.Copyright;
+                sourceOrigin = string.IsNullOrEmpty(draft.SourceHost) ? "web_url" : draft.SourceHost;
+                lyricsBox.Text = draft.Lyrics;
+            }
+            grabBtn.IsEnabled = true;
+        };
+
+        var cleanAllBtn = new Button { Content = "Auto-Clean All" };
+        cleanAllBtn.Click += (_, _) => lyricsBox.Text = _vm.FormatLyrics(lyricsBox.Text, PrezentLyricFormatFlags.CleanAll, GetMaxLines());
+
+        var stripChordsBtn = new Button { Content = "Strip Chords" };
+        stripChordsBtn.Click += (_, _) => lyricsBox.Text = _vm.FormatLyrics(lyricsBox.Text, PrezentLyricFormatFlags.StripChords, GetMaxLines());
+
+        var cleanPunctBtn = new Button { Content = "Clean Punctuation" };
+        cleanPunctBtn.Click += (_, _) => lyricsBox.Text = _vm.FormatLyrics(lyricsBox.Text, PrezentLyricFormatFlags.StripPunctuation, GetMaxLines());
+
+        var reflowBtn = new Button { Content = "Reflow Slides" };
+        reflowBtn.Click += (_, _) => lyricsBox.Text = _vm.FormatLyrics(lyricsBox.Text, PrezentLyricFormatFlags.ReflowSlides, GetMaxLines());
+
+        var urlRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        urlRow.Children.Add(urlBox);
+        urlRow.Children.Add(grabBtn);
+
+        var metaRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        metaRow.Children.Add(titleBox);
+        metaRow.Children.Add(authorBox);
+        metaRow.Children.Add(ccliBox);
+        metaRow.Children.Add(linesBox);
+
+        var toolsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        toolsRow.Children.Add(cleanAllBtn);
+        toolsRow.Children.Add(stripChordsBtn);
+        toolsRow.Children.Add(cleanPunctBtn);
+        toolsRow.Children.Add(reflowBtn);
+
+        var panel = new StackPanel { Spacing = 8, Width = 640 };
+        panel.Children.Add(urlRow);
+        panel.Children.Add(statusText);
+        panel.Children.Add(metaRow);
+        panel.Children.Add(toolsRow);
+        panel.Children.Add(lyricsBox);
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "URL Lyric Importer & Lyric Editor",
+            Content = panel,
+            PrimaryButtonText = "Save & Add to Schedule",
+            SecondaryButtonText = "Save to Library",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary
+        };
+
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary || result == ContentDialogResult.Secondary)
+        {
+            _vm.SaveEditedSong(
+                titleBox.Text,
+                authorBox.Text,
+                copyrightText,
+                ccliBox.Text,
+                sourceOrigin,
+                lyricsBox.Text,
+                GetMaxLines(),
+                addToSchedule: result == ContentDialogResult.Primary);
+        }
     }
 }

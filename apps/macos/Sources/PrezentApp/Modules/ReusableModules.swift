@@ -474,6 +474,11 @@ public struct SongsResourcePanel: View {
                 TextField("Search songs, lyrics, authors (FTS5)…", text: $store.librarySearchQuery)
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: store.librarySearchQuery) { _, _ in store.refreshLibrary() }
+                Button("Import from URL") {
+                    store.openLyricEditor()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                 Button("Import ProPresenter / EW") {
                     store.showOnboarding = true
                 }
@@ -503,6 +508,14 @@ public struct SongsResourcePanel: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
                         .onTapGesture { store.addLibraryItemToSchedule(item.id) }
                         .onDrag { NSItemProvider(object: "prezent-item:\(item.id)" as NSString) }
+                        .contextMenu {
+                            Button("Add to \(store.workspaceMode.scheduleLabel)") {
+                                store.addLibraryItemToSchedule(item.id)
+                            }
+                            Button("Open in Lyric Editor") {
+                                store.openExistingSongInLyricEditor(itemId: item.id)
+                            }
+                        }
                     }
                 }
             }

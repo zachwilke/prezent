@@ -21,7 +21,7 @@
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B_Swift_%2B_Metal-0B0D12.svg?style=flat&logo=apple&logoColor=white" alt="macOS 14+ Swift + Metal" />
   <img src="https://img.shields.io/badge/Windows-11_C%23_%2B_D3D11-0078D4.svg?style=flat&logo=windows&logoColor=white" alt="Windows 11 C# + Direct3D 11" />
-  <img src="https://img.shields.io/badge/Core-C%2B%2B20_%7C_C_ABI_v8-FB923C.svg?style=flat&logo=cplusplus&logoColor=white" alt="Core: C++20 | C ABI v8" />
+  <img src="https://img.shields.io/badge/Core-C%2B%2B20_%7C_C_ABI_v9-FB923C.svg?style=flat&logo=cplusplus&logoColor=white" alt="Core: C++20 | C ABI v9" />
   <a href="CONTRIBUTING.md">
     <img src="https://img.shields.io/badge/PRs-Welcome-10B981.svg?style=flat" alt="PRs Welcome" />
   </a>
@@ -82,7 +82,8 @@ Switch workspaces anytime in **Settings** or the top toolbar. Both modes share t
 - **Smart Scripture Paste &amp; Offline Importers:** Paste any copied passage directly into **ESV, NIV, NLT, or NASB** to cache offline for Sunday morning, or import full **USFM**, **OSIS XML**, and **Zefania XML** Bible files.
 - **Instant Reference Parser &amp; FTS5 Search:** Type `jn 3:16-17`, `ps 23`, `1 cor 13:4-5`, or any keyword (`shepherd`, `grace`) for sub-millisecond full-text search and drag-and-drop straight into any schedule.
 
-### SongSelect Drop-In, Online Lyrics &amp; Worship Ecosystem
+### SongSelect Drop-In, URL Lyric Editor &amp; Worship Ecosystem
+- **Public URL Lyric Importer &amp; Interactive Lyric Editor:** Paste any public webpage URL containing song lyrics — Prezent extracts title, artist, CCLI #, copyright, and clean stanzas via Schema.org JSON-LD, semantic lyric containers, or lyric-density heuristics (with transparent CAPTCHA/bot-wall detection) and opens them in a live side-by-side **Lyric Editor** featuring one-click **Auto-Clean**, **Strip Chords** (inline `[G]` &amp; overhead chord charts), **Normalize Sections**, **Clean Punctuation**, and **2/4/6-Line Slide Reflow**.
 - **Built-In SongSelect Browser + 1-Click Auto-Capture:** Native `WKWebView` / `WebView2` tab signed into your church's own `songselect.ccli.com` account — clicking **Copy Lyrics** or **Download (`.txt`/`.usr`/`.cho`)** automatically captures Title, Verses/Chorus (auto-paginated to 4 lines/slide), Authors, Copyright, and `CCLI Song #` in 1 click.
 - **Instant Online Search (`LRCLIB` + `Hymnary.org`):** Free, zero-API-key lyric search across contemporary songs (`lrclib.net`) and scripture-indexed hymns (`hymnary.org`) with 1-click import &amp; schedule insertion.
 - **Built-In Offline Public-Domain Hymnal:** 25 beloved classic sanctuary hymns pre-packaged offline in SQLite FTS5 (`< 1 ms` search, 100% Public Domain) + bulk `open-hymnal-json` converter ([`assets/hymns/build_public_domain_hymnal.py`](assets/hymns/build_public_domain_hymnal.py)).
@@ -117,7 +118,7 @@ flowchart TB
         WINENG["prezent-engine (Windows C++20)<br/>Direct3D 11 · Win32 DXGI HWNDs · Media Foundation · WASAPI · Spout2"]
     end
 
-    subgraph T1["Tier 1 — Shared Portable Core (C++20 · Versioned C ABI v8)"]
+    subgraph T1["Tier 1 — Shared Portable Core (C++20 · Versioned C ABI v9)"]
         CORE["prezent-core<br/>SQLite WAL + FTS5 · 8-Layer Show Engine · HarfBuzz + FreeType RTL<br/>Scripture &amp; Migration Importers · .pztpkg · OpenAPI/OSC/DMX · Edge Blend"]
         PLUGINS["Native C ABI Plugin Host<br/>dlopen / LoadLibrary (prezent_plugin_sdk.h)"]
         BCAST["Dynamic Broadcast Bridges<br/>NDI &amp; DeckLink Runtime Probes"]
@@ -137,7 +138,7 @@ flowchart TB
 
 ```text
 prezent/
-├── core/               # Tier 1: Shared portable C++20 core (prezent-core) & C ABI v8 headers
+├── core/               # Tier 1: Shared portable C++20 core (prezent-core) & C ABI v9 headers
 │   ├── include/prezent/# prezent_c.h (Core C ABI) & prezent_plugin_sdk.h (Plugin SDK v1)
 │   ├── src/            # db, show, scripture, layout, importers, bundle, ecosystem, network, broadcast, production, plugins
 │   └── tests/          # Unit, golden migration, fuzzing, WAL crash-recovery soak & live plugin tests
