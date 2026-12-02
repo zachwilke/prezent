@@ -411,8 +411,8 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
         switch (ext)
         {
-            case ".mp4" or ".mov" or ".mkv" or ".avi" or ".m4v" or ".webm"
-                or ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" or ".tif" or ".tiff" or ".gif":
+            case ".mp4" or ".mov" or ".mkv" or ".avi" or ".m4v" or ".webm" or ".mxf" or ".ts" or ".wmv" or ".hap"
+                or ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" or ".tif" or ".tiff" or ".gif" or ".heic" or ".heif" or ".dng":
                 SetActiveMediaBackground(filePath);
                 return "media";
 
@@ -1228,6 +1228,27 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             }
         }
         return res;
+    }
+
+    // Lock-free background streaming helpers for multi-GB .pptx and ZIP64 .pztpkg archives on Windows
+    public Task<PrezentFormatImportResult> ImportPowerPointAsync(string pptxPath, bool addToSchedule = true) =>
+        Task.Run(() => ImportPowerPoint(pptxPath, addToSchedule));
+
+    public Task<PrezentBundleResult> ExportPztpkgAsync(string destPath, bool includeMedia = true) =>
+        Task.Run(() => ExportPztpkg(destPath, includeMedia));
+
+    public Task<PrezentBundleResult> ImportPztpkgAsync(string srcPath, string mediaExtractDir) =>
+        Task.Run(() => ImportPztpkg(srcPath, mediaExtractDir));
+
+    public static string FormatMediaFileSize(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return "";
+        long bytes = new FileInfo(filePath).Length;
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        double v = bytes;
+        int idx = 0;
+        while (v >= 1024.0 && idx < units.Length - 1) { v /= 1024.0; idx++; }
+        return idx == 0 ? $"{bytes} B" : $"{v:0.##} {units[idx]}";
     }
 
     public PrezentVideoPlaybackConfig GetVideoConfig()

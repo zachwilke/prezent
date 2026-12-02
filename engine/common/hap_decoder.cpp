@@ -36,7 +36,8 @@ bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>
 
     size_t pos = 0;
     uint32_t expected_len = 0;
-    if (!read_snappy_varint(compressed, pos, expected_len) || expected_len > (64u * 1024u * 1024u)) {
+    // Allow up to 256 MiB uncompressed DXT blocks to support 8K / ultra-wide 16K LED wall HAP frames
+    if (!read_snappy_varint(compressed, pos, expected_len) || expected_len > (256u * 1024u * 1024u)) {
         return false;
     }
     out.reserve(expected_len);

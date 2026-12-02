@@ -1665,6 +1665,127 @@ void test_propresenter_midi_and_blackmagic_integration() {
     prezent_engine_destroy(engine);
 }
 
+void test_large_media_zip64_streaming_and_guards() {
+    namespace fs = std::filesystem;
+    const fs::path work = fs::temp_directory_path() / "prezent_large_media_test";
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+
+    // 1. Stream a 12 MiB binary media file through StreamingZipWriter (forced ZIP64 records + 1 MiB chunked copy)
+    const fs::path big_src = work / "4k_prores_clip.mov";
+    constexpr size_t kBigBytes = 12u * 1024u * 1024u;
+    uint32_t expected_crc = 0xFFFFFFFFu;
+    {
+        std::ofstream out(big_src, std::ios::binary | std::ios::trunc);
+        EXPECT_TRUE(out.good());
+        std::vector<uint8_t> block(1024u * 1024u);
+        for (size_t m = 0; m < 12; ++m) {
+            for (size_t i = 0; i < block.size(); ++i) {
+                block[i] = static_cast<uint8_t>((i * 31u + m * 17u) & 0xFFu);
+            }
+            expected_crc = prezent::bundle::crc32_update(expected_crc, block);
+            out.write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(block.size()));
+        }
+    }
+    expected_crc = ~expected_crc;
+
+    const fs::path zip64_path = work / "service_bundle_zip64.pztpkg";
+    {
+        prezent::bundle::StreamingZipWriter writer;
+        EXPECT_TRUE(writer.open(zip64_path.string()));
+        const std::string meta = "{\"format\":\"prezent.pztpkg\",\"large\":true}";
+        EXPECT_TRUE(writer.add_entry_memory(
+            "manifest.json",
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(meta.data()), meta.size()),
+            true));
+        EXPECT_TRUE(writer.add_entry_from_file("media/4k_prores_clip.mov", big_src.string(), true));
+        EXPECT_TRUE(writer.finalize(true));
+    }
+
+    // 2. Random-access Central Directory open + streaming extraction back to disk (constant 1 MiB RAM)
+    prezent::bundle::StreamingZipReader reader;
+    EXPECT_TRUE(reader.open(zip64_path.string()));
+    EXPECT_TRUE(reader.is_zip64());
+    const auto* media_info = reader.find("media/4k_prores_clip.mov");
+    EXPECT_TRUE(media_info != nullptr);
+    if (media_info) {
+        EXPECT_EQ(media_info->uncomp_size, static_cast<uint64_t>(kBigBytes));
+        EXPECT_EQ(media_info->crc, expected_crc);
+        const fs::path extracted = work / "extracted_clip.mov";
+        EXPECT_TRUE(reader.extract_entry_to_file(*media_info, extracted.string()));
+        EXPECT_EQ(fs::file_size(extracted), static_cast<uint64_t>(kBigBytes));
+
+        // Verify bit-for-bit integrity via streaming CRC-32
+        std::ifstream in(extracted, std::ios::binary);
+        std::vector<uint8_t> chunk(1024u * 1024u);
+        uint32_t actual_crc = 0xFFFFFFFFu;
+        while (in) {
+            in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+            const std::streamsize got = in.gcount();
+            if (got <= 0) break;
+            actual_crc = prezent::bundle::crc32_update(actual_crc, std::span<const uint8_t>(chunk.data(), static_cast<size_t>(got)));
+        }
+        EXPECT_EQ(~actual_crc, expected_crc);
+    }
+
+    // 3. End-to-end lock-free .pztpkg export/import with large media attached to a slide
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // Build a .pptx containing our 12 MiB media clip to verify streaming .pptx extraction too
+    const fs::path big_pptx = work / "LargeMediaSermon.pptx";
+    {
+        prezent::bundle::StreamingZipWriter w;
+        EXPECT_TRUE(w.open(big_pptx.string()));
+        auto add_str = [&](const std::string& name, const std::string& body) {
+            EXPECT_TRUE(w.add_entry_memory(
+                name, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(body.data()), body.size())));
+        };
+        add_str("ppt/presentation.xml",
+                "<p:presentation><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>");
+        add_str("ppt/_rels/presentation.xml.rels",
+                "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide1.xml\"/></Relationships>");
+        add_str("ppt/slides/slide1.xml",
+                "<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>4K Video Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>");
+        add_str("ppt/slides/_rels/slide1.xml.rels",
+                "<Relationships><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/video\" Target=\"../media/4k_prores_clip.mov\"/></Relationships>");
+        EXPECT_TRUE(w.add_entry_from_file("ppt/media/4k_prores_clip.mov", big_src.string()));
+        EXPECT_TRUE(w.finalize());
+    }
+
+    PrezentFormatImportResult fmt_res{};
+    EXPECT_EQ(prezent_import_format_file(engine, big_pptx.string().c_str(), &fmt_res), PREZENT_OK);
+    EXPECT_EQ(fmt_res.ok, 1);
+    EXPECT_EQ(fmt_res.slides_imported, 1);
+
+    char slide_media[512]{};
+    char slide_notes[256]{};
+    EXPECT_EQ(prezent_get_item_slide_media_and_notes(
+        engine, fmt_res.first_item_id, 0, slide_media, sizeof(slide_media), slide_notes, sizeof(slide_notes)), PREZENT_OK);
+    EXPECT_TRUE(std::strlen(slide_media) > 0);
+    EXPECT_EQ(fs::file_size(slide_media), static_cast<uint64_t>(kBigBytes));
+
+    // Export schedule containing the 12 MiB media slide to .pztpkg and re-import cleanly
+    EXPECT_EQ(prezent_add_item_to_schedule(engine, fmt_res.first_item_id, -1), PREZENT_OK);
+    const fs::path bundle_out = work / "sunday_big.pztpkg";
+    PrezentBundleResult exp_res{};
+    EXPECT_EQ(prezent_export_pztpkg(engine, bundle_out.string().c_str(), true, &exp_res), PREZENT_OK);
+    EXPECT_EQ(exp_res.ok, 1);
+    EXPECT_TRUE(exp_res.media_files_count >= 1);
+    EXPECT_TRUE(fs::file_size(bundle_out) > static_cast<uint64_t>(kBigBytes));
+
+    const fs::path unpack_dir = work / "unpacked_media";
+    PrezentBundleResult imp_res{};
+    EXPECT_EQ(prezent_import_pztpkg(engine, bundle_out.string().c_str(), unpack_dir.string().c_str(), &imp_res), PREZENT_OK);
+    EXPECT_EQ(imp_res.ok, 1);
+    EXPECT_TRUE(imp_res.media_files_count >= 1);
+
+    prezent_engine_destroy(engine);
+    fs::remove_all(work, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1685,6 +1806,7 @@ int main() {
     test_schedule_drag_drop_reorder_stress();
     test_powerpoint_visual_notes_and_presentation();
     test_propresenter_midi_and_blackmagic_integration();
+    test_large_media_zip64_streaming_and_guards();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";

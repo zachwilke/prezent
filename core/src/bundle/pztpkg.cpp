@@ -109,20 +109,13 @@ bool is_safe_archive_relpath(std::string_view name) {
 
 } // namespace
 
-BundleReport export_schedule_pztpkg(
+PreparedPztpkgExport prepare_schedule_pztpkg(
     const db::Database& db,
     const std::string& schedule_id,
-    const std::string& dest_pztpkg_path,
     bool include_media) {
     namespace fs = std::filesystem;
-    BundleReport rep;
-    if (dest_pztpkg_path.empty()) {
-        rep.message = "Destination path is empty.";
-        return rep;
-    }
-
+    PreparedPztpkgExport prep;
     const auto entries = db.list_schedule_entries(schedule_id);
-    std::vector<ZipEntry> zip_entries;
     std::unordered_map<std::string, std::string> packed_media;
 
     std::ostringstream json;
@@ -151,16 +144,10 @@ BundleReport export_schedule_pztpkg(
                 } else {
                     const std::string fname = fs::path(sl.background_media_path).filename().string();
                     const std::string rel = "media/" + fname;
-                    std::ifstream mf(sl.background_media_path, std::ios::binary);
-                    if (mf) {
-                        ZipEntry ze;
-                        ze.name = rel;
-                        ze.data.assign(std::istreambuf_iterator<char>(mf), std::istreambuf_iterator<char>());
-                        zip_entries.push_back(std::move(ze));
-                        packed_media[sl.background_media_path] = rel;
-                        media_rel = rel;
-                        rep.media_files_count += 1;
-                    }
+                    packed_media[sl.background_media_path] = rel;
+                    prep.media_to_pack.emplace_back(rel, sl.background_media_path);
+                    media_rel = rel;
+                    prep.media_files_count += 1;
                 }
             }
 
@@ -172,21 +159,50 @@ BundleReport export_schedule_pztpkg(
                  << "\"notes\": \"" << json_escape(sl.notes) << "\", "
                  << "\"media_rel\": \"" << json_escape(media_rel) << "\""
                  << "}";
-            rep.slides_count += 1;
+            prep.slides_count += 1;
         }
         json << "\n      ]\n    }";
-        rep.items_count += 1;
+        prep.items_count += 1;
     }
     json << "\n  ]\n}\n";
+    prep.manifest_json = json.str();
+    return prep;
+}
 
-    const std::string manifest = json.str();
-    ZipEntry manifest_entry;
-    manifest_entry.name = "manifest.json";
-    manifest_entry.data.assign(manifest.begin(), manifest.end());
-    zip_entries.insert(zip_entries.begin(), std::move(manifest_entry));
+BundleReport write_prepared_pztpkg(
+    const PreparedPztpkgExport& prep,
+    const std::string& dest_pztpkg_path) {
+    BundleReport rep;
+    rep.items_count = prep.items_count;
+    rep.slides_count = prep.slides_count;
+    rep.media_files_count = prep.media_files_count;
+    if (dest_pztpkg_path.empty()) {
+        rep.message = "Destination path is empty.";
+        return rep;
+    }
 
-    if (!write_zip_file(dest_pztpkg_path, zip_entries)) {
-        rep.message = "Failed to write .pztpkg ZIP file.";
+    StreamingZipWriter writer;
+    if (!writer.open(dest_pztpkg_path)) {
+        rep.message = "Failed to open .pztpkg destination file.";
+        return rep;
+    }
+
+    if (!writer.add_entry_memory(
+            "manifest.json",
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(prep.manifest_json.data()), prep.manifest_json.size()))) {
+        rep.message = "Failed to write manifest.json to .pztpkg bundle.";
+        return rep;
+    }
+
+    for (const auto& [rel, disk_path] : prep.media_to_pack) {
+        if (!writer.add_entry_from_file(rel, disk_path)) {
+            rep.message = "Failed to stream media file into .pztpkg bundle: " + rel;
+            return rep;
+        }
+    }
+
+    if (!writer.finalize()) {
+        rep.message = "Failed to finalize .pztpkg ZIP64 archive.";
         return rep;
     }
 
@@ -197,44 +213,66 @@ BundleReport export_schedule_pztpkg(
     return rep;
 }
 
-BundleReport import_schedule_pztpkg(
-    db::Database& db,
+BundleReport export_schedule_pztpkg(
+    const db::Database& db,
     const std::string& schedule_id,
+    const std::string& dest_pztpkg_path,
+    bool include_media) {
+    const auto prep = prepare_schedule_pztpkg(db, schedule_id, include_media);
+    return write_prepared_pztpkg(prep, dest_pztpkg_path);
+}
+
+UnpackedPztpkgArchive unpack_pztpkg_archive(
     const std::string& src_pztpkg_path,
     const std::string& media_extract_dir) {
     namespace fs = std::filesystem;
-    BundleReport rep;
+    UnpackedPztpkgArchive out;
 
-    std::vector<ZipEntry> entries;
-    if (!read_zip_file(src_pztpkg_path, entries)) {
-        rep.message = "Failed to read .pztpkg archive (corrupt or missing).";
-        return rep;
+    StreamingZipReader reader;
+    if (!reader.open(src_pztpkg_path)) {
+        out.error = "Failed to read .pztpkg archive (corrupt or missing).";
+        return out;
     }
 
-    std::string manifest_str;
-    std::unordered_map<std::string, std::string> extracted_media;
-
-    for (const auto& e : entries) {
-        if (!is_safe_archive_relpath(e.name)) continue;
-        if (e.name == "manifest.json") {
-            manifest_str.assign(reinterpret_cast<const char*>(e.data.data()), e.data.size());
-        } else if (e.name.rfind("media/", 0) == 0 && !media_extract_dir.empty()) {
+    for (const auto& info : reader.entries()) {
+        if (!is_safe_archive_relpath(info.name)) continue;
+        if (info.name == "manifest.json") {
+            std::vector<uint8_t> buf;
+            if (reader.read_entry_memory(info, buf, 32ULL * 1024ULL * 1024ULL)) {
+                out.manifest_str.assign(reinterpret_cast<const char*>(buf.data()), buf.size());
+            }
+        } else if (info.name.rfind("media/", 0) == 0 && !media_extract_dir.empty()) {
             std::error_code ec;
             fs::create_directories(media_extract_dir, ec);
-            const fs::path dst = fs::path(media_extract_dir) / fs::path(e.name).filename();
-            std::ofstream mf(dst, std::ios::binary | std::ios::trunc);
-            if (mf) {
-                mf.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size()));
-                extracted_media[e.name] = dst.string();
-                rep.media_files_count += 1;
+            const fs::path dst = fs::path(media_extract_dir) / fs::path(info.name).filename();
+            if (reader.extract_entry_to_file(info, dst.string())) {
+                out.extracted_media[info.name] = dst.string();
+                out.media_files_count += 1;
             }
         }
     }
 
-    if (manifest_str.empty() || manifest_str.find("prezent.pztpkg") == std::string::npos) {
-        rep.message = "Missing or invalid manifest.json inside .pztpkg bundle.";
+    if (out.manifest_str.empty() || out.manifest_str.find("prezent.pztpkg") == std::string::npos) {
+        out.error = "Missing or invalid manifest.json inside .pztpkg bundle.";
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
+
+BundleReport commit_unpacked_pztpkg(
+    db::Database& db,
+    const std::string& schedule_id,
+    const UnpackedPztpkgArchive& unpacked) {
+    BundleReport rep;
+    rep.media_files_count = unpacked.media_files_count;
+    if (!unpacked.ok) {
+        rep.message = unpacked.error;
         return rep;
     }
+
+    const std::string& manifest_str = unpacked.manifest_str;
+    const auto& extracted_media = unpacked.extracted_media;
 
     const size_t items_key = manifest_str.find("\"items\"");
     if (items_key == std::string::npos) {
@@ -291,6 +329,15 @@ BundleReport import_schedule_pztpkg(
            std::to_string(rep.media_files_count) + " media files).")
         : "No items imported from .pztpkg bundle.";
     return rep;
+}
+
+BundleReport import_schedule_pztpkg(
+    db::Database& db,
+    const std::string& schedule_id,
+    const std::string& src_pztpkg_path,
+    const std::string& media_extract_dir) {
+    const auto unpacked = unpack_pztpkg_archive(src_pztpkg_path, media_extract_dir);
+    return commit_unpacked_pztpkg(db, schedule_id, unpacked);
 }
 
 } // namespace prezent::bundle

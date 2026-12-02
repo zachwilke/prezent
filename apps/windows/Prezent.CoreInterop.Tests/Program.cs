@@ -415,4 +415,20 @@ using (var fastVm = new EngineViewModel(":memory:", enableGpuRenderer: false, de
         "CompleteDeferredRefresh must hydrate Library and Bible translations cleanly");
 }
 
-Console.WriteLine("All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM) C# tests passed!");
+// Large-Media Helpers, Extended Formats (.hap/.mxf/.heic/.dng) & Lock-Free Async ZIP64 Bundle Export/Import
+using (var bigVm = new EngineViewModel(":memory:", enableGpuRenderer: false))
+{
+    AssertTrue(bigVm.HandleDroppedFile("/tmp/sample_8k.hap") == "media", ".hap files must route to live media layer");
+    AssertTrue(bigVm.HandleDroppedFile("/tmp/camera_raw.dng") == "media", "RAW .dng images must route to live media layer");
+    AssertTrue(bigVm.HandleDroppedFile("/tmp/broadcast_master.mxf") == "media", ".mxf videos must route to live media layer");
+
+    var bundlePath = Path.Combine(Path.GetTempPath(), $"prezent_async_zip64_{Guid.NewGuid():N}.pztpkg");
+    var expRes = await bigVm.ExportPztpkgAsync(bundlePath, includeMedia: false);
+    AssertTrue(expRes.Ok != 0 && File.Exists(bundlePath), "Async ZIP64 .pztpkg export must succeed");
+    AssertTrue(!string.IsNullOrEmpty(EngineViewModel.FormatMediaFileSize(bundlePath)), "FormatMediaFileSize must format file bytes");
+    var impRes = await bigVm.ImportPztpkgAsync(bundlePath, Path.Combine(Path.GetTempPath(), "prezent_async_media"));
+    AssertTrue(impRes.Ok != 0 && impRes.ItemsCount >= 1, "Async ZIP64 .pztpkg import must succeed");
+    try { File.Delete(bundlePath); } catch { }
+}
+
+Console.WriteLine("All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");

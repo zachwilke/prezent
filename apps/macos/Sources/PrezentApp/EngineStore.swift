@@ -755,6 +755,8 @@ public final class EngineStore: ObservableObject {
         }
     }
 
+    @Published public var isMediaBusy: Bool = false
+    @Published public var activeMediaFileSizeText: String = ""
     private var uiTickCounter: Int = 0
     private var displayLink: CVDisplayLink?
     private var housekeepingTimer: Timer?
@@ -1078,13 +1080,18 @@ public final class EngineStore: ObservableObject {
 
     public func handleDroppedFileUrl(_ url: URL, preferAudioBus: String?, insertScheduleAt slot: Int?) {
         let ext = url.pathExtension.lowercased()
-        let videoAndImageExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "png", "jpg", "jpeg", "webp", "heic", "gif", "bmp"]
+        let videoAndImageExts: Set<String> = [
+            "mp4", "mov", "m4v", "mxf", "ts", "webm", "mkv", "avi", "hap",
+            "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff",
+            "dng", "cr2", "nef", "arw"
+        ]
         let audioExts: Set<String> = ["wav", "mp3", "m4a", "aac", "aiff", "flac", "ogg"]
         let bibleExts: Set<String> = ["usfm", "sfm", "osis", "zefania"]
 
         if videoAndImageExts.contains(ext) {
             setActiveMediaBackground(url.path)
-            statusBanner = "Background loaded: \(url.lastPathComponent)"
+            let sizeHint = activeMediaFileSizeText.isEmpty ? "" : " (\(activeMediaFileSizeText))"
+            statusBanner = "Streaming background: \(url.lastPathComponent)\(sizeHint)"
         } else if audioExts.contains(ext) {
             let title = url.deletingPathExtension().lastPathComponent
             addAudioTrack(title: title, filePath: url.path, busId: preferAudioBus ?? "bus_foh", loopEnabled: false)
@@ -1094,11 +1101,7 @@ public final class EngineStore: ObservableObject {
         } else if bibleExts.contains(ext) {
             importBibleFile(path: url.path)
         } else {
-            let previousIds = Set(libraryItems.map(\.id))
-            importEcosystemFile(path: url.path)
-            if let slot, let added = libraryItems.first(where: { !previousIds.contains($0.id) }) {
-                addLibraryItemToSchedule(added.id, at: slot)
-            }
+            importEcosystemFile(path: url.path, insertAt: slot)
         }
     }
 
@@ -1557,35 +1560,75 @@ public final class EngineStore: ObservableObject {
     }
 
     // Phase 4: Ecosystem Formats, .pztpkg Bundles, CCLI Reporting, PCO Sync & BYOK Bible APIs
-    public func importEcosystemFile(path: String) {
+    // Streaming multi-GB .pptx and .pztpkg operations run off @MainActor (ShowEngine releases mu_ during disk I/O!)
+    public func importEcosystemFile(path: String, insertAt slot: Int? = nil) {
         guard let core else { return }
-        var res = PrezentFormatImportResult()
-        _ = prezent_import_format_file(core, path, &res)
-        let msg = cTupleToString(res.message, capacity: 256)
-        statusBanner = res.ok != 0 ? msg : "Import failed: \(msg)"
-        if res.ok != 0 {
-            refreshLibrary()
-            let firstId = cTupleToString(res.first_item_id, capacity: 64)
-            if !firstId.isEmpty { addLibraryItemToSchedule(firstId) }
+        let coreAddr = UInt(bitPattern: core)
+        isMediaBusy = true
+        statusBanner = "Importing \(URL(fileURLWithPath: path).lastPathComponent)…"
+        Task { @MainActor [weak self] in
+            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentFormatImportResult in
+                var res = PrezentFormatImportResult()
+                if let ptr = OpaquePointer(bitPattern: coreAddr) {
+                    _ = prezent_import_format_file(ptr, path, &res)
+                }
+                return res
+            }.value
+            guard let self else { return }
+            self.isMediaBusy = false
+            let msg = self.cTupleToString(finalRes.message, capacity: 256)
+            self.statusBanner = finalRes.ok != 0 ? msg : "Import failed: \(msg)"
+            if finalRes.ok != 0 {
+                self.refreshLibrary()
+                let firstId = self.cTupleToString(finalRes.first_item_id, capacity: 64)
+                if !firstId.isEmpty {
+                    self.addLibraryItemToSchedule(firstId, at: slot ?? -1)
+                    self.selectScheduleItem(firstId)
+                }
+            }
         }
     }
 
     public func exportServiceBundle(to path: String, includeMedia: Bool = true) {
         guard let core else { return }
-        var res = PrezentBundleResult()
-        _ = prezent_export_pztpkg(core, path, includeMedia, &res)
-        statusBanner = cTupleToString(res.message, capacity: 256)
+        let coreAddr = UInt(bitPattern: core)
+        isMediaBusy = true
+        statusBanner = "Streaming ZIP64 service bundle to \(URL(fileURLWithPath: path).lastPathComponent)…"
+        Task { @MainActor [weak self] in
+            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentBundleResult in
+                var res = PrezentBundleResult()
+                if let ptr = OpaquePointer(bitPattern: coreAddr) {
+                    _ = prezent_export_pztpkg(ptr, path, includeMedia, &res)
+                }
+                return res
+            }.value
+            guard let self else { return }
+            self.isMediaBusy = false
+            self.statusBanner = self.cTupleToString(finalRes.message, capacity: 256)
+        }
     }
 
     public func importServiceBundle(from path: String) {
         guard let core else { return }
+        let coreAddr = UInt(bitPattern: core)
         let mediaDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrezentBundleMedia").path
-        var res = PrezentBundleResult()
-        _ = prezent_import_pztpkg(core, path, mediaDir, &res)
-        statusBanner = cTupleToString(res.message, capacity: 256)
-        if res.ok != 0 {
-            refreshLibrary()
-            refreshSchedule()
+        isMediaBusy = true
+        statusBanner = "Unpacking ZIP64 service bundle \(URL(fileURLWithPath: path).lastPathComponent)…"
+        Task { @MainActor [weak self] in
+            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentBundleResult in
+                var res = PrezentBundleResult()
+                if let ptr = OpaquePointer(bitPattern: coreAddr) {
+                    _ = prezent_import_pztpkg(ptr, path, mediaDir, &res)
+                }
+                return res
+            }.value
+            guard let self else { return }
+            self.isMediaBusy = false
+            self.statusBanner = self.cTupleToString(finalRes.message, capacity: 256)
+            if finalRes.ok != 0 {
+                self.refreshLibrary()
+                self.refreshSchedule()
+            }
         }
     }
 
@@ -2511,7 +2554,18 @@ public final class EngineStore: ObservableObject {
             liveSlideIndex = Int(snap.live_slide_index)
             liveSlideText = cTupleToString(snap.live_slide_text, capacity: 2048)
             liveReference = cTupleToString(snap.live_reference, capacity: 128)
-            activeMediaPath = cTupleToString(snap.active_media_path, capacity: 512)
+            let newMediaPath = cTupleToString(snap.active_media_path, capacity: 512)
+            if newMediaPath != activeMediaPath {
+                activeMediaPath = newMediaPath
+                if newMediaPath.isEmpty {
+                    activeMediaFileSizeText = ""
+                } else if let attrs = try? FileManager.default.attributesOfItem(atPath: newMediaPath),
+                          let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 {
+                    activeMediaFileSizeText = ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
+                } else {
+                    activeMediaFileSizeText = ""
+                }
+            }
             previewItemId = cTupleToString(snap.preview_item_id, capacity: 64)
             previewSlideIndex = Int(snap.preview_slide_index)
             previewSlideText = cTupleToString(snap.preview_slide_text, capacity: 2048)
@@ -2524,19 +2578,31 @@ public final class EngineStore: ObservableObject {
     // MARK: - PowerPoint Import, High-Refresh Video Engine, ProPresenter MIDI & Blackmagic Design (ABI v10)
     public func importPowerPoint(path: String, addToSchedule: Bool = true) {
         guard let core else { return }
-        var res = PrezentFormatImportResult()
-        if prezent_import_format_file(core, path, &res) == PREZENT_OK && res.ok != 0 {
-            let itemId = cTupleToString(res.first_item_id, capacity: 64)
-            let msg = cTupleToString(res.message, capacity: 256)
-            refreshLibrary()
-            if addToSchedule && !itemId.isEmpty {
-                addLibraryItemToSchedule(itemId, at: -1)
-                selectScheduleItem(itemId)
+        let coreAddr = UInt(bitPattern: core)
+        isMediaBusy = true
+        statusBanner = "Importing PowerPoint \(URL(fileURLWithPath: path).lastPathComponent)…"
+        Task { @MainActor [weak self] in
+            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentFormatImportResult in
+                var res = PrezentFormatImportResult()
+                if let ptr = OpaquePointer(bitPattern: coreAddr) {
+                    _ = prezent_import_format_file(ptr, path, &res)
+                }
+                return res
+            }.value
+            guard let self else { return }
+            self.isMediaBusy = false
+            let msg = self.cTupleToString(finalRes.message, capacity: 256)
+            if finalRes.ok != 0 {
+                let itemId = self.cTupleToString(finalRes.first_item_id, capacity: 64)
+                self.refreshLibrary()
+                if addToSchedule && !itemId.isEmpty {
+                    self.addLibraryItemToSchedule(itemId, at: -1)
+                    self.selectScheduleItem(itemId)
+                }
+                self.statusBanner = msg.isEmpty ? "Imported PowerPoint deck." : msg
+            } else {
+                self.statusBanner = msg.isEmpty ? "Unable to import PowerPoint file." : msg
             }
-            statusBanner = msg.isEmpty ? "Imported PowerPoint deck." : msg
-        } else {
-            let msg = cTupleToString(res.message, capacity: 256)
-            statusBanner = msg.isEmpty ? "Unable to import PowerPoint file." : msg
         }
     }
 

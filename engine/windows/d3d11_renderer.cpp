@@ -16,13 +16,19 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -344,13 +350,25 @@ bool upload_hap_packet_to_d3d11(
     return true;
 }
 
+struct LoadedD3D11Still {
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    size_t vram_bytes = 0;
+    bool is_ycocg = false;
+    bool subsampled = false;
+};
+
+// WIC Hardware-Subsampled Giant Image Loader:
+// Inspects native dimensions first, then inserts IWICBitmapScaler (Fant) before CopyPixels
+// so 50-150+ MP photos / ultra-wide LED graphics decode cleanly within GPU budget (<=4096 px, or <=8192 px ultra-wide)
+// without ever allocating a 400 MB intermediate bitmap or exceeding D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION!
 bool load_still_image_to_d3d11(
     ID3D11Device* device,
     const std::string& path,
-    ComPtr<ID3D11Texture2D>& out_tex,
-    ComPtr<ID3D11ShaderResourceView>& out_srv) {
-    out_tex.Reset();
-    out_srv.Reset();
+    LoadedD3D11Still& out) {
+    out = LoadedD3D11Still{};
     if (!device || path.empty()) return false;
 
     const std::wstring wpath = utf8_to_wide(path.c_str());
@@ -367,16 +385,44 @@ bool load_still_image_to_d3d11(
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, &frame))) return false;
 
+    UINT src_w = 0, src_h = 0;
+    if (FAILED(frame->GetSize(&src_w, &src_h)) || src_w == 0 || src_h == 0) return false;
+
+    const UINT min_dim = std::min(src_w, src_h);
+    const UINT max_dim = std::max(src_w, src_h);
+    const bool is_ultrawide = (min_dim > 0) && (static_cast<double>(max_dim) / static_cast<double>(min_dim) >= 2.5);
+    const UINT max_allowed = std::min<UINT>(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, is_ultrawide ? 8192u : 4096u);
+
+    ComPtr<IWICBitmapSource> source = frame;
+    UINT w = src_w;
+    UINT h = src_h;
+    bool subsampled = false;
+    if (max_dim > max_allowed) {
+        const double scale = static_cast<double>(max_allowed) / static_cast<double>(max_dim);
+        w = std::max<UINT>(1u, static_cast<UINT>(src_w * scale + 0.5));
+        h = std::max<UINT>(1u, static_cast<UINT>(src_h * scale + 0.5));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), w, h, WICBitmapInterpolationModeFant))) {
+            source = scaler;
+            subsampled = true;
+        } else {
+            return false;
+        }
+    }
+
     ComPtr<IWICFormatConverter> conv;
     if (FAILED(wic->CreateFormatConverter(&conv))) return false;
-    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+    if (FAILED(conv->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
         return false;
     }
 
-    UINT w = 0, h = 0;
-    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+        return false;
+    }
 
-    std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+    const size_t total_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+    std::vector<uint8_t> pixels(total_bytes);
     if (FAILED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size()), pixels.data()))) return false;
 
     D3D11_TEXTURE2D_DESC desc{};
@@ -393,11 +439,46 @@ bool load_still_image_to_d3d11(
     init.pSysMem = pixels.data();
     init.SysMemPitch = w * 4;
 
-    if (FAILED(device->CreateTexture2D(&desc, &init, &out_tex))) return false;
-    if (FAILED(device->CreateShaderResourceView(out_tex.Get(), nullptr, &out_srv))) {
-        out_tex.Reset();
+    if (FAILED(device->CreateTexture2D(&desc, &init, &out.tex))) return false;
+    if (FAILED(device->CreateShaderResourceView(out.tex.Get(), nullptr, &out.srv))) {
+        out.tex.Reset();
         return false;
     }
+    out.width = w;
+    out.height = h;
+    out.vram_bytes = total_bytes;
+    out.subsampled = subsampled;
+    return true;
+}
+
+bool load_hap_file_to_d3d11(
+    ID3D11Device* device,
+    const std::string& path,
+    LoadedD3D11Still& out) {
+    out = LoadedD3D11Still{};
+    if (!device || path.empty()) return false;
+    std::error_code ec;
+    const uint64_t fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize < 12 || fsize > (256ULL * 1024ULL * 1024ULL)) return false;
+
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
+    f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(fsize));
+    if (static_cast<uint64_t>(f.gcount()) != fsize) return false;
+
+    const uint32_t w = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+                       (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+    const uint32_t h = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8) |
+                       (static_cast<uint32_t>(bytes[6]) << 16) | (static_cast<uint32_t>(bytes[7]) << 24);
+    if (!upload_hap_packet_to_d3d11(
+            device, std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8),
+            w, h, out.tex, out.srv, out.is_ycocg)) {
+        return false;
+    }
+    out.width = w;
+    out.height = h;
+    out.vram_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
     return true;
 }
 
@@ -632,9 +713,10 @@ struct MediaFoundationVideoPlayer {
         if (wpath.empty()) return false;
 
         ComPtr<IMFAttributes> attrs;
-        if (FAILED(MFCreateAttributes(&attrs, 4))) return false;
+        if (FAILED(MFCreateAttributes(&attrs, 5))) return false;
         attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw_decode ? TRUE : FALSE);
         attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+        attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         if (hw_decode && dxgi_manager) {
             attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgi_manager.Get());
         }
@@ -979,6 +1061,143 @@ struct PrezentRenderer {
     bool hap_is_ycocg = false;
     ComPtr<ID3D11Texture2D> still_bg_texture;
     ComPtr<ID3D11ShaderResourceView> still_bg_srv;
+    uint32_t still_bg_w = 0;
+    uint32_t still_bg_h = 0;
+    bool still_bg_subsampled = false;
+
+    // Bounded 128 MB VRAM LRU cache for decoded high-res still images & HAP frames
+    struct CachedStillEntry {
+        LoadedD3D11Still still;
+        int64_t mtime_ns = 0;
+        uint64_t last_used = 0;
+    };
+    static constexpr size_t kStillCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
+    std::unordered_map<std::string, CachedStillEntry> still_cache;
+    size_t still_cache_bytes = 0;
+    uint64_t still_cache_tick = 0;
+
+    // Non-blocking background worker for 100 MP WIC decodes & 8K HAP loads (zero UI thread freeze!)
+    struct MediaLoadJob {
+        uint64_t gen = 0;
+        std::string path;
+        bool is_hap = false;
+        ComPtr<ID3D11Device> dev;
+    };
+    std::thread media_worker;
+    std::mutex media_job_mutex;
+    std::condition_variable media_job_cv;
+    bool media_worker_stop = false;
+    bool has_media_job = false;
+    MediaLoadJob next_media_job{};
+    std::atomic<uint64_t> media_load_gen{0};
+    std::atomic<bool> media_load_in_flight{false};
+    std::mutex pending_still_mutex;
+    bool has_pending_still = false;
+    uint64_t pending_still_gen = 0;
+    std::string pending_still_path;
+    int64_t pending_still_mtime_ns = 0;
+    bool pending_still_is_hap = false;
+    LoadedD3D11Still pending_still{};
+
+    static int64_t file_mtime_ns(const std::string& path) {
+        std::error_code ec;
+        const auto ft = std::filesystem::last_write_time(path, ec);
+        if (ec) return 0;
+        return static_cast<int64_t>(ft.time_since_epoch().count());
+    }
+
+    void ensure_media_worker_started() {
+        if (media_worker.joinable()) return;
+        media_worker_stop = false;
+        media_worker = std::thread([this]() {
+            const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            for (;;) {
+                MediaLoadJob job{};
+                {
+                    std::unique_lock<std::mutex> lk(media_job_mutex);
+                    media_job_cv.wait(lk, [this]() { return media_worker_stop || has_media_job; });
+                    if (media_worker_stop) break;
+                    job = std::move(next_media_job);
+                    has_media_job = false;
+                }
+                if (media_load_gen.load(std::memory_order_acquire) != job.gen || !job.dev) continue;
+                const int64_t mt = file_mtime_ns(job.path);
+                LoadedD3D11Still loaded{};
+                const bool ok = job.is_hap
+                    ? load_hap_file_to_d3d11(job.dev.Get(), job.path, loaded)
+                    : load_still_image_to_d3d11(job.dev.Get(), job.path, loaded);
+                std::lock_guard<std::mutex> lk(pending_still_mutex);
+                if (media_load_gen.load(std::memory_order_acquire) == job.gen) {
+                    pending_still = ok ? std::move(loaded) : LoadedD3D11Still{};
+                    pending_still_path = std::move(job.path);
+                    pending_still_mtime_ns = mt;
+                    pending_still_gen = job.gen;
+                    pending_still_is_hap = job.is_hap;
+                    has_pending_still = true;
+                }
+            }
+            if (SUCCEEDED(co_hr)) CoUninitialize();
+        });
+    }
+
+    void stop_media_worker() {
+        media_load_gen.fetch_add(1, std::memory_order_acq_rel);
+        media_load_in_flight.store(false, std::memory_order_release);
+        if (media_worker.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(media_job_mutex);
+                media_worker_stop = true;
+                has_media_job = false;
+            }
+            media_job_cv.notify_all();
+            media_worker.join();
+        }
+        std::lock_guard<std::mutex> lk(pending_still_mutex);
+        has_pending_still = false;
+        pending_still = LoadedD3D11Still{};
+    }
+
+    bool still_cache_lookup(const std::string& path, LoadedD3D11Still& out) {
+        auto it = still_cache.find(path);
+        if (it == still_cache.end()) return false;
+        const int64_t mt = file_mtime_ns(path);
+        if (mt != 0 && it->second.mtime_ns != mt) {
+            still_cache_bytes -= std::min(still_cache_bytes, it->second.still.vram_bytes);
+            still_cache.erase(it);
+            return false;
+        }
+        it->second.last_used = ++still_cache_tick;
+        out = it->second.still;
+        return out.srv != nullptr;
+    }
+
+    void still_cache_insert(const std::string& path, int64_t mtime_ns, const LoadedD3D11Still& s) {
+        if (!s.srv || s.vram_bytes == 0 || s.vram_bytes > kStillCacheMaxBytes) return;
+        if (auto existing = still_cache.find(path); existing != still_cache.end()) {
+            still_cache_bytes -= std::min(still_cache_bytes, existing->second.still.vram_bytes);
+            still_cache.erase(existing);
+        }
+        while (!still_cache.empty() && (still_cache_bytes + s.vram_bytes > kStillCacheMaxBytes || still_cache.size() >= 12)) {
+            auto oldest = still_cache.begin();
+            for (auto it = still_cache.begin(); it != still_cache.end(); ++it) {
+                if (it->second.last_used < oldest->second.last_used) oldest = it;
+            }
+            still_cache_bytes -= std::min(still_cache_bytes, oldest->second.still.vram_bytes);
+            still_cache.erase(oldest);
+        }
+        still_cache[path] = CachedStillEntry{s, mtime_ns, ++still_cache_tick};
+        still_cache_bytes += s.vram_bytes;
+    }
+
+    void still_cache_clear() {
+        still_cache.clear();
+        still_cache_bytes = 0;
+    }
+
+    ~PrezentRenderer() {
+        stop_media_worker();
+        still_cache_clear();
+    }
 
     // Smooth GPU Crossfade Slide Textures (uploaded once per slide change)
     ComPtr<ID3D11Texture2D> prev_slide_tex;
@@ -1151,12 +1370,14 @@ struct PrezentRenderer {
         cached_warp.blend_gamma = 2.2f; cached_warp.led_crop_w = 1.0f; cached_warp.led_crop_h = 1.0f;
 
         // Release previous GPU objects if switching adapters or recovering from TDR
+        stop_media_worker();
+        still_cache_clear();
         preview.release_gpu_resources();
         audience.release_gpu_resources();
         video_player.stop();
         camera_input.stop();
-        hap_srv.Reset(); hap_gpu_texture.Reset();
-        still_bg_srv.Reset(); still_bg_texture.Reset();
+        hap_srv.Reset(); hap_gpu_texture.Reset(); hap_is_ycocg = false;
+        still_bg_srv.Reset(); still_bg_texture.Reset(); still_bg_w = 0; still_bg_h = 0; still_bg_subsampled = false;
         prev_slide_srv.Reset(); prev_slide_tex.Reset();
         slide_srv.Reset(); slide_tex.Reset();
         spout_shared_texture.Reset(); spout_shared_handle = nullptr;
@@ -1327,33 +1548,90 @@ struct PrezentRenderer {
         return true;
     }
 
+    void consume_pending_async_media() {
+        LoadedD3D11Still ready{};
+        std::string ready_path;
+        int64_t ready_mtime = 0;
+        bool ready_is_hap = false;
+        bool apply = false;
+        const uint64_t cur_gen = media_load_gen.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lk(pending_still_mutex);
+            if (has_pending_still) {
+                if (pending_still_gen == cur_gen) {
+                    ready = std::move(pending_still);
+                    ready_path = std::move(pending_still_path);
+                    ready_mtime = pending_still_mtime_ns;
+                    ready_is_hap = pending_still_is_hap;
+                    apply = true;
+                }
+                pending_still = LoadedD3D11Still{};
+                has_pending_still = false;
+            }
+        }
+        if (apply) {
+            if (ready_is_hap) {
+                hap_gpu_texture = ready.tex;
+                hap_srv = ready.srv;
+                hap_is_ycocg = ready.is_ycocg;
+            } else {
+                still_bg_texture = ready.tex;
+                still_bg_srv = ready.srv;
+            }
+            still_bg_w = ready.width;
+            still_bg_h = ready.height;
+            still_bg_subsampled = ready.subsampled;
+            if (ready.srv) {
+                still_cache_insert(ready_path, ready_mtime, ready);
+            }
+            media_load_in_flight.store(false, std::memory_order_release);
+        }
+    }
+
     void sync_media_and_slide(const PrezentRenderSnapshot& snap) {
+        consume_pending_async_media();
         if (snap.media_revision != cached_media_revision) {
             cached_media_revision = snap.media_revision;
+            const uint64_t gen = media_load_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+            media_load_in_flight.store(false, std::memory_order_release);
+
             const std::string path(snap.active_media_path);
             video_player.stop();
             hap_srv.Reset(); hap_gpu_texture.Reset(); hap_is_ycocg = false;
             still_bg_srv.Reset(); still_bg_texture.Reset();
+            still_bg_w = 0; still_bg_h = 0; still_bg_subsampled = false;
 
-            if (!path.empty() && has_ext(path, {".hap"})) {
-                std::ifstream f(path, std::ios::binary);
-                if (f) {
-                    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                    if (bytes.size() >= 12) {
-                        const uint32_t w = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
-                                           (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
-                        const uint32_t h = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8) |
-                                           (static_cast<uint32_t>(bytes[6]) << 16) | (static_cast<uint32_t>(bytes[7]) << 24);
-                        upload_hap_packet_to_d3d11(
-                            device.Get(), std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8),
-                            w, h, hap_gpu_texture, hap_srv, hap_is_ycocg);
+            const bool is_hap = !path.empty() && has_ext(path, {".hap"});
+            const bool is_video = !path.empty() && has_ext(path, {".mp4", ".mov", ".m4v", ".wmv", ".mkv", ".avi", ".ts", ".mxf"});
+            const bool is_image = !path.empty() && has_ext(path, {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".heic", ".heif"});
+
+            if (is_hap || is_image) {
+                LoadedD3D11Still hit{};
+                if (still_cache_lookup(path, hit)) {
+                    if (is_hap) {
+                        hap_gpu_texture = hit.tex;
+                        hap_srv = hit.srv;
+                        hap_is_ycocg = hit.is_ycocg;
+                    } else {
+                        still_bg_texture = hit.tex;
+                        still_bg_srv = hit.srv;
                     }
+                    still_bg_w = hit.width;
+                    still_bg_h = hit.height;
+                    still_bg_subsampled = hit.subsampled;
+                } else if (device) {
+                    ensure_media_worker_started();
+                    media_load_in_flight.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(media_job_mutex);
+                        next_media_job = MediaLoadJob{gen, path, is_hap, device};
+                        has_media_job = true;
+                    }
+                    media_job_cv.notify_one();
                 }
-            } else if (!path.empty() && has_ext(path, {".mp4", ".mov", ".m4v", ".wmv"})) {
+            } else if (is_video) {
                 if (!video_player.mf_started) video_player.init(device.Get());
                 video_player.load_looping_video(path, video_config.high_quality_10bit != 0, video_config.hw_video_decode != 0);
-            } else if (!path.empty() && has_ext(path, {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff"})) {
-                load_still_image_to_d3d11(device.Get(), path, still_bg_texture, still_bg_srv);
             }
         }
 
@@ -1729,8 +2007,8 @@ PrezentStatus prezent_render_get_playback_telemetry(
         : renderer->display_refresh_hz;
     t.measured_fps = renderer->measured_fps;
     t.video_fps = renderer->video_player.video_fps;
-    t.video_width = renderer->video_player.video_width;
-    t.video_height = renderer->video_player.video_height;
+    t.video_width = renderer->video_player.video_width > 0 ? renderer->video_player.video_width : renderer->still_bg_w;
+    t.video_height = renderer->video_player.video_height > 0 ? renderer->video_player.video_height : renderer->still_bg_h;
     t.total_frames = renderer->total_frames;
     t.dropped_frames = renderer->dropped_frames + renderer->video_player.dropped_video_frames;
     t.vsync_locked = renderer->video_config.vsync_enabled ? 1 : 0;
@@ -1739,6 +2017,8 @@ PrezentStatus prezent_render_get_playback_telemetry(
     const char* pix = "BGRA8";
     if (renderer->hap_srv && renderer->hap_is_ycocg) {
         pix = "HAP Q GPU";
+    } else if (renderer->still_bg_srv && renderer->still_bg_subsampled) {
+        pix = "BGRA8 Subsampled GPU";
     } else if (renderer->video_player.using_p010) {
         pix = "P010 10-bit HDR";
     } else if (!renderer->video_player.active_path.empty() && renderer->video_player.using_nv12) {
@@ -1753,6 +2033,7 @@ PrezentStatus prezent_render_get_playback_telemetry(
 
 bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) {
     if (!renderer) return false;
+    if (renderer->media_load_in_flight.load(std::memory_order_acquire)) return true;
     if (!renderer->video_player.active_path.empty()) return true;
     if (renderer->camera_input.active) return true;
     if (renderer->prev_slide_srv != nullptr) return true;

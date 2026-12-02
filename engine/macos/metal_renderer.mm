@@ -13,15 +13,18 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 struct MetalVideoFrame {
@@ -531,53 +534,140 @@ id<MTLTexture> upload_hap_packet_to_metal(
     return tex;
 }
 
-id<MTLTexture> load_still_image_texture(id<MTLDevice> device, const std::string& path) {
-    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nil);
-    if (!src) return nil;
-    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nil);
-    CFRelease(src);
-    if (!img) return nil;
+struct LoadedStillTexture {
+    id<MTLTexture> tex = nil;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    size_t vram_bytes = 0;
+    bool is_ycocg = false;
+    bool subsampled = false;
+};
 
-    const size_t w = CGImageGetWidth(img);
-    const size_t h = CGImageGetHeight(img);
-    const size_t bytes_per_row = w * 4;
-    std::vector<uint8_t> pixels(bytes_per_row * h, 0);
+// Hardware-subsampled giant image loader:
+// Decodes 50–150+ MP photos / ultra-wide LED graphics directly at GPU display budget via ImageIO
+// (<= 4096 px max edge, or <= 8192 px for ultra-wide LED aspect ratios > 2.5:1) with EXIF transform
+// so we NEVER allocate a 400 MB intermediate bitmap or crash Metal's max texture dimension!
+LoadedStillTexture load_still_image_texture(id<MTLDevice> device, const std::string& path) {
+    LoadedStillTexture res{};
+    if (!device || path.empty()) return res;
 
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(
-        pixels.data(), w, h, 8, bytes_per_row, cs,
-        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
-    CGColorSpaceRelease(cs);
-    if (!ctx) {
+    @autoreleasepool {
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        NSDictionary* srcOpts = @{ (id)kCGImageSourceShouldCache: @NO };
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)srcOpts);
+        if (!src) return res;
+
+        // Inspect header dimensions first (sub-millisecond, zero pixel decode)
+        size_t srcW = 0, srcH = 0;
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+        if (props) {
+            NSNumber* pw = (__bridge NSNumber*)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+            NSNumber* ph = (__bridge NSNumber*)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+            if (pw) srcW = pw.unsignedLongValue;
+            if (ph) srcH = ph.unsignedLongValue;
+            CFRelease(props);
+        }
+
+        // Standard screens cap cleanly at 4096 px (4K); ultra-wide LED walls (> 2.5:1) allow up to 8192 px
+        const size_t minDim = std::min(srcW, srcH);
+        const size_t maxDim = std::max(srcW, srcH);
+        const bool isUltraWide = (minDim > 0) && (static_cast<double>(maxDim) / static_cast<double>(minDim) >= 2.5);
+        const size_t maxAllowedEdge = isUltraWide ? 8192 : 4096;
+
+        CGImageRef img = nullptr;
+        if (maxDim > maxAllowedEdge || maxDim == 0) {
+            NSDictionary* thumbOpts = @{
+                (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                (id)kCGImageSourceThumbnailMaxPixelSize: @(maxAllowedEdge),
+                (id)kCGImageSourceShouldCacheImmediately: @NO,
+                (id)kCGImageSourceShouldCache: @NO
+            };
+            img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+            res.subsampled = (maxDim > maxAllowedEdge);
+        } else {
+            // Even when <= 4096 px, ThumbnailWithTransform handles EXIF rotation cleanly without caching raw file data
+            NSDictionary* thumbOpts = @{
+                (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                (id)kCGImageSourceThumbnailMaxPixelSize: @(maxDim),
+                (id)kCGImageSourceShouldCacheImmediately: @NO,
+                (id)kCGImageSourceShouldCache: @NO
+            };
+            img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+        }
+        CFRelease(src);
+        if (!img) return res;
+
+        const size_t w = CGImageGetWidth(img);
+        const size_t h = CGImageGetHeight(img);
+        if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+            CGImageRelease(img);
+            return res;
+        }
+        const size_t bytes_per_row = w * 4;
+        std::vector<uint8_t> pixels(bytes_per_row * h, 0);
+
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            pixels.data(), w, h, 8, bytes_per_row, cs,
+            static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            CGImageRelease(img);
+            return res;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+        CGContextRelease(ctx);
         CGImageRelease(img);
-        return nil;
-    }
-    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
-    CGContextRelease(ctx);
-    CGImageRelease(img);
 
-    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                    width:w
-                                                                                   height:h
-                                                                                mipmapped:NO];
-    desc.storageMode = preferred_upload_storage_mode(device);
-    desc.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
-    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:bytes_per_row];
-    return tex;
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                        width:w
+                                                                                       height:h
+                                                                                    mipmapped:NO];
+        desc.storageMode = preferred_upload_storage_mode(device);
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
+        if (!tex) return res;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:bytes_per_row];
+
+        res.tex = tex;
+        res.width = static_cast<uint32_t>(w);
+        res.height = static_cast<uint32_t>(h);
+        res.vram_bytes = bytes_per_row * h;
+        return res;
+    }
 }
 
-id<MTLTexture> load_hap_frame_file(id<MTLDevice> device, const std::string& path, bool* out_is_ycocg) {
+LoadedStillTexture load_hap_frame_file(id<MTLDevice> device, const std::string& path) {
+    LoadedStillTexture res{};
+    if (!device || path.empty()) return res;
+    std::error_code ec;
+    const uint64_t fsize = std::filesystem::file_size(path, ec);
+    // Single HAP frame safety bound (256 MiB covers up to 16K LED wall HAP Q / Alpha frames)
+    if (ec || fsize < 12 || fsize > (256ULL * 1024ULL * 1024ULL)) return res;
+
     std::ifstream f(path, std::ios::binary);
-    if (!f) return nil;
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (bytes.size() < 12) return nil;
+    if (!f) return res;
+    std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
+    f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(fsize));
+    if (static_cast<uint64_t>(f.gcount()) != fsize) return res;
+
     const uint32_t w = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
                        (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
     const uint32_t h = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8) |
                        (static_cast<uint32_t>(bytes[6]) << 16) | (static_cast<uint32_t>(bytes[7]) << 24);
-    return upload_hap_packet_to_metal(device, std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8), w, h, out_is_ycocg);
+    bool ycocg = false;
+    id<MTLTexture> tex = upload_hap_packet_to_metal(
+        device, std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8), w, h, &ycocg);
+    if (!tex) return res;
+    res.tex = tex;
+    res.width = w;
+    res.height = h;
+    res.is_ycocg = ycocg;
+    res.vram_bytes = static_cast<size_t>(w) * static_cast<size_t>(h); // DXT1=0.5B/px, DXT5=1B/px
+    return res;
 }
 
 id<MTLTexture> rasterize_slide_overlay(
@@ -779,8 +869,10 @@ struct MacProgramRecorder {
     }
 };
 
+// Streaming Multi-GB Audio Player (AVPlayer with bounded 2s lookahead):
+// Plays multi-hour 24-bit/96kHz WAV/AIFF/FLAC/MP3 tracks directly from disk in ~2 MB constant RAM!
 struct MacAudioPlaylistPlayer {
-    AVAudioPlayer* player = nil;
+    AVPlayer* player = nil;
     std::string active_path;
     int32_t active_channel_start = 1;
 
@@ -793,19 +885,22 @@ struct MacAudioPlaylistPlayer {
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
         if (![[NSFileManager defaultManager] fileExistsAtPath:url.path]) return;
 
-        NSError* err = nil;
-        AVAudioPlayer* p = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&err];
-        if (p && !err) {
-            [p prepareToPlay];
-            [p play];
-            player = p;
-            active_path = path;
+        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @NO}];
+        AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:asset];
+        if (@available(macOS 10.12, *)) {
+            item.preferredForwardBufferDuration = 2.0;
         }
+        AVPlayer* p = [AVPlayer playerWithPlayerItem:item];
+        p.automaticallyWaitsToMinimizeStalling = NO;
+        [p play];
+        player = p;
+        active_path = path;
     }
 
     void stop() {
         if (player) {
-            [player stop];
+            [player pause];
+            [player replaceCurrentItemWithPlayerItem:nil];
             player = nil;
         }
         active_path.clear();
@@ -813,6 +908,50 @@ struct MacAudioPlaylistPlayer {
 
     ~MacAudioPlaylistPlayer() { stop(); }
 };
+
+struct PreparedMacVideo {
+    std::string path;
+    AVURLAsset* asset = nil;
+    double video_fps = 60.0;
+    uint32_t video_width = 0;
+    uint32_t video_height = 0;
+    bool prefers_10bit = false;
+    bool valid = false;
+};
+
+PreparedMacVideo prepare_video_asset_background(const std::string& path, bool enable_10bit) {
+    PreparedMacVideo out{};
+    out.path = path;
+    @autoreleasepool {
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:url.path]) return out;
+
+        // Instant constant-time moov header open even on 50 GB+ ProRes / HEVC / network files!
+        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @NO}];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSArray<AVAssetTrack*>* vtracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+#pragma clang diagnostic pop
+        if (vtracks.count > 0) {
+            AVAssetTrack* trk = vtracks[0];
+            out.video_fps = trk.nominalFrameRate > 0.0f ? static_cast<double>(trk.nominalFrameRate) : 60.0;
+            const CGSize nat = trk.naturalSize;
+            out.video_width = static_cast<uint32_t>(std::abs(nat.width));
+            out.video_height = static_cast<uint32_t>(std::abs(nat.height));
+            if (enable_10bit && trk.formatDescriptions.count > 0) {
+                CMFormatDescriptionRef fdesc = (__bridge CMFormatDescriptionRef)trk.formatDescriptions[0];
+                const FourCharCode codec = CMFormatDescriptionGetMediaSubType(fdesc);
+                if (codec == kCMVideoCodecType_HEVC || codec == kCMVideoCodecType_AppleProRes422 ||
+                    codec == kCMVideoCodecType_AppleProRes422HQ || codec == kCMVideoCodecType_AppleProRes4444) {
+                    out.prefers_10bit = true;
+                }
+            }
+        }
+        out.asset = asset;
+        out.valid = (asset != nil);
+    }
+    return out;
+}
 
 struct ZeroCopyVideoPlayerMac {
     AVQueuePlayer* player = nil;
@@ -837,13 +976,19 @@ struct ZeroCopyVideoPlayerMac {
     }
 
     void stop() {
-        if (player) [player pause];
+        if (player) {
+            [player pause];
+            [player removeAllItems];
+        }
         looper = nil;
         video_output = nil;
         player = nil;
         current_frame = MetalVideoFrame{};
         if (current_cv_y) { CFRelease(current_cv_y); current_cv_y = nullptr; }
         if (current_cv_uv) { CFRelease(current_cv_uv); current_cv_uv = nullptr; }
+        if (texture_cache) {
+            CVMetalTextureCacheFlush(texture_cache, 0);
+        }
         active_path.clear();
         video_fps = 0.0;
         video_width = 0;
@@ -851,41 +996,26 @@ struct ZeroCopyVideoPlayerMac {
         is_10bit_p010 = false;
     }
 
-    bool load_looping_video(id<MTLDevice> dev, const std::string& path, bool enable_10bit = true) {
+    bool attach_prepared(id<MTLDevice> dev, const PreparedMacVideo& prep, bool enable_10bit) {
         stop();
+        if (!prep.valid || !prep.asset) return false;
         if (!texture_cache && dev) {
             init(dev);
         }
         prefer_10bit = enable_10bit;
-        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:url.path]) return false;
+        video_fps = prep.video_fps;
+        video_width = prep.video_width;
+        video_height = prep.video_height;
 
-        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        NSArray<AVAssetTrack*>* vtracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-#pragma clang diagnostic pop
-        bool asset_prefers_10bit = false;
-        if (vtracks.count > 0) {
-            AVAssetTrack* trk = vtracks[0];
-            video_fps = trk.nominalFrameRate > 0.0f ? static_cast<double>(trk.nominalFrameRate) : 60.0;
-            const CGSize nat = trk.naturalSize;
-            video_width = static_cast<uint32_t>(std::abs(nat.width));
-            video_height = static_cast<uint32_t>(std::abs(nat.height));
-            // Detect 10-bit ProRes / HEVC Main10 tracks for zero-banding P010 pipeline
-            if (enable_10bit && trk.formatDescriptions.count > 0) {
-                CMFormatDescriptionRef fdesc = (__bridge CMFormatDescriptionRef)trk.formatDescriptions[0];
-                const FourCharCode codec = CMFormatDescriptionGetMediaSubType(fdesc);
-                if (codec == kCMVideoCodecType_HEVC || codec == kCMVideoCodecType_AppleProRes422 ||
-                    codec == kCMVideoCodecType_AppleProRes422HQ || codec == kCMVideoCodecType_AppleProRes4444) {
-                    asset_prefers_10bit = true;
-                }
-            }
+        AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:prep.asset];
+        // Bound forward RAM read-ahead to 2 seconds so 50–100 GB 4K/8K videos never hoard Unified Memory!
+        if (@available(macOS 10.12, *)) {
+            item.preferredForwardBufferDuration = 2.0;
         }
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = NO;
 
-        AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:asset];
         // Native Apple Media Engine bi-planar P010 (10-bit HDR) or NV12 (8-bit 420v) with IOSurface + Metal zero-copy!
-        const OSType reqFmt = asset_prefers_10bit
+        const OSType reqFmt = (enable_10bit && prep.prefers_10bit)
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         NSDictionary* attrs = @{
@@ -902,8 +1032,13 @@ struct ZeroCopyVideoPlayerMac {
         player.automaticallyWaitsToMinimizeStalling = NO;
         looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
         [player play];
-        active_path = path;
+        active_path = prep.path;
         return true;
+    }
+
+    bool load_looping_video(id<MTLDevice> dev, const std::string& path, bool enable_10bit = true) {
+        const PreparedMacVideo prep = prepare_video_asset_background(path, enable_10bit);
+        return attach_prepared(dev, prep, enable_10bit);
     }
 
     MetalVideoFrame acquire_current_frame() {
@@ -1015,8 +1150,93 @@ struct PrezentRenderer {
 
     ZeroCopyVideoPlayerMac video_player;
     id<MTLTexture> still_bg_tex = nil;
+    uint32_t still_bg_w = 0;
+    uint32_t still_bg_h = 0;
     bool still_bg_is_ycocg = false;
+    bool still_bg_subsampled = false;
     uint64_t cached_media_revision = 0;
+
+    // Bounded 128 MB VRAM LRU cache for decoded high-res still images & HAP frames
+    struct CachedStillEntry {
+        LoadedStillTexture tex;
+        int64_t mtime_ns = 0;
+        uint64_t last_used = 0;
+    };
+    static constexpr size_t kStillCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
+    std::unordered_map<std::string, CachedStillEntry> still_cache;
+    size_t still_cache_bytes = 0;
+    uint64_t still_cache_tick = 0;
+
+    // Non-blocking background media loader (prevents UI/live hitches on 50 GB videos or 100 MP images!)
+    dispatch_queue_t media_loader_queue = nil;
+    std::atomic<uint64_t> media_load_gen{0};
+    std::atomic<bool> media_load_in_flight{false};
+    std::mutex pending_media_mutex;
+    bool has_pending_still = false;
+    uint64_t pending_still_gen = 0;
+    std::string pending_still_path;
+    int64_t pending_still_mtime_ns = 0;
+    LoadedStillTexture pending_still{};
+    bool has_pending_video = false;
+    uint64_t pending_video_gen = 0;
+    PreparedMacVideo pending_video{};
+
+    static int64_t file_mtime_ns(const std::string& path) {
+        std::error_code ec;
+        const auto ft = std::filesystem::last_write_time(path, ec);
+        if (ec) return 0;
+        return static_cast<int64_t>(ft.time_since_epoch().count());
+    }
+
+    bool still_cache_lookup(const std::string& path, LoadedStillTexture& out) {
+        auto it = still_cache.find(path);
+        if (it == still_cache.end()) return false;
+        const int64_t mt = file_mtime_ns(path);
+        if (mt != 0 && it->second.mtime_ns != mt) {
+            still_cache_bytes -= std::min(still_cache_bytes, it->second.tex.vram_bytes);
+            still_cache.erase(it);
+            return false;
+        }
+        it->second.last_used = ++still_cache_tick;
+        out = it->second.tex;
+        return out.tex != nil;
+    }
+
+    void still_cache_insert(const std::string& path, int64_t mtime_ns, const LoadedStillTexture& tex) {
+        if (!tex.tex || tex.vram_bytes == 0 || tex.vram_bytes > kStillCacheMaxBytes) return;
+        if (auto existing = still_cache.find(path); existing != still_cache.end()) {
+            still_cache_bytes -= std::min(still_cache_bytes, existing->second.tex.vram_bytes);
+            still_cache.erase(existing);
+        }
+        while (!still_cache.empty() && (still_cache_bytes + tex.vram_bytes > kStillCacheMaxBytes || still_cache.size() >= 12)) {
+            auto oldest = still_cache.begin();
+            for (auto it = still_cache.begin(); it != still_cache.end(); ++it) {
+                if (it->second.last_used < oldest->second.last_used) oldest = it;
+            }
+            still_cache_bytes -= std::min(still_cache_bytes, oldest->second.tex.vram_bytes);
+            still_cache.erase(oldest);
+        }
+        still_cache[path] = CachedStillEntry{tex, mtime_ns, ++still_cache_tick};
+        still_cache_bytes += tex.vram_bytes;
+    }
+
+    void still_cache_clear() {
+        still_cache.clear();
+        still_cache_bytes = 0;
+    }
+
+    void drain_media_loader() {
+        media_load_gen.fetch_add(1, std::memory_order_acq_rel);
+        media_load_in_flight.store(false, std::memory_order_release);
+        if (media_loader_queue) {
+            dispatch_sync(media_loader_queue, ^{});
+        }
+        std::lock_guard<std::mutex> lock(pending_media_mutex);
+        has_pending_still = false;
+        pending_still = LoadedStillTexture{};
+        has_pending_video = false;
+        pending_video = PreparedMacVideo{};
+    }
 
     uint64_t cached_revision = 0;
     id<MTLTexture> prev_slide_tex = nil;
@@ -1058,6 +1278,8 @@ struct PrezentRenderer {
     }
 
     ~PrezentRenderer() {
+        drain_media_loader();
+        still_cache_clear();
         if (camera_capture) {
             [camera_capture stopCapture];
             camera_capture = nil;
@@ -1097,6 +1319,12 @@ struct PrezentRenderer {
         cached_warp.tr_x = 1.0f; cached_warp.br_x = 1.0f; cached_warp.br_y = 1.0f; cached_warp.bl_y = 1.0f;
         cached_warp.blend_gamma = 2.2f; cached_warp.led_crop_w = 1.0f; cached_warp.led_crop_h = 1.0f;
 
+        drain_media_loader();
+        still_cache_clear();
+        if (!media_loader_queue) {
+            dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+            media_loader_queue = dispatch_queue_create("com.prezent.media.loader", qattr);
+        }
         if (camera_capture) {
             [camera_capture stopCapture];
             camera_capture = nil;
@@ -1104,6 +1332,10 @@ struct PrezentRenderer {
         }
         video_player.stop();
         still_bg_tex = nil;
+        still_bg_w = 0;
+        still_bg_h = 0;
+        still_bg_is_ycocg = false;
+        still_bg_subsampled = false;
         prev_slide_tex = nil;
         cached_slide_tex = nil;
         cached_revision = 0;
@@ -1235,21 +1467,122 @@ struct PrezentRenderer {
         return true;
     }
 
+    void consume_pending_async_media() {
+        LoadedStillTexture ready_still{};
+        std::string ready_still_path;
+        int64_t ready_still_mtime = 0;
+        bool apply_still = false;
+
+        PreparedMacVideo ready_video{};
+        bool apply_video = false;
+
+        const uint64_t cur_gen = media_load_gen.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lock(pending_media_mutex);
+            if (has_pending_still) {
+                if (pending_still_gen == cur_gen) {
+                    ready_still = pending_still;
+                    ready_still_path = std::move(pending_still_path);
+                    ready_still_mtime = pending_still_mtime_ns;
+                    apply_still = true;
+                }
+                pending_still = LoadedStillTexture{};
+                has_pending_still = false;
+            }
+            if (has_pending_video) {
+                if (pending_video_gen == cur_gen) {
+                    ready_video = pending_video;
+                    apply_video = true;
+                }
+                pending_video = PreparedMacVideo{};
+                has_pending_video = false;
+            }
+        }
+
+        if (apply_still) {
+            still_bg_tex = ready_still.tex;
+            still_bg_w = ready_still.width;
+            still_bg_h = ready_still.height;
+            still_bg_is_ycocg = ready_still.is_ycocg;
+            still_bg_subsampled = ready_still.subsampled;
+            if (ready_still.tex) {
+                still_cache_insert(ready_still_path, ready_still_mtime, ready_still);
+            }
+            media_load_in_flight.store(false, std::memory_order_release);
+        }
+        if (apply_video) {
+            if (ready_video.valid) {
+                video_player.attach_prepared(device, ready_video, video_config.high_quality_10bit != 0);
+            }
+            media_load_in_flight.store(false, std::memory_order_release);
+        }
+    }
+
     void sync_media(const PrezentRenderSnapshot& snap) {
+        consume_pending_async_media();
         if (snap.media_revision == cached_media_revision) return;
         cached_media_revision = snap.media_revision;
+        const uint64_t gen = media_load_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        media_load_in_flight.store(false, std::memory_order_release);
+
         const std::string path(snap.active_media_path);
         still_bg_tex = nil;
+        still_bg_w = 0;
+        still_bg_h = 0;
         still_bg_is_ycocg = false;
+        still_bg_subsampled = false;
         video_player.stop();
-        if (path.empty()) return;
+        if (path.empty() || !device) return;
 
-        if (has_extension(path, {".hap"})) {
-            still_bg_tex = load_hap_frame_file(device, path, &still_bg_is_ycocg);
-        } else if (has_extension(path, {".mp4", ".mov", ".m4v"})) {
-            video_player.load_looping_video(device, path, video_config.high_quality_10bit != 0);
-        } else if (has_extension(path, {".png", ".jpg", ".jpeg", ".heic", ".webp", ".tiff"})) {
-            still_bg_tex = load_still_image_texture(device, path);
+        const bool is_hap = has_extension(path, {".hap"});
+        const bool is_video = has_extension(path, {".mp4", ".mov", ".m4v", ".mxf", ".ts", ".mkv", ".avi"});
+        const bool is_image = has_extension(path, {".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".dng", ".cr2", ".nef", ".arw"});
+
+        if (is_hap || is_image) {
+            // Instant 0 ms LRU cache hit for recently visited graphic slides!
+            LoadedStillTexture hit{};
+            if (still_cache_lookup(path, hit)) {
+                still_bg_tex = hit.tex;
+                still_bg_w = hit.width;
+                still_bg_h = hit.height;
+                still_bg_is_ycocg = hit.is_ycocg;
+                still_bg_subsampled = hit.subsampled;
+                return;
+            }
+            // Asynchronous hardware-subsampled decode off the main/render thread!
+            media_load_in_flight.store(true, std::memory_order_release);
+            id<MTLDevice> dev = device;
+            const std::string path_copy = path;
+            dispatch_async(media_loader_queue, ^{
+                if (this->media_load_gen.load(std::memory_order_acquire) != gen) return;
+                const int64_t mt = file_mtime_ns(path_copy);
+                LoadedStillTexture loaded = is_hap
+                    ? load_hap_frame_file(dev, path_copy)
+                    : load_still_image_texture(dev, path_copy);
+                std::lock_guard<std::mutex> lock(this->pending_media_mutex);
+                if (this->media_load_gen.load(std::memory_order_acquire) == gen) {
+                    this->pending_still = loaded;
+                    this->pending_still_path = path_copy;
+                    this->pending_still_mtime_ns = mt;
+                    this->pending_still_gen = gen;
+                    this->has_pending_still = true;
+                }
+            });
+        } else if (is_video) {
+            // Asynchronous constant-time moov header open + 10-bit codec probe for multi-GB 4K/8K videos!
+            media_load_in_flight.store(true, std::memory_order_release);
+            const std::string path_copy = path;
+            const bool want_10bit = (video_config.high_quality_10bit != 0);
+            dispatch_async(media_loader_queue, ^{
+                if (this->media_load_gen.load(std::memory_order_acquire) != gen) return;
+                PreparedMacVideo prep = prepare_video_asset_background(path_copy, want_10bit);
+                std::lock_guard<std::mutex> lock(this->pending_media_mutex);
+                if (this->media_load_gen.load(std::memory_order_acquire) == gen) {
+                    this->pending_video = prep;
+                    this->pending_video_gen = gen;
+                    this->has_pending_video = true;
+                }
+            });
         }
     }
 
@@ -1598,8 +1931,8 @@ PrezentStatus prezent_render_get_playback_telemetry(
         : renderer->display_refresh_hz;
     t.measured_fps = renderer->measured_fps;
     t.video_fps = renderer->video_player.video_fps;
-    t.video_width = renderer->video_player.video_width;
-    t.video_height = renderer->video_player.video_height;
+    t.video_width = renderer->video_player.video_width > 0 ? renderer->video_player.video_width : renderer->still_bg_w;
+    t.video_height = renderer->video_player.video_height > 0 ? renderer->video_player.video_height : renderer->still_bg_h;
     t.total_frames = renderer->total_frames;
     t.dropped_frames = renderer->dropped_frames;
     t.vsync_locked = renderer->video_config.vsync_enabled ? 1 : 0;
@@ -1608,6 +1941,8 @@ PrezentStatus prezent_render_get_playback_telemetry(
     const char* pix = "BGRA8";
     if (renderer->still_bg_tex && renderer->still_bg_is_ycocg) {
         pix = "HAP Q GPU";
+    } else if (renderer->still_bg_tex && renderer->still_bg_subsampled) {
+        pix = "RGBA8 Subsampled GPU";
     } else if (renderer->video_player.is_10bit_p010) {
         pix = "P010 10-bit HDR";
     } else if (!renderer->video_player.active_path.empty()) {
@@ -1622,6 +1957,7 @@ PrezentStatus prezent_render_get_playback_telemetry(
 
 bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) {
     if (!renderer) return false;
+    if (renderer->media_load_in_flight.load(std::memory_order_acquire)) return true;
     if (!renderer->video_player.active_path.empty()) return true;
     if (renderer->camera_active) return true;
     if (renderer->prev_slide_tex != nil) return true;

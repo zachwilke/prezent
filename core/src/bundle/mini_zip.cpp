@@ -3,22 +3,36 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 
 namespace prezent::bundle {
 
-uint32_t crc32(std::span<const uint8_t> data) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (uint8_t b : data) {
-        crc ^= b;
-        for (int i = 0; i < 8; ++i) {
-            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-        }
-    }
-    return ~crc;
-}
-
 namespace {
+
+constexpr uint32_t kZipLocalSig       = 0x04034B50u;
+constexpr uint32_t kZipCentralSig     = 0x02014B50u;
+constexpr uint32_t kZipEocdSig        = 0x06054B50u;
+constexpr uint32_t kZip64EocdSig      = 0x06064B50u;
+constexpr uint32_t kZip64LocatorSig   = 0x07064B50u;
+constexpr uint64_t kZip32Max          = 0xFFFFFFFFULL;
+constexpr size_t   kStreamChunkBytes  = 1024u * 1024u; // 1 MiB constant streaming buffer
+
+const std::array<uint32_t, 256>& crc32_table() {
+    static const std::array<uint32_t, 256> kTable = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    return kTable;
+}
 
 uint16_t read_u16_le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -29,6 +43,11 @@ uint32_t read_u32_le(const uint8_t* p) {
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t read_u64_le(const uint8_t* p) {
+    return static_cast<uint64_t>(read_u32_le(p)) |
+           (static_cast<uint64_t>(read_u32_le(p + 4)) << 32);
 }
 
 void write_u16_le(std::vector<uint8_t>& out, uint16_t v) {
@@ -43,17 +62,62 @@ void write_u32_le(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
 }
 
-// Compact, bounds-checked RFC 1951 Huffman + Deflate Inflate reader
-struct BitReader {
-    std::span<const uint8_t> data;
-    size_t byte_pos = 0;
+void write_u64_le(std::vector<uint8_t>& out, uint64_t v) {
+    write_u32_le(out, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+    write_u32_le(out, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFULL));
+}
+
+// Streaming BitReader supporting both in-memory spans and chunked std::istream input
+struct StreamBitReader {
+    std::span<const uint8_t> mem_span;
+    std::istream* stream = nullptr;
+    uint64_t stream_remaining = 0;
+    std::array<uint8_t, 65536> buf{};
+    size_t buf_pos = 0;
+    size_t buf_len = 0;
     uint32_t bit_buf = 0;
     int bit_count = 0;
 
+    static StreamBitReader from_memory(std::span<const uint8_t> data) {
+        StreamBitReader br;
+        br.mem_span = data;
+        br.buf_pos = 0;
+        br.buf_len = data.size();
+        return br;
+    }
+
+    static StreamBitReader from_stream(std::istream& in, uint64_t comp_bytes) {
+        StreamBitReader br;
+        br.stream = &in;
+        br.stream_remaining = comp_bytes;
+        return br;
+    }
+
+    bool next_byte(uint8_t& b) {
+        if (!stream) {
+            if (buf_pos >= mem_span.size()) return false;
+            b = mem_span[buf_pos++];
+            return true;
+        }
+        if (buf_pos >= buf_len) {
+            if (stream_remaining == 0) return false;
+            const size_t to_read = static_cast<size_t>(std::min<uint64_t>(buf.size(), stream_remaining));
+            stream->read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(to_read));
+            const std::streamsize got = stream->gcount();
+            if (got <= 0) return false;
+            buf_pos = 0;
+            buf_len = static_cast<size_t>(got);
+            stream_remaining -= static_cast<uint64_t>(got);
+        }
+        b = buf[buf_pos++];
+        return true;
+    }
+
     bool read_bits(int n, uint32_t& out) {
         while (bit_count < n) {
-            if (byte_pos >= data.size()) return false;
-            bit_buf |= static_cast<uint32_t>(data[byte_pos++]) << bit_count;
+            uint8_t byte = 0;
+            if (!next_byte(byte)) return false;
+            bit_buf |= static_cast<uint32_t>(byte) << bit_count;
             bit_count += 8;
         }
         out = bit_buf & ((1u << n) - 1u);
@@ -94,7 +158,7 @@ struct HuffmanTree {
         return true;
     }
 
-    bool decode(BitReader& br, int& out_sym) const {
+    bool decode(StreamBitReader& br, int& out_sym) const {
         int code = 0;
         int first = 0;
         int index = 0;
@@ -116,8 +180,73 @@ struct HuffmanTree {
     }
 };
 
-bool decode_huffman_block(BitReader& br, const HuffmanTree& litlen, const HuffmanTree& dist,
-                          std::vector<uint8_t>& out, size_t max_output_bytes) {
+// Bounded 64 KiB rolling LZ77 sliding window: allows streaming multi-GB Deflate payloads in ~64 KiB RAM
+struct SlidingOutputWindow {
+    static constexpr size_t kWindowKeep = 32768;
+    static constexpr size_t kFlushThreshold = 65536;
+
+    std::vector<uint8_t> ring;
+    size_t unflushed_start = 0;
+    uint64_t total_emitted = 0;
+    uint64_t max_output_bytes = 0;
+    std::function<bool(const uint8_t*, size_t)> sink;
+
+    SlidingOutputWindow(uint64_t limit, std::function<bool(const uint8_t*, size_t)> fn)
+        : max_output_bytes(limit), sink(std::move(fn)) {
+        ring.reserve(kFlushThreshold + 1024);
+    }
+
+    bool emit_byte(uint8_t b) {
+        if (total_emitted >= max_output_bytes) return false;
+        ring.push_back(b);
+        ++total_emitted;
+        if (ring.size() - unflushed_start >= kFlushThreshold) {
+            return flush_chunk();
+        }
+        return true;
+    }
+
+    bool copy_backref(size_t distance, size_t length) {
+        if (distance == 0 || distance > ring.size() || total_emitted + length > max_output_bytes) {
+            return false;
+        }
+        for (size_t i = 0; i < length; ++i) {
+            ring.push_back(ring[ring.size() - distance]);
+            ++total_emitted;
+            if (ring.size() - unflushed_start >= kFlushThreshold) {
+                if (!flush_chunk()) return false;
+            }
+        }
+        return true;
+    }
+
+    bool flush_chunk() {
+        const size_t pending = ring.size() - unflushed_start;
+        if (pending > 0) {
+            if (!sink(ring.data() + unflushed_start, pending)) return false;
+            unflushed_start = ring.size();
+        }
+        if (ring.size() > kWindowKeep) {
+            const size_t drop = ring.size() - kWindowKeep;
+            std::memmove(ring.data(), ring.data() + drop, kWindowKeep);
+            ring.resize(kWindowKeep);
+            unflushed_start = kWindowKeep;
+        }
+        return true;
+    }
+
+    bool finish() {
+        const size_t pending = ring.size() - unflushed_start;
+        if (pending > 0) {
+            if (!sink(ring.data() + unflushed_start, pending)) return false;
+            unflushed_start = ring.size();
+        }
+        return true;
+    }
+};
+
+bool decode_huffman_block(StreamBitReader& br, const HuffmanTree& litlen, const HuffmanTree& dist,
+                          SlidingOutputWindow& win) {
     static constexpr uint16_t kLenBase[29] = {
         3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258
     };
@@ -136,8 +265,7 @@ bool decode_huffman_block(BitReader& br, const HuffmanTree& litlen, const Huffma
         int sym = 0;
         if (!litlen.decode(br, sym)) return false;
         if (sym < 256) {
-            if (out.size() >= max_output_bytes) return false;
-            out.push_back(static_cast<uint8_t>(sym));
+            if (!win.emit_byte(static_cast<uint8_t>(sym))) return false;
         } else if (sym == 256) {
             return true;
         } else {
@@ -152,21 +280,12 @@ bool decode_huffman_block(BitReader& br, const HuffmanTree& litlen, const Huffma
             uint32_t dextra = 0;
             if (kDistExtra[dist_sym] > 0 && !br.read_bits(kDistExtra[dist_sym], dextra)) return false;
             const size_t distance = static_cast<size_t>(kDistBase[dist_sym]) + dextra;
-            if (distance == 0 || distance > out.size() || out.size() + length > max_output_bytes) return false;
-
-            for (size_t i = 0; i < length; ++i) {
-                out.push_back(out[out.size() - distance]);
-            }
+            if (!win.copy_backref(distance, length)) return false;
         }
     }
 }
 
-} // namespace
-
-bool inflate_raw(std::span<const uint8_t> compressed, std::vector<uint8_t>& out, size_t max_output_bytes) {
-    out.clear();
-    BitReader br{compressed};
-
+bool inflate_core(StreamBitReader& br, SlidingOutputWindow& win) {
     uint32_t bfinal = 0;
     do {
         uint32_t btype = 0;
@@ -174,15 +293,18 @@ bool inflate_raw(std::span<const uint8_t> compressed, std::vector<uint8_t>& out,
 
         if (btype == 0) {
             br.align_byte();
-            if (br.byte_pos + 4 > compressed.size()) return false;
-            const uint16_t len = read_u16_le(compressed.data() + br.byte_pos);
-            const uint16_t nlen = read_u16_le(compressed.data() + br.byte_pos + 2);
-            br.byte_pos += 4;
+            uint8_t hdr[4]{};
+            for (int i = 0; i < 4; ++i) {
+                if (!br.next_byte(hdr[i])) return false;
+            }
+            const uint16_t len = read_u16_le(hdr);
+            const uint16_t nlen = read_u16_le(hdr + 2);
             if (static_cast<uint16_t>(~len) != nlen) return false;
-            if (br.byte_pos + len > compressed.size() || out.size() + len > max_output_bytes) return false;
-            out.insert(out.end(), compressed.begin() + static_cast<ptrdiff_t>(br.byte_pos),
-                       compressed.begin() + static_cast<ptrdiff_t>(br.byte_pos + len));
-            br.byte_pos += len;
+            for (uint16_t i = 0; i < len; ++i) {
+                uint8_t byte = 0;
+                if (!br.next_byte(byte)) return false;
+                if (!win.emit_byte(byte)) return false;
+            }
         } else if (btype == 1) {
             uint8_t lit_lens[288];
             for (int i = 0; i <= 143; ++i) lit_lens[i] = 8;
@@ -193,7 +315,7 @@ bool inflate_raw(std::span<const uint8_t> compressed, std::vector<uint8_t>& out,
             std::memset(dist_lens, 5, sizeof(dist_lens));
             HuffmanTree lt, dt;
             if (!lt.build(lit_lens, 288) || !dt.build(dist_lens, 32)) return false;
-            if (!decode_huffman_block(br, lt, dt, out, max_output_bytes)) return false;
+            if (!decode_huffman_block(br, lt, dt, win)) return false;
         } else if (btype == 2) {
             uint32_t hlit = 0, hdist = 0, hclen = 0;
             if (!br.read_bits(5, hlit) || !br.read_bits(5, hdist) || !br.read_bits(4, hclen)) return false;
@@ -245,13 +367,70 @@ bool inflate_raw(std::span<const uint8_t> compressed, std::vector<uint8_t>& out,
 
             HuffmanTree lt, dt;
             if (!lt.build(all_lens.data(), nlit) || !dt.build(all_lens.data() + nlit, ndist)) return false;
-            if (!decode_huffman_block(br, lt, dt, out, max_output_bytes)) return false;
+            if (!decode_huffman_block(br, lt, dt, win)) return false;
         } else {
             return false;
         }
     } while (bfinal == 0);
 
-    return true;
+    return win.finish();
+}
+
+void parse_zip64_extra_field(
+    std::span<const uint8_t> extra,
+    uint64_t& uncomp_size,
+    uint64_t& comp_size,
+    uint64_t& local_offset) {
+    size_t p = 0;
+    while (p + 4 <= extra.size()) {
+        const uint16_t header_id = read_u16_le(extra.data() + p);
+        const uint16_t data_len = read_u16_le(extra.data() + p + 2);
+        p += 4;
+        if (p + data_len > extra.size()) break;
+        if (header_id == 0x0001u) {
+            size_t fp = p;
+            const size_t fend = p + data_len;
+            if (uncomp_size == kZip32Max && fp + 8 <= fend) {
+                uncomp_size = read_u64_le(extra.data() + fp);
+                fp += 8;
+            }
+            if (comp_size == kZip32Max && fp + 8 <= fend) {
+                comp_size = read_u64_le(extra.data() + fp);
+                fp += 8;
+            }
+            if (local_offset == kZip32Max && fp + 8 <= fend) {
+                local_offset = read_u64_le(extra.data() + fp);
+                fp += 8;
+            }
+            return;
+        }
+        p += data_len;
+    }
+}
+
+} // namespace
+
+uint32_t crc32_update(uint32_t running_crc, std::span<const uint8_t> data) {
+    const auto& tbl = crc32_table();
+    uint32_t crc = running_crc;
+    for (uint8_t b : data) {
+        crc = (crc >> 8) ^ tbl[(crc ^ b) & 0xFFu];
+    }
+    return crc;
+}
+
+uint32_t crc32(std::span<const uint8_t> data) {
+    return ~crc32_update(0xFFFFFFFFu, data);
+}
+
+bool inflate_raw(std::span<const uint8_t> compressed, std::vector<uint8_t>& out, size_t max_output_bytes) {
+    out.clear();
+    StreamBitReader br = StreamBitReader::from_memory(compressed);
+    SlidingOutputWindow win(max_output_bytes, [&](const uint8_t* ptr, size_t len) {
+        out.insert(out.end(), ptr, ptr + len);
+        return true;
+    });
+    return inflate_core(br, win);
 }
 
 std::vector<uint8_t> write_zip_memory(const std::vector<ZipEntry>& entries) {
@@ -271,18 +450,17 @@ std::vector<uint8_t> write_zip_memory(const std::vector<ZipEntry>& entries) {
         const uint32_t sz = static_cast<uint32_t>(e.data.size());
         const uint16_t name_len = static_cast<uint16_t>(e.name.size());
 
-        // Local File Header (PK\x03\x04)
-        write_u32_le(out, 0x04034B50u);
-        write_u16_le(out, 20);      // version needed
-        write_u16_le(out, 0x0800);  // UTF-8 filename flag
-        write_u16_le(out, 0);       // compression method 0 (Store)
-        write_u16_le(out, 0);       // mod time
-        write_u16_le(out, 0);       // mod date
+        write_u32_le(out, kZipLocalSig);
+        write_u16_le(out, 20);
+        write_u16_le(out, 0x0800);
+        write_u16_le(out, 0);
+        write_u16_le(out, 0);
+        write_u16_le(out, 0);
         write_u32_le(out, crc);
         write_u32_le(out, sz);
         write_u32_le(out, sz);
         write_u16_le(out, name_len);
-        write_u16_le(out, 0);       // extra len
+        write_u16_le(out, 0);
         out.insert(out.end(), e.name.begin(), e.name.end());
         out.insert(out.end(), e.data.begin(), e.data.end());
 
@@ -291,30 +469,28 @@ std::vector<uint8_t> write_zip_memory(const std::vector<ZipEntry>& entries) {
 
     const uint32_t cd_offset = static_cast<uint32_t>(out.size());
     for (const auto& c : cdir) {
-        // Central Directory Header (PK\x01\x02)
-        write_u32_le(out, 0x02014B50u);
-        write_u16_le(out, 20);      // version made by
-        write_u16_le(out, 20);      // version needed
-        write_u16_le(out, 0x0800);  // UTF-8
-        write_u16_le(out, 0);       // Store
+        write_u32_le(out, kZipCentralSig);
+        write_u16_le(out, 20);
+        write_u16_le(out, 20);
+        write_u16_le(out, 0x0800);
+        write_u16_le(out, 0);
         write_u16_le(out, 0);
         write_u16_le(out, 0);
         write_u32_le(out, c.crc);
         write_u32_le(out, c.size);
         write_u32_le(out, c.size);
         write_u16_le(out, static_cast<uint16_t>(c.name.size()));
-        write_u16_le(out, 0);       // extra
-        write_u16_le(out, 0);       // comment
-        write_u16_le(out, 0);       // disk start
-        write_u16_le(out, 0);       // internal attrs
-        write_u32_le(out, 0);       // external attrs
+        write_u16_le(out, 0);
+        write_u16_le(out, 0);
+        write_u16_le(out, 0);
+        write_u16_le(out, 0);
+        write_u32_le(out, 0);
         write_u32_le(out, c.local_offset);
         out.insert(out.end(), c.name.begin(), c.name.end());
     }
     const uint32_t cd_size = static_cast<uint32_t>(out.size()) - cd_offset;
 
-    // End of Central Directory (PK\x05\x06)
-    write_u32_le(out, 0x06054B50u);
+    write_u32_le(out, kZipEocdSig);
     write_u16_le(out, 0);
     write_u16_le(out, 0);
     write_u16_le(out, static_cast<uint16_t>(cdir.size()));
@@ -326,22 +502,22 @@ std::vector<uint8_t> write_zip_memory(const std::vector<ZipEntry>& entries) {
 }
 
 bool write_zip_file(const std::string& dest_path, const std::vector<ZipEntry>& entries) {
-    auto bytes = write_zip_memory(entries);
-    std::ofstream f(dest_path, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return f.good();
+    StreamingZipWriter writer;
+    if (!writer.open(dest_path)) return false;
+    for (const auto& e : entries) {
+        if (!writer.add_entry_memory(e.name, e.data)) return false;
+    }
+    return writer.finalize();
 }
 
 bool read_zip_memory(std::span<const uint8_t> zip_bytes, std::vector<ZipEntry>& out_entries) {
     out_entries.clear();
     if (zip_bytes.size() < 22) return false;
 
-    // Locate End of Central Directory (PK\x05\x06) from the tail
     size_t eocd = std::string::npos;
     const size_t min_pos = zip_bytes.size() > 65557 ? zip_bytes.size() - 65557 : 0;
     for (size_t i = zip_bytes.size() - 22; ; --i) {
-        if (read_u32_le(zip_bytes.data() + i) == 0x06054B50u) {
+        if (read_u32_le(zip_bytes.data() + i) == kZipEocdSig) {
             eocd = i;
             break;
         }
@@ -349,48 +525,59 @@ bool read_zip_memory(std::span<const uint8_t> zip_bytes, std::vector<ZipEntry>& 
     }
     if (eocd == std::string::npos) return false;
 
-    const uint16_t total_entries = read_u16_le(zip_bytes.data() + eocd + 10);
-    const uint32_t cd_size = read_u32_le(zip_bytes.data() + eocd + 12);
-    const uint32_t cd_offset = read_u32_le(zip_bytes.data() + eocd + 16);
-    if (static_cast<uint64_t>(cd_offset) + cd_size > zip_bytes.size()) return false;
+    uint64_t total_entries = read_u16_le(zip_bytes.data() + eocd + 10);
+    uint64_t cd_size = read_u32_le(zip_bytes.data() + eocd + 12);
+    uint64_t cd_offset = read_u32_le(zip_bytes.data() + eocd + 16);
 
-    size_t pos = cd_offset;
-    for (uint16_t i = 0; i < total_entries; ++i) {
+    // Optional ZIP64 EOCD Locator immediately before EOCD
+    if (eocd >= 20 && read_u32_le(zip_bytes.data() + eocd - 20) == kZip64LocatorSig) {
+        const uint64_t z64_off = read_u64_le(zip_bytes.data() + eocd - 12);
+        if (z64_off + 56 <= zip_bytes.size() && read_u32_le(zip_bytes.data() + z64_off) == kZip64EocdSig) {
+            total_entries = read_u64_le(zip_bytes.data() + z64_off + 32);
+            cd_size = read_u64_le(zip_bytes.data() + z64_off + 40);
+            cd_offset = read_u64_le(zip_bytes.data() + z64_off + 48);
+        }
+    }
+
+    if (cd_offset + cd_size > zip_bytes.size()) return false;
+
+    size_t pos = static_cast<size_t>(cd_offset);
+    for (uint64_t i = 0; i < total_entries; ++i) {
         if (pos + 46 > zip_bytes.size()) return false;
-        if (read_u32_le(zip_bytes.data() + pos) != 0x02014B50u) return false;
+        if (read_u32_le(zip_bytes.data() + pos) != kZipCentralSig) return false;
 
         const uint16_t method = read_u16_le(zip_bytes.data() + pos + 10);
-        const uint32_t comp_size = read_u32_le(zip_bytes.data() + pos + 20);
-        const uint32_t uncomp_size = read_u32_le(zip_bytes.data() + pos + 24);
+        uint64_t comp_size = read_u32_le(zip_bytes.data() + pos + 20);
+        uint64_t uncomp_size = read_u32_le(zip_bytes.data() + pos + 24);
         const uint16_t name_len = read_u16_le(zip_bytes.data() + pos + 28);
         const uint16_t extra_len = read_u16_le(zip_bytes.data() + pos + 30);
         const uint16_t comment_len = read_u16_le(zip_bytes.data() + pos + 32);
-        const uint32_t local_off = read_u32_le(zip_bytes.data() + pos + 42);
+        uint64_t local_off = read_u32_le(zip_bytes.data() + pos + 42);
 
         if (pos + 46 + name_len + extra_len + comment_len > zip_bytes.size()) return false;
         std::string name(reinterpret_cast<const char*>(zip_bytes.data() + pos + 46), name_len);
+        if (extra_len > 0) {
+            parse_zip64_extra_field(zip_bytes.subspan(pos + 46 + name_len, extra_len),
+                                    uncomp_size, comp_size, local_off);
+        }
         pos += 46 + name_len + extra_len + comment_len;
 
-        if (static_cast<uint64_t>(local_off) + 30 > zip_bytes.size()) return false;
-        if (read_u32_le(zip_bytes.data() + local_off) != 0x04034B50u) return false;
+        if (local_off + 30 > zip_bytes.size()) return false;
+        if (read_u32_le(zip_bytes.data() + local_off) != kZipLocalSig) return false;
         const uint16_t l_name_len = read_u16_le(zip_bytes.data() + local_off + 26);
         const uint16_t l_extra_len = read_u16_le(zip_bytes.data() + local_off + 28);
-        const size_t data_off = static_cast<size_t>(local_off) + 30 + l_name_len + l_extra_len;
+        const uint64_t data_off = local_off + 30 + l_name_len + l_extra_len;
         if (data_off + comp_size > zip_bytes.size()) return false;
 
-        // Skip directory entries
         if (!name.empty() && name.back() == '/') continue;
 
         ZipEntry entry;
         entry.name = std::move(name);
-        const std::span<const uint8_t> comp_slice = zip_bytes.subspan(data_off, comp_size);
+        const std::span<const uint8_t> comp_slice = zip_bytes.subspan(static_cast<size_t>(data_off), static_cast<size_t>(comp_size));
         if (method == 0) {
             entry.data.assign(comp_slice.begin(), comp_slice.end());
         } else if (method == 8) {
             if (!inflate_raw(comp_slice, entry.data)) return false;
-            if (uncomp_size > 0 && entry.data.size() != uncomp_size) {
-                // Still accept if inflate succeeded and matched payload length, unless drastically off
-            }
         } else {
             continue;
         }
@@ -400,10 +587,448 @@ bool read_zip_memory(std::span<const uint8_t> zip_bytes, std::vector<ZipEntry>& 
 }
 
 bool read_zip_file(const std::string& src_path, std::vector<ZipEntry>& out_entries) {
-    std::ifstream f(src_path, std::ios::binary);
-    if (!f) return false;
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    return read_zip_memory(bytes, out_entries);
+    out_entries.clear();
+    StreamingZipReader reader;
+    if (!reader.open(src_path)) return false;
+    out_entries.reserve(reader.entries().size());
+    for (const auto& info : reader.entries()) {
+        ZipEntry entry;
+        entry.name = info.name;
+        if (!reader.read_entry_memory(info, entry.data, 256ULL * 1024ULL * 1024ULL)) {
+            return false;
+        }
+        out_entries.push_back(std::move(entry));
+    }
+    return true;
+}
+
+// =============================================================================
+// StreamingZipWriter — 64-bit ZIP64, 1 MiB chunked file I/O (handles >100 GB)
+// =============================================================================
+StreamingZipWriter::~StreamingZipWriter() {
+    if (out_.is_open() && !finalized_) {
+        finalize();
+    }
+}
+
+bool StreamingZipWriter::open(const std::string& dest_path) {
+    out_.close();
+    records_.clear();
+    bytes_written_ = 0;
+    finalized_ = false;
+    out_.open(dest_path, std::ios::binary | std::ios::trunc);
+    return out_.good();
+}
+
+bool StreamingZipWriter::add_entry_memory(const std::string& name, std::span<const uint8_t> data, bool force_zip64) {
+    if (!out_.is_open() || finalized_ || name.size() > 65535) return false;
+    const uint64_t local_off = bytes_written_;
+    const uint64_t sz = data.size();
+    const uint32_t crc = crc32(data);
+    const bool use_z64_local = force_zip64 || (sz >= kZip32Max);
+
+    std::vector<uint8_t> hdr;
+    hdr.reserve(64 + name.size());
+    write_u32_le(hdr, kZipLocalSig);
+    write_u16_le(hdr, use_z64_local ? 45 : 20);
+    write_u16_le(hdr, 0x0800); // UTF-8
+    write_u16_le(hdr, 0);      // Store
+    write_u16_le(hdr, 0);
+    write_u16_le(hdr, 0);
+    write_u32_le(hdr, crc);
+    write_u32_le(hdr, use_z64_local ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(sz));
+    write_u32_le(hdr, use_z64_local ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(sz));
+    write_u16_le(hdr, static_cast<uint16_t>(name.size()));
+    write_u16_le(hdr, use_z64_local ? 20 : 0);
+    hdr.insert(hdr.end(), name.begin(), name.end());
+    if (use_z64_local) {
+        write_u16_le(hdr, 0x0001u);
+        write_u16_le(hdr, 16u);
+        write_u64_le(hdr, sz);
+        write_u64_le(hdr, sz);
+    }
+
+    out_.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    if (!data.empty()) {
+        out_.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+    if (!out_.good()) return false;
+
+    bytes_written_ += hdr.size() + sz;
+    records_.push_back(CentralDirRecord{name, crc, sz, local_off, use_z64_local || local_off >= kZip32Max});
+    return true;
+}
+
+bool StreamingZipWriter::add_entry_from_file(const std::string& name, const std::string& src_file_path, bool force_zip64) {
+    if (!out_.is_open() || finalized_ || name.size() > 65535) return false;
+    std::error_code ec;
+    const uint64_t file_size = std::filesystem::file_size(src_file_path, ec);
+    if (ec) return false;
+
+    std::ifstream in(src_file_path, std::ios::binary);
+    if (!in) return false;
+
+    const uint64_t local_off = bytes_written_;
+    const bool use_z64_local = force_zip64 || (file_size >= kZip32Max);
+
+    std::vector<uint8_t> hdr;
+    hdr.reserve(64 + name.size());
+    write_u32_le(hdr, kZipLocalSig);
+    write_u16_le(hdr, use_z64_local ? 45 : 20);
+    write_u16_le(hdr, 0x0800); // UTF-8
+    write_u16_le(hdr, 0);      // Store
+    write_u16_le(hdr, 0);
+    write_u16_le(hdr, 0);
+    write_u32_le(hdr, 0);      // Placeholder CRC — patched in-place after 1-pass stream
+    write_u32_le(hdr, use_z64_local ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(file_size));
+    write_u32_le(hdr, use_z64_local ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(file_size));
+    write_u16_le(hdr, static_cast<uint16_t>(name.size()));
+    write_u16_le(hdr, use_z64_local ? 20 : 0);
+    hdr.insert(hdr.end(), name.begin(), name.end());
+    if (use_z64_local) {
+        write_u16_le(hdr, 0x0001u);
+        write_u16_le(hdr, 16u);
+        write_u64_le(hdr, file_size);
+        write_u64_le(hdr, file_size);
+    }
+
+    out_.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    if (!out_.good()) return false;
+
+    // Single-pass 1 MiB streaming copy + incremental CRC-32 (constant 1 MiB RAM for any multi-GB file!)
+    std::vector<uint8_t> chunk(kStreamChunkBytes);
+    uint32_t running_crc = 0xFFFFFFFFu;
+    uint64_t copied = 0;
+    while (copied < file_size) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), file_size - copied));
+        in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(want));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        const size_t n = static_cast<size_t>(got);
+        running_crc = crc32_update(running_crc, std::span<const uint8_t>(chunk.data(), n));
+        out_.write(reinterpret_cast<const char*>(chunk.data()), got);
+        if (!out_.good()) return false;
+        copied += n;
+    }
+    if (copied != file_size) return false;
+
+    const uint32_t final_crc = ~running_crc;
+    bytes_written_ += hdr.size() + copied;
+
+    // Patch the 4-byte CRC-32 directly inside the Local File Header (offset + 14)
+    uint8_t crc_bytes[4] = {
+        static_cast<uint8_t>(final_crc & 0xFFu),
+        static_cast<uint8_t>((final_crc >> 8) & 0xFFu),
+        static_cast<uint8_t>((final_crc >> 16) & 0xFFu),
+        static_cast<uint8_t>((final_crc >> 24) & 0xFFu)
+    };
+    out_.seekp(static_cast<std::streamoff>(local_off + 14), std::ios::beg);
+    out_.write(reinterpret_cast<const char*>(crc_bytes), 4);
+    out_.seekp(static_cast<std::streamoff>(bytes_written_), std::ios::beg);
+    if (!out_.good()) return false;
+
+    records_.push_back(CentralDirRecord{name, final_crc, copied, local_off, use_z64_local || local_off >= kZip32Max});
+    return true;
+}
+
+bool StreamingZipWriter::finalize(bool force_zip64_eocd) {
+    if (!out_.is_open() || finalized_) return false;
+    finalized_ = true;
+
+    const uint64_t cd_offset = bytes_written_;
+    uint64_t cd_bytes = 0;
+    bool any_zip64 = force_zip64_eocd;
+
+    for (const auto& c : records_) {
+        const bool z64_size = c.zip64 || (c.size >= kZip32Max);
+        const bool z64_off = c.zip64 || (c.local_offset >= kZip32Max);
+        const bool need_extra = z64_size || z64_off;
+        if (need_extra) any_zip64 = true;
+
+        std::vector<uint8_t> extra;
+        if (need_extra) {
+            const uint16_t payload_bytes = static_cast<uint16_t>((z64_size ? 16 : 0) + (z64_off ? 8 : 0));
+            write_u16_le(extra, 0x0001u);
+            write_u16_le(extra, payload_bytes);
+            if (z64_size) {
+                write_u64_le(extra, c.size);
+                write_u64_le(extra, c.size);
+            }
+            if (z64_off) {
+                write_u64_le(extra, c.local_offset);
+            }
+        }
+
+        std::vector<uint8_t> cd;
+        cd.reserve(64 + c.name.size() + extra.size());
+        write_u32_le(cd, kZipCentralSig);
+        write_u16_le(cd, need_extra ? 45 : 20);
+        write_u16_le(cd, need_extra ? 45 : 20);
+        write_u16_le(cd, 0x0800);
+        write_u16_le(cd, 0);
+        write_u16_le(cd, 0);
+        write_u16_le(cd, 0);
+        write_u32_le(cd, c.crc);
+        write_u32_le(cd, z64_size ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(c.size));
+        write_u32_le(cd, z64_size ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(c.size));
+        write_u16_le(cd, static_cast<uint16_t>(c.name.size()));
+        write_u16_le(cd, static_cast<uint16_t>(extra.size()));
+        write_u16_le(cd, 0);
+        write_u16_le(cd, 0);
+        write_u16_le(cd, 0);
+        write_u32_le(cd, 0);
+        write_u32_le(cd, z64_off ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(c.local_offset));
+        cd.insert(cd.end(), c.name.begin(), c.name.end());
+        cd.insert(cd.end(), extra.begin(), extra.end());
+
+        out_.write(reinterpret_cast<const char*>(cd.data()), static_cast<std::streamsize>(cd.size()));
+        cd_bytes += cd.size();
+    }
+    bytes_written_ += cd_bytes;
+
+    const bool write_z64_eocd = any_zip64 ||
+                                (records_.size() >= 0xFFFFu) ||
+                                (cd_offset >= kZip32Max) ||
+                                (cd_bytes >= kZip32Max);
+
+    std::vector<uint8_t> tail;
+    tail.reserve(128);
+    if (write_z64_eocd) {
+        const uint64_t z64_eocd_offset = bytes_written_;
+        // Zip64 EOCD Record (56 bytes)
+        write_u32_le(tail, kZip64EocdSig);
+        write_u64_le(tail, 44ULL);
+        write_u16_le(tail, 45);
+        write_u16_le(tail, 45);
+        write_u32_le(tail, 0);
+        write_u32_le(tail, 0);
+        write_u64_le(tail, static_cast<uint64_t>(records_.size()));
+        write_u64_le(tail, static_cast<uint64_t>(records_.size()));
+        write_u64_le(tail, cd_bytes);
+        write_u64_le(tail, cd_offset);
+
+        // Zip64 EOCD Locator (20 bytes)
+        write_u32_le(tail, kZip64LocatorSig);
+        write_u32_le(tail, 0);
+        write_u64_le(tail, z64_eocd_offset);
+        write_u32_le(tail, 1);
+    }
+
+    // Standard EOCD (22 bytes)
+    write_u32_le(tail, kZipEocdSig);
+    write_u16_le(tail, 0);
+    write_u16_le(tail, 0);
+    const uint16_t cnt16 = records_.size() >= 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(records_.size());
+    write_u16_le(tail, cnt16);
+    write_u16_le(tail, cnt16);
+    write_u32_le(tail, cd_bytes >= kZip32Max ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(cd_bytes));
+    write_u32_le(tail, cd_offset >= kZip32Max ? static_cast<uint32_t>(kZip32Max) : static_cast<uint32_t>(cd_offset));
+    write_u16_le(tail, 0);
+
+    out_.write(reinterpret_cast<const char*>(tail.data()), static_cast<std::streamsize>(tail.size()));
+    out_.flush();
+    const bool ok = out_.good();
+    out_.close();
+    return ok;
+}
+
+// =============================================================================
+// StreamingZipReader — Random-access Central Directory + streaming extract
+// =============================================================================
+void StreamingZipReader::close() {
+    src_path_.clear();
+    file_size_ = 0;
+    is_zip64_ = false;
+    entries_.clear();
+    index_by_name_.clear();
+}
+
+bool StreamingZipReader::open(const std::string& src_path) {
+    close();
+    std::error_code ec;
+    file_size_ = std::filesystem::file_size(src_path, ec);
+    if (ec || file_size_ < 22) return false;
+
+    std::ifstream in(src_path, std::ios::binary);
+    if (!in) return false;
+
+    // Read only the tail window (<= 64 KiB + 22) to locate EOCD without reading the archive!
+    const uint64_t tail_len = std::min<uint64_t>(file_size_, 65557ULL);
+    const uint64_t tail_off = file_size_ - tail_len;
+    std::vector<uint8_t> tail(static_cast<size_t>(tail_len));
+    in.seekg(static_cast<std::streamoff>(tail_off), std::ios::beg);
+    in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail_len));
+    if (in.gcount() != static_cast<std::streamsize>(tail_len)) return false;
+
+    size_t eocd_rel = std::string::npos;
+    for (size_t i = tail.size() - 22; ; --i) {
+        if (read_u32_le(tail.data() + i) == kZipEocdSig) {
+            eocd_rel = i;
+            break;
+        }
+        if (i == 0) break;
+    }
+    if (eocd_rel == std::string::npos) return false;
+
+    uint64_t total_entries = read_u16_le(tail.data() + eocd_rel + 10);
+    uint64_t cd_size = read_u32_le(tail.data() + eocd_rel + 12);
+    uint64_t cd_offset = read_u32_le(tail.data() + eocd_rel + 16);
+
+    // Check for ZIP64 EOCD Locator immediately preceding standard EOCD
+    const uint64_t eocd_abs = tail_off + eocd_rel;
+    if (eocd_abs >= 20) {
+        uint8_t loc[20]{};
+        in.seekg(static_cast<std::streamoff>(eocd_abs - 20), std::ios::beg);
+        in.read(reinterpret_cast<char*>(loc), 20);
+        if (in.gcount() == 20 && read_u32_le(loc) == kZip64LocatorSig) {
+            const uint64_t z64_off = read_u64_le(loc + 8);
+            if (z64_off + 56 <= file_size_) {
+                uint8_t z64[56]{};
+                in.seekg(static_cast<std::streamoff>(z64_off), std::ios::beg);
+                in.read(reinterpret_cast<char*>(z64), 56);
+                if (in.gcount() == 56 && read_u32_le(z64) == kZip64EocdSig) {
+                    total_entries = read_u64_le(z64 + 32);
+                    cd_size = read_u64_le(z64 + 40);
+                    cd_offset = read_u64_le(z64 + 48);
+                    is_zip64_ = true;
+                }
+            }
+        }
+    }
+
+    if (cd_offset + cd_size > file_size_ || cd_size > (256ULL * 1024ULL * 1024ULL)) {
+        return false;
+    }
+
+    std::vector<uint8_t> cd_buf(static_cast<size_t>(cd_size));
+    in.seekg(static_cast<std::streamoff>(cd_offset), std::ios::beg);
+    in.read(reinterpret_cast<char*>(cd_buf.data()), static_cast<std::streamsize>(cd_size));
+    if (in.gcount() != static_cast<std::streamsize>(cd_size)) return false;
+
+    entries_.reserve(static_cast<size_t>(std::min<uint64_t>(total_entries, 65536ULL)));
+    size_t pos = 0;
+    for (uint64_t i = 0; i < total_entries; ++i) {
+        if (pos + 46 > cd_buf.size()) return false;
+        if (read_u32_le(cd_buf.data() + pos) != kZipCentralSig) return false;
+
+        ZipEntryInfo info;
+        info.method = read_u16_le(cd_buf.data() + pos + 10);
+        info.crc = read_u32_le(cd_buf.data() + pos + 16);
+        info.comp_size = read_u32_le(cd_buf.data() + pos + 20);
+        info.uncomp_size = read_u32_le(cd_buf.data() + pos + 24);
+        const uint16_t name_len = read_u16_le(cd_buf.data() + pos + 28);
+        const uint16_t extra_len = read_u16_le(cd_buf.data() + pos + 30);
+        const uint16_t comment_len = read_u16_le(cd_buf.data() + pos + 32);
+        info.local_header_offset = read_u32_le(cd_buf.data() + pos + 42);
+
+        if (pos + 46 + name_len + extra_len + comment_len > cd_buf.size()) return false;
+        info.name.assign(reinterpret_cast<const char*>(cd_buf.data() + pos + 46), name_len);
+        if (extra_len > 0) {
+            parse_zip64_extra_field(
+                std::span<const uint8_t>(cd_buf.data() + pos + 46 + name_len, extra_len),
+                info.uncomp_size, info.comp_size, info.local_header_offset);
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+
+        if (!info.name.empty() && info.name.back() == '/') continue;
+        index_by_name_[info.name] = entries_.size();
+        entries_.push_back(std::move(info));
+    }
+
+    src_path_ = src_path;
+    return true;
+}
+
+const ZipEntryInfo* StreamingZipReader::find(const std::string& name) const {
+    auto it = index_by_name_.find(name);
+    if (it == index_by_name_.end()) return nullptr;
+    return &entries_[it->second];
+}
+
+bool StreamingZipReader::locate_entry_data_offset(std::ifstream& in, const ZipEntryInfo& info, uint64_t& out_data_offset) const {
+    if (info.local_header_offset + 30 > file_size_) return false;
+    uint8_t lhdr[30]{};
+    in.seekg(static_cast<std::streamoff>(info.local_header_offset), std::ios::beg);
+    in.read(reinterpret_cast<char*>(lhdr), 30);
+    if (in.gcount() != 30 || read_u32_le(lhdr) != kZipLocalSig) return false;
+    const uint16_t l_name = read_u16_le(lhdr + 26);
+    const uint16_t l_extra = read_u16_le(lhdr + 28);
+    out_data_offset = info.local_header_offset + 30 + l_name + l_extra;
+    return (out_data_offset + info.comp_size <= file_size_);
+}
+
+bool StreamingZipReader::read_entry_memory(const ZipEntryInfo& info, std::vector<uint8_t>& out, uint64_t max_bytes) const {
+    out.clear();
+    if (src_path_.empty() || info.uncomp_size > max_bytes) return false;
+    std::ifstream in(src_path_, std::ios::binary);
+    if (!in) return false;
+
+    uint64_t data_off = 0;
+    if (!locate_entry_data_offset(in, info, data_off)) return false;
+    in.seekg(static_cast<std::streamoff>(data_off), std::ios::beg);
+
+    if (info.method == 0) {
+        if (info.comp_size > max_bytes) return false;
+        out.resize(static_cast<size_t>(info.comp_size));
+        if (info.comp_size > 0) {
+            in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(info.comp_size));
+            if (static_cast<uint64_t>(in.gcount()) != info.comp_size) return false;
+        }
+        return true;
+    }
+    if (info.method == 8) {
+        if (info.uncomp_size > 0 && info.uncomp_size <= max_bytes) {
+            out.reserve(static_cast<size_t>(info.uncomp_size));
+        }
+        StreamBitReader br = StreamBitReader::from_stream(in, info.comp_size);
+        SlidingOutputWindow win(max_bytes, [&](const uint8_t* ptr, size_t len) {
+            out.insert(out.end(), ptr, ptr + len);
+            return true;
+        });
+        return inflate_core(br, win);
+    }
+    return false;
+}
+
+bool StreamingZipReader::extract_entry_to_file(const ZipEntryInfo& info, const std::string& dest_path, uint64_t max_bytes) const {
+    if (src_path_.empty() || info.uncomp_size > max_bytes) return false;
+    std::ifstream in(src_path_, std::ios::binary);
+    if (!in) return false;
+
+    uint64_t data_off = 0;
+    if (!locate_entry_data_offset(in, info, data_off)) return false;
+    in.seekg(static_cast<std::streamoff>(data_off), std::ios::beg);
+
+    std::ofstream out(dest_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+
+    if (info.method == 0) {
+        if (info.comp_size > max_bytes) return false;
+        std::vector<uint8_t> chunk(kStreamChunkBytes);
+        uint64_t rem = info.comp_size;
+        while (rem > 0) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), rem));
+            in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(want));
+            const std::streamsize got = in.gcount();
+            if (got <= 0) return false;
+            out.write(reinterpret_cast<const char*>(chunk.data()), got);
+            if (!out.good()) return false;
+            rem -= static_cast<uint64_t>(got);
+        }
+        out.flush();
+        return out.good();
+    }
+    if (info.method == 8) {
+        StreamBitReader br = StreamBitReader::from_stream(in, info.comp_size);
+        SlidingOutputWindow win(max_bytes, [&](const uint8_t* ptr, size_t len) {
+            out.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(len));
+            return out.good();
+        });
+        if (!inflate_core(br, win)) return false;
+        out.flush();
+        return out.good();
+    }
+    return false;
 }
 
 } // namespace prezent::bundle

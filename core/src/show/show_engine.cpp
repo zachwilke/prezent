@@ -1061,20 +1061,33 @@ importers::MigrationImportReport ShowEngine::import_easyworship_workspace(const 
 }
 
 importers::FormatImportReport ShowEngine::import_format_file(const std::string& file_path) {
+    // Stream multi-GB .pptx ZIP64 media extraction completely OUTSIDE mu_ so live 120 Hz rendering never stalls!
+    if (importers::is_pptx_zip_file(file_path)) {
+        const auto unpacked = importers::unpack_pptx_presentation(file_path);
+        std::lock_guard<std::mutex> lock(mu_);
+        return importers::commit_unpacked_pptx(db_, unpacked);
+    }
     std::lock_guard<std::mutex> lock(mu_);
     return importers::import_ecosystem_format_file(db_, file_path);
 }
 
 bundle::BundleReport ShowEngine::export_pztpkg(const std::string& dest_path, bool include_media) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    const std::string sched_id = state_.active_schedule_id.empty() ? db_.get_default_schedule_id() : state_.active_schedule_id;
-    return bundle::export_schedule_pztpkg(db_, sched_id, dest_path, include_media);
+    bundle::PreparedPztpkgExport prep;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const std::string sched_id = state_.active_schedule_id.empty() ? db_.get_default_schedule_id() : state_.active_schedule_id;
+        prep = bundle::prepare_schedule_pztpkg(db_, sched_id, include_media);
+    }
+    // Stream multi-GB media into ZIP64 .pztpkg completely OUTSIDE mu_!
+    return bundle::write_prepared_pztpkg(prep, dest_path);
 }
 
 bundle::BundleReport ShowEngine::import_pztpkg(const std::string& src_path, const std::string& media_extract_dir) {
+    // Unpack & stream multi-GB media completely OUTSIDE mu_!
+    const auto unpacked = bundle::unpack_pztpkg_archive(src_path, media_extract_dir);
     std::lock_guard<std::mutex> lock(mu_);
     if (state_.active_schedule_id.empty()) state_.active_schedule_id = db_.get_default_schedule_id();
-    return bundle::import_schedule_pztpkg(db_, state_.active_schedule_id, src_path, media_extract_dir);
+    return bundle::commit_unpacked_pztpkg(db_, state_.active_schedule_id, unpacked);
 }
 
 std::vector<db::CcliUsageRecord> ShowEngine::list_ccli_usage() const {
