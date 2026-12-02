@@ -14,27 +14,39 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+struct MetalVideoFrame {
+    id<MTLTexture> y_or_bgra = nil;
+    id<MTLTexture> uv = nil;
+    bool is_nv12 = false;
+};
 
 @interface PrezentCameraCaptureDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 - (instancetype)initWithMetalDevice:(id<MTLDevice>)device;
 - (BOOL)startCapture;
 - (void)stopCapture;
-- (id<MTLTexture>)currentTexture;
+- (MetalVideoFrame)currentFrame;
+- (void)flushCache;
 @end
 
 @implementation PrezentCameraCaptureDelegate {
     AVCaptureSession* _session;
     dispatch_queue_t _captureQueue;
     CVMetalTextureCacheRef _textureCache;
-    CVMetalTextureRef _currentCvTex;
-    id<MTLTexture> _currentMtlTex;
+    CVMetalTextureRef _currentCvY;
+    CVMetalTextureRef _currentCvUV;
+    id<MTLTexture> _currentMtlY;
+    id<MTLTexture> _currentMtlUV;
+    BOOL _currentIsNv12;
     std::mutex _texMutex;
     BOOL _running;
 }
@@ -53,15 +65,11 @@
 - (void)dealloc {
     [self stopCapture];
     std::lock_guard<std::mutex> lock(_texMutex);
-    _currentMtlTex = nil;
-    if (_currentCvTex) {
-        CFRelease(_currentCvTex);
-        _currentCvTex = nullptr;
-    }
-    if (_textureCache) {
-        CFRelease(_textureCache);
-        _textureCache = nullptr;
-    }
+    _currentMtlY = nil;
+    _currentMtlUV = nil;
+    if (_currentCvY) { CFRelease(_currentCvY); _currentCvY = nullptr; }
+    if (_currentCvUV) { CFRelease(_currentCvUV); _currentCvUV = nullptr; }
+    if (_textureCache) { CFRelease(_textureCache); _textureCache = nullptr; }
 }
 
 - (BOOL)startCapture {
@@ -81,8 +89,9 @@
     [session addInput:input];
 
     AVCaptureVideoDataOutput* output = [[AVCaptureVideoDataOutput alloc] init];
+    // Native Apple Silicon Media Engine bi-planar NV12 (50% less memory bandwidth than BGRA)
     output.videoSettings = @{
-        (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
+        (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
     };
     output.alwaysDiscardsLateVideoFrames = YES;
     [output setSampleBufferDelegate:self queue:_captureQueue];
@@ -103,16 +112,22 @@
         _session = nil;
     }
     std::lock_guard<std::mutex> lock(_texMutex);
-    _currentMtlTex = nil;
-    if (_currentCvTex) {
-        CFRelease(_currentCvTex);
-        _currentCvTex = nullptr;
-    }
+    _currentMtlY = nil;
+    _currentMtlUV = nil;
+    _currentIsNv12 = NO;
+    if (_currentCvY) { CFRelease(_currentCvY); _currentCvY = nullptr; }
+    if (_currentCvUV) { CFRelease(_currentCvUV); _currentCvUV = nullptr; }
 }
 
-- (id<MTLTexture>)currentTexture {
+- (MetalVideoFrame)currentFrame {
     std::lock_guard<std::mutex> lock(_texMutex);
-    return _currentMtlTex;
+    return MetalVideoFrame{ _currentMtlY, _currentMtlUV, _currentIsNv12 == YES };
+}
+
+- (void)flushCache {
+    if (_textureCache) {
+        CVMetalTextureCacheFlush(_textureCache, 0);
+    }
 }
 
 - (void)captureOutput:(AVCaptureOutput*)output
@@ -125,24 +140,49 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     CVImageBufferRef imageBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuf) return;
 
+    const OSType pixFmt = CVPixelBufferGetPixelFormatType(imageBuf);
+    if (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        const size_t yW = CVPixelBufferGetWidthOfPlane(imageBuf, 0);
+        const size_t yH = CVPixelBufferGetHeightOfPlane(imageBuf, 0);
+        const size_t uvW = CVPixelBufferGetWidthOfPlane(imageBuf, 1);
+        const size_t uvH = CVPixelBufferGetHeightOfPlane(imageBuf, 1);
+
+        CVMetalTextureRef cvY = nullptr;
+        CVMetalTextureRef cvUV = nullptr;
+        const CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, _textureCache, imageBuf, nullptr, MTLPixelFormatR8Unorm, yW, yH, 0, &cvY);
+        const CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, _textureCache, imageBuf, nullptr, MTLPixelFormatRG8Unorm, uvW, uvH, 1, &cvUV);
+        if (r0 == kCVReturnSuccess && r1 == kCVReturnSuccess && cvY && cvUV) {
+            std::lock_guard<std::mutex> lock(_texMutex);
+            if (_currentCvY) CFRelease(_currentCvY);
+            if (_currentCvUV) CFRelease(_currentCvUV);
+            _currentCvY = cvY;
+            _currentCvUV = cvUV;
+            _currentMtlY = CVMetalTextureGetTexture(cvY);
+            _currentMtlUV = CVMetalTextureGetTexture(cvUV);
+            _currentIsNv12 = YES;
+        } else {
+            if (cvY) CFRelease(cvY);
+            if (cvUV) CFRelease(cvUV);
+        }
+        return;
+    }
+
     const size_t w = CVPixelBufferGetWidth(imageBuf);
     const size_t h = CVPixelBufferGetHeight(imageBuf);
     CVMetalTextureRef cvTex = nullptr;
     const CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
-        kCFAllocatorDefault,
-        _textureCache,
-        imageBuf,
-        nullptr,
-        MTLPixelFormatBGRA8Unorm,
-        w,
-        h,
-        0,
-        &cvTex);
+        kCFAllocatorDefault, _textureCache, imageBuf, nullptr, MTLPixelFormatBGRA8Unorm, w, h, 0, &cvTex);
     if (rc == kCVReturnSuccess && cvTex) {
         std::lock_guard<std::mutex> lock(_texMutex);
-        if (_currentCvTex) CFRelease(_currentCvTex);
-        _currentCvTex = cvTex;
-        _currentMtlTex = CVMetalTextureGetTexture(cvTex);
+        if (_currentCvY) CFRelease(_currentCvY);
+        if (_currentCvUV) { CFRelease(_currentCvUV); _currentCvUV = nullptr; }
+        _currentCvY = cvTex;
+        _currentMtlY = CVMetalTextureGetTexture(cvTex);
+        _currentMtlUV = nil;
+        _currentIsNv12 = NO;
     }
 }
 
@@ -150,6 +190,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 namespace {
 
+// Strict visual & mathematical parity with engine/shaders/compositor.hlsl & engine/shaders/compositor.metal
 constexpr const char* kEmbeddedMetalShader = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -164,7 +205,7 @@ struct LayerUniforms {
     float opacity;
     float time_sec;
     float is_blackout;
-    float pad;
+    float color_mode;     // 0 = standard RGBA/BGRA, 1 = HAP Q YCoCg DXT5
     float4 corners_top;   // tl_x, tl_y, tr_x, tr_y
     float4 corners_bot;   // bl_x, bl_y, br_x, br_y
     float4 blend_edges;   // left, right, top, bottom
@@ -235,8 +276,35 @@ fragment float4 prezent_layer_blit_fs(
     sampler linearSamp [[sampler(0)]],
     constant LayerUniforms& u [[buffer(0)]]) {
     float4 c = layerTex.sample(linearSamp, in.uv);
+    if (u.color_mode > 0.5) {
+        float scale = 1.0 / ((255.0 / 8.0) * c.b + 1.0);
+        float co = (c.r - 0.50196078) * scale;
+        float cg = (c.g - 0.50196078) * scale;
+        float y  = c.a;
+        c = float4(clamp(float3(y + co - cg, y + cg, y - co - cg), 0.0, 1.0), 1.0);
+    }
     float blend = compute_blend_mask(in.uv, u);
     return float4(c.rgb * u.tint.rgb * blend, c.a * u.opacity * blend);
+}
+
+fragment float4 prezent_nv12_blit_fs(
+    QuadVertexOut in [[stage_in]],
+    texture2d<float> yTex [[texture(0)]],
+    texture2d<float> uvTex [[texture(1)]],
+    sampler linearSamp [[sampler(0)]],
+    constant LayerUniforms& u [[buffer(0)]]) {
+    float y_raw = yTex.sample(linearSamp, in.uv).r;
+    float2 uv_raw = uvTex.sample(linearSamp, in.uv).rg;
+    float y  = 1.16438356 * max(0.0, y_raw - (16.0 / 255.0));
+    float cb = uv_raw.x - 0.5;
+    float cr = uv_raw.y - 0.5;
+    float3 rgb = clamp(float3(
+        y + 1.79274107 * cr,
+        y - 0.21324861 * cb - 0.53290933 * cr,
+        y + 2.11240179 * cb
+    ), 0.0, 1.0);
+    float blend = compute_blend_mask(in.uv, u);
+    return float4(rgb * u.tint.rgb * blend, u.opacity * blend);
 }
 )MSL";
 
@@ -245,7 +313,7 @@ struct LayerUniforms {
     float opacity;
     float time_sec;
     float is_blackout;
-    float pad;
+    float color_mode;
     float corners_top[4];
     float corners_bot[4];
     float blend_edges[4];
@@ -254,6 +322,13 @@ struct LayerUniforms {
     float black_lift;
     float pad2[2];
 };
+
+void write_cstr(char* dst, size_t cap, std::string_view src) {
+    if (!dst || cap == 0) return;
+    const size_t n = std::min(cap - 1, src.size());
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
 
 void apply_warp_uniforms(LayerUniforms& u, const PrezentScreenWarpConfig& w) {
     u.corners_top[0] = w.tl_x; u.corners_top[1] = w.tl_y; u.corners_top[2] = w.tr_x; u.corners_top[3] = w.tr_y;
@@ -264,6 +339,123 @@ void apply_warp_uniforms(LayerUniforms& u, const PrezentScreenWarpConfig& w) {
     u.led_crop[3] = w.led_crop_h > 0.01f ? w.led_crop_h : 1.0f;
     u.blend_gamma = w.blend_gamma > 0.1f ? w.blend_gamma : 2.2f;
     u.black_lift = w.black_level_lift;
+}
+
+// Apple Silicon Unified Memory uses zero-copy MTLStorageModeShared; discrete Intel/AMD GPUs use Managed
+MTLStorageMode preferred_upload_storage_mode(id<MTLDevice> device) {
+    return (device && device.hasUnifiedMemory) ? MTLStorageModeShared : MTLStorageModeManaged;
+}
+
+struct EnumeratedMetalDevice {
+    id<MTLDevice> device = nil;
+    PrezentGpuAdapterInfo info{};
+};
+
+PrezentGpuAdapterInfo inspect_metal_device(id<MTLDevice> dev, int32_t index) {
+    PrezentGpuAdapterInfo info{};
+    info.adapter_index = index;
+    if (!dev) return info;
+
+    NSString* nsName = dev.name ?: @"Apple GPU";
+    const std::string name_str([nsName UTF8String]);
+    std::string lower_name = name_str;
+    std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    const BOOL isAppleGpu =
+        [dev supportsFamily:MTLGPUFamilyApple7] ||
+        [dev supportsFamily:MTLGPUFamilyApple6] ||
+        (lower_name.find("apple") != std::string::npos);
+
+    const char* vendor = "Apple";
+    uint32_t vendor_id = 0x106B;
+    if (!isAppleGpu) {
+        if (lower_name.find("amd") != std::string::npos || lower_name.find("radeon") != std::string::npos) {
+            vendor = "AMD";
+            vendor_id = 0x1002;
+        } else if (lower_name.find("intel") != std::string::npos) {
+            vendor = "Intel";
+            vendor_id = 0x8086;
+        } else if (lower_name.find("nvidia") != std::string::npos) {
+            vendor = "NVIDIA";
+            vendor_id = 0x10DE;
+        }
+    }
+
+    const char* family = "Apple Graphics Module";
+    if ([dev supportsFamily:MTLGPUFamilyApple9]) {
+        family = "Apple9+ (M3/M4/M5+ Unified Memory + Media Engine)";
+    } else if ([dev supportsFamily:MTLGPUFamilyApple8]) {
+        family = "Apple8 (M2 Unified Memory + Media Engine)";
+    } else if ([dev supportsFamily:MTLGPUFamilyApple7]) {
+        family = "Apple7 (M1 Unified Memory + Media Engine)";
+    } else if ([dev supportsFamily:MTLGPUFamilyApple6]) {
+        family = "Apple6 (Apple Silicon GPU)";
+    } else if ([dev supportsFamily:MTLGPUFamilyMac2]) {
+        family = "Mac2 (Discrete / Integrated Metal GPU)";
+    }
+
+    const char* backend = [dev supportsFamily:MTLGPUFamilyMetal3] ? "Metal 3" : "Metal 2";
+    const uint64_t mem_mb = static_cast<uint64_t>(dev.recommendedMaxWorkingSetSize) / (1024ULL * 1024ULL);
+
+    info.vendor_id = vendor_id;
+    info.device_id = static_cast<uint32_t>(dev.registryID & 0xFFFFFFFFu);
+    info.dedicated_vram_mb = dev.hasUnifiedMemory ? 0 : mem_mb;
+    info.shared_memory_mb = mem_mb;
+    info.is_hardware_accelerated = 1;
+    info.is_unified_memory = dev.hasUnifiedMemory ? 1 : 0;
+    info.is_high_performance = (isAppleGpu || !dev.isLowPower) ? 1 : 0;
+    info.supports_hw_video_decode = 1; // Apple VideoToolbox / Media Engine
+    info.supports_hw_video_encode = 1; // Apple VideoToolbox H.264/HEVC
+    info.supports_bc_hap_textures = dev.supportsBCTextureCompression ? 1 : 0;
+    info.supports_nv12_zero_copy = 1;  // CVMetalTextureCache bi-planar NV12
+    write_cstr(info.name, sizeof(info.name), name_str);
+    write_cstr(info.vendor, sizeof(info.vendor), vendor);
+    write_cstr(info.backend, sizeof(info.backend), backend);
+    write_cstr(info.gpu_family, sizeof(info.gpu_family), family);
+    return info;
+}
+
+std::vector<EnumeratedMetalDevice> enumerate_metal_devices() {
+    std::vector<EnumeratedMetalDevice> list;
+    NSArray<id<MTLDevice>>* all = MTLCopyAllDevices();
+    if (all.count == 0) {
+        if (id<MTLDevice> def = MTLCreateSystemDefaultDevice()) {
+            all = @[def];
+        }
+    }
+
+    // Sort high-performance / Apple Silicon GPUs first
+    std::vector<id<MTLDevice>> ordered;
+    for (id<MTLDevice> d in all) ordered.push_back(d);
+    std::stable_sort(ordered.begin(), ordered.end(), [](id<MTLDevice> a, id<MTLDevice> b) {
+        const bool a_hp = a.hasUnifiedMemory || !a.isLowPower;
+        const bool b_hp = b.hasUnifiedMemory || !b.isLowPower;
+        if (a_hp != b_hp) return a_hp;
+        return a.recommendedMaxWorkingSetSize > b.recommendedMaxWorkingSetSize;
+    });
+
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        EnumeratedMetalDevice entry;
+        entry.device = ordered[i];
+        entry.info = inspect_metal_device(ordered[i], static_cast<int32_t>(i));
+        list.push_back(std::move(entry));
+    }
+    return list;
+}
+
+void configure_metal_layer(CAMetalLayer* layer, id<MTLDevice> device) {
+    if (!layer || !device) return;
+    layer.device = device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = YES;
+    layer.maximumDrawableCount = 3;      // Triple-buffered for zero-stutter 60/120Hz ProMotion
+    layer.displaySyncEnabled = YES;      // Lock to VSync / ProMotion display refresh
+    layer.allowsNextDrawableTimeout = NO;
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (srgb) {
+        layer.colorspace = srgb;
+        CGColorSpaceRelease(srgb);
+    }
 }
 
 bool has_extension(const std::string& path, std::initializer_list<const char*> exts) {
@@ -281,8 +473,12 @@ id<MTLTexture> upload_hap_packet_to_metal(
     id<MTLDevice> device,
     std::span<const uint8_t> hap_packet,
     uint32_t width,
-    uint32_t height) {
-    if (!device || width == 0 || height == 0 || (width % 4) != 0 || (height % 4) != 0) return nil;
+    uint32_t height,
+    bool* out_is_ycocg) {
+    if (out_is_ycocg) *out_is_ycocg = false;
+    if (!device || !device.supportsBCTextureCompression || width == 0 || height == 0 || (width % 4) != 0 || (height % 4) != 0) {
+        return nil;
+    }
     prezent::media::HapDecodedFrame decoded;
     if (!prezent::media::hap_unpack_frame(hap_packet, decoded)) return nil;
 
@@ -295,6 +491,7 @@ id<MTLTexture> upload_hap_packet_to_metal(
                decoded.format == prezent::media::HapTextureFormat::Dxt5YCoCg) {
         fmt = MTLPixelFormatBC3_RGBA;
         block_bytes = 16;
+        if (out_is_ycocg) *out_is_ycocg = (decoded.format == prezent::media::HapTextureFormat::Dxt5YCoCg);
     } else {
         return nil;
     }
@@ -307,6 +504,7 @@ id<MTLTexture> upload_hap_packet_to_metal(
                                                                                     width:width
                                                                                    height:height
                                                                                 mipmapped:NO];
+    desc.storageMode = preferred_upload_storage_mode(device);
     desc.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
     [tex replaceRegion:MTLRegionMake2D(0, 0, width, height)
@@ -331,12 +529,7 @@ id<MTLTexture> load_still_image_texture(id<MTLDevice> device, const std::string&
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(
-        pixels.data(),
-        w,
-        h,
-        8,
-        bytes_per_row,
-        cs,
+        pixels.data(), w, h, 8, bytes_per_row, cs,
         static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
     CGColorSpaceRelease(cs);
     if (!ctx) {
@@ -351,14 +544,14 @@ id<MTLTexture> load_still_image_texture(id<MTLDevice> device, const std::string&
                                                                                     width:w
                                                                                    height:h
                                                                                 mipmapped:NO];
+    desc.storageMode = preferred_upload_storage_mode(device);
     desc.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:bytes_per_row];
     return tex;
 }
 
-id<MTLTexture> load_hap_frame_file(id<MTLDevice> device, const std::string& path) {
-    // Raw single-frame .hap helper (4-byte width LE, 4-byte height LE, followed by raw HAP packet)
+id<MTLTexture> load_hap_frame_file(id<MTLDevice> device, const std::string& path, bool* out_is_ycocg) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return nil;
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -367,7 +560,7 @@ id<MTLTexture> load_hap_frame_file(id<MTLDevice> device, const std::string& path
                        (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
     const uint32_t h = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8) |
                        (static_cast<uint32_t>(bytes[6]) << 16) | (static_cast<uint32_t>(bytes[7]) << 24);
-    return upload_hap_packet_to_metal(device, std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8), w, h);
+    return upload_hap_packet_to_metal(device, std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8), w, h, out_is_ycocg);
 }
 
 id<MTLTexture> rasterize_slide_overlay(
@@ -386,9 +579,7 @@ id<MTLTexture> rasterize_slide_overlay(
         (snap.active_props_text[0] != '\0') ||
         (snap.active_message_text[0] != '\0') ||
         snap.mask_enabled;
-    if (!has_any_overlay) {
-        return nil;
-    }
+    if (!has_any_overlay) return nil;
 
     if (core && prezent_has_deterministic_text_engine(core)) {
         const size_t bytes_per_row = static_cast<size_t>(width) * 4;
@@ -399,6 +590,7 @@ id<MTLTexture> rasterize_slide_overlay(
                                                                                             width:width
                                                                                            height:height
                                                                                         mipmapped:NO];
+            desc.storageMode = preferred_upload_storage_mode(device);
             desc.usage = MTLTextureUsageShaderRead;
             id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
             [tex replaceRegion:MTLRegionMake2D(0, 0, width, height)
@@ -413,12 +605,7 @@ id<MTLTexture> rasterize_slide_overlay(
     NSMutableData* pixels = [NSMutableData dataWithLength:bytes_per_row * height];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(
-        pixels.mutableBytes,
-        width,
-        height,
-        8,
-        bytes_per_row,
-        cs,
+        pixels.mutableBytes, width, height, 8, bytes_per_row, cs,
         static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
     CGColorSpaceRelease(cs);
     if (!ctx) return nil;
@@ -451,6 +638,7 @@ id<MTLTexture> rasterize_slide_overlay(
                                                                                     width:width
                                                                                    height:height
                                                                                 mipmapped:NO];
+    desc.storageMode = preferred_upload_storage_mode(device);
     desc.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
     [tex replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels.bytes bytesPerRow:bytes_per_row];
@@ -459,14 +647,28 @@ id<MTLTexture> rasterize_slide_overlay(
 
 } // namespace
 
+// Zero-Copy Apple Media Engine (VideoToolbox H.264/HEVC) GPU Program Recorder:
+// Renders full 8-layer Metal composite directly into an IOSurface-backed CVPixelBuffer (ZERO CPU copy!)
 struct MacProgramRecorder {
     AVAssetWriter* writer = nil;
     AVAssetWriterInput* input = nil;
     AVAssetWriterInputPixelBufferAdaptor* adaptor = nil;
+    CVMetalTextureCacheRef tex_cache = nullptr;
     std::string active_path;
     int64_t frame_index = 0;
     uint32_t width = 1280;
     uint32_t height = 720;
+
+    void init_device(id<MTLDevice> device) {
+        if (tex_cache) { CFRelease(tex_cache); tex_cache = nullptr; }
+        if (device) {
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &tex_cache);
+        }
+    }
+
+    bool is_ready() const {
+        return writer && input && adaptor && tex_cache && input.readyForMoreMediaData;
+    }
 
     void start(const std::string& path, uint32_t bitrate_kbps, bool use_hevc) {
         stop();
@@ -492,7 +694,9 @@ struct MacProgramRecorder {
         NSDictionary* pbAttrs = @{
             (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
             (NSString*)kCVPixelBufferWidthKey: @(width),
-            (NSString*)kCVPixelBufferHeightKey: @(height)
+            (NSString*)kCVPixelBufferHeightKey: @(height),
+            (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
         };
         AVAssetWriterInputPixelBufferAdaptor* adp =
             [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:inp
@@ -509,31 +713,34 @@ struct MacProgramRecorder {
         frame_index = 0;
     }
 
-    bool append_rgba_frame(const std::vector<uint8_t>& rgba, uint32_t src_w, uint32_t src_h) {
-        if (!writer || !input || !adaptor || !input.readyForMoreMediaData) return false;
-        if (src_w != width || src_h != height || rgba.size() < static_cast<size_t>(width) * height * 4) return false;
-
+    bool acquire_gpu_render_target(CVPixelBufferRef* out_pb, CVMetalTextureRef* out_cv_tex, id<MTLTexture>* out_mtl_tex) {
+        if (!is_ready() || !out_pb || !out_cv_tex || !out_mtl_tex) return false;
         CVPixelBufferRef pb = nullptr;
         if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb) != kCVReturnSuccess || !pb) {
             return false;
         }
-        CVPixelBufferLockBaseAddress(pb, 0);
-        uint8_t* dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
-        const size_t stride = CVPixelBufferGetBytesPerRow(pb);
-        for (uint32_t y = 0; y < height; ++y) {
-            const uint8_t* srow = rgba.data() + static_cast<size_t>(y) * width * 4;
-            uint8_t* drow = dst + static_cast<size_t>(y) * stride;
-            for (uint32_t x = 0; x < width; ++x) {
-                drow[x * 4 + 0] = srow[x * 4 + 2]; // B
-                drow[x * 4 + 1] = srow[x * 4 + 1]; // G
-                drow[x * 4 + 2] = srow[x * 4 + 0]; // R
-                drow[x * 4 + 3] = 255;             // A
-            }
+        CVMetalTextureRef cvTex = nullptr;
+        const CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, tex_cache, pb, nullptr, MTLPixelFormatBGRA8Unorm, width, height, 0, &cvTex);
+        if (rc != kCVReturnSuccess || !cvTex) {
+            CVPixelBufferRelease(pb);
+            return false;
         }
-        CVPixelBufferUnlockBaseAddress(pb, 0);
-        const CMTime pts = CMTimeMake(frame_index++, 30);
-        const BOOL ok = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
-        CVPixelBufferRelease(pb);
+        *out_pb = pb;
+        *out_cv_tex = cvTex;
+        *out_mtl_tex = CVMetalTextureGetTexture(cvTex);
+        return true;
+    }
+
+    bool commit_gpu_frame(CVPixelBufferRef pb, CVMetalTextureRef cvTex) {
+        bool ok = false;
+        if (writer && input && adaptor && pb && input.readyForMoreMediaData) {
+            const CMTime pts = CMTimeMake(frame_index++, 30);
+            ok = [adaptor appendPixelBuffer:pb withPresentationTime:pts] == YES;
+        }
+        if (cvTex) CFRelease(cvTex);
+        if (pb) CVPixelBufferRelease(pb);
+        if (tex_cache) CVMetalTextureCacheFlush(tex_cache, 0);
         return ok;
     }
 
@@ -549,7 +756,10 @@ struct MacProgramRecorder {
         frame_index = 0;
     }
 
-    ~MacProgramRecorder() { stop(); }
+    ~MacProgramRecorder() {
+        stop();
+        if (tex_cache) { CFRelease(tex_cache); tex_cache = nullptr; }
+    }
 };
 
 struct MacAudioPlaylistPlayer {
@@ -584,9 +794,7 @@ struct MacAudioPlaylistPlayer {
         active_path.clear();
     }
 
-    ~MacAudioPlaylistPlayer() {
-        stop();
-    }
+    ~MacAudioPlaylistPlayer() { stop(); }
 };
 
 struct ZeroCopyVideoPlayerMac {
@@ -594,12 +802,16 @@ struct ZeroCopyVideoPlayerMac {
     AVPlayerLooper* looper = nil;
     AVPlayerItemVideoOutput* video_output = nil;
     CVMetalTextureCacheRef texture_cache = nullptr;
-    CVMetalTextureRef current_cv_tex = nullptr;
-    id<MTLTexture> current_mtl_tex = nil;
+    CVMetalTextureRef current_cv_y = nullptr;
+    CVMetalTextureRef current_cv_uv = nullptr;
+    MetalVideoFrame current_frame{};
     std::string active_path;
 
     void init(id<MTLDevice> device) {
-        CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &texture_cache);
+        if (texture_cache) { CFRelease(texture_cache); texture_cache = nullptr; }
+        if (device) {
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &texture_cache);
+        }
     }
 
     void stop() {
@@ -607,11 +819,9 @@ struct ZeroCopyVideoPlayerMac {
         looper = nil;
         video_output = nil;
         player = nil;
-        current_mtl_tex = nil;
-        if (current_cv_tex) {
-            CFRelease(current_cv_tex);
-            current_cv_tex = nullptr;
-        }
+        current_frame = MetalVideoFrame{};
+        if (current_cv_y) { CFRelease(current_cv_y); current_cv_y = nullptr; }
+        if (current_cv_uv) { CFRelease(current_cv_uv); current_cv_uv = nullptr; }
         active_path.clear();
     }
 
@@ -622,9 +832,11 @@ struct ZeroCopyVideoPlayerMac {
 
         AVAsset* asset = [AVURLAsset URLAssetWithURL:url options:nil];
         AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:asset];
+        // Native Apple Media Engine bi-planar NV12 (420v) with IOSurface + Metal zero-copy!
         NSDictionary* attrs = @{
-            (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-            (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES
+            (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
         };
         video_output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
         [item addOutput:video_output];
@@ -637,34 +849,53 @@ struct ZeroCopyVideoPlayerMac {
         return true;
     }
 
-    id<MTLTexture> acquire_current_frame() {
-        if (!player || !video_output || !texture_cache) return current_mtl_tex;
+    MetalVideoFrame acquire_current_frame() {
+        if (!player || !video_output || !texture_cache) return current_frame;
         const CMTime now = [video_output itemTimeForHostTime:CACurrentMediaTime()];
         if ([video_output hasNewPixelBufferForItemTime:now]) {
             CVPixelBufferRef pb = [video_output copyPixelBufferForItemTime:now itemTimeForDisplay:nullptr];
             if (pb) {
-                const size_t w = CVPixelBufferGetWidth(pb);
-                const size_t h = CVPixelBufferGetHeight(pb);
-                CVMetalTextureRef cvTex = nullptr;
-                const CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
-                    kCFAllocatorDefault,
-                    texture_cache,
-                    pb,
-                    nullptr,
-                    MTLPixelFormatBGRA8Unorm,
-                    w,
-                    h,
-                    0,
-                    &cvTex);
-                CVPixelBufferRelease(pb);
-                if (rc == kCVReturnSuccess && cvTex) {
-                    if (current_cv_tex) CFRelease(current_cv_tex);
-                    current_cv_tex = cvTex;
-                    current_mtl_tex = CVMetalTextureGetTexture(cvTex);
+                const OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+                if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                    fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                    const size_t yW = CVPixelBufferGetWidthOfPlane(pb, 0);
+                    const size_t yH = CVPixelBufferGetHeightOfPlane(pb, 0);
+                    const size_t uvW = CVPixelBufferGetWidthOfPlane(pb, 1);
+                    const size_t uvH = CVPixelBufferGetHeightOfPlane(pb, 1);
+                    CVMetalTextureRef cvY = nullptr;
+                    CVMetalTextureRef cvUV = nullptr;
+                    const CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, texture_cache, pb, nullptr, MTLPixelFormatR8Unorm, yW, yH, 0, &cvY);
+                    const CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, texture_cache, pb, nullptr, MTLPixelFormatRG8Unorm, uvW, uvH, 1, &cvUV);
+                    if (r0 == kCVReturnSuccess && r1 == kCVReturnSuccess && cvY && cvUV) {
+                        if (current_cv_y) CFRelease(current_cv_y);
+                        if (current_cv_uv) CFRelease(current_cv_uv);
+                        current_cv_y = cvY;
+                        current_cv_uv = cvUV;
+                        current_frame = MetalVideoFrame{ CVMetalTextureGetTexture(cvY), CVMetalTextureGetTexture(cvUV), true };
+                    } else {
+                        if (cvY) CFRelease(cvY);
+                        if (cvUV) CFRelease(cvUV);
+                    }
+                } else {
+                    const size_t w = CVPixelBufferGetWidth(pb);
+                    const size_t h = CVPixelBufferGetHeight(pb);
+                    CVMetalTextureRef cvTex = nullptr;
+                    const CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, texture_cache, pb, nullptr, MTLPixelFormatBGRA8Unorm, w, h, 0, &cvTex);
+                    if (rc == kCVReturnSuccess && cvTex) {
+                        if (current_cv_y) CFRelease(current_cv_y);
+                        if (current_cv_uv) { CFRelease(current_cv_uv); current_cv_uv = nullptr; }
+                        current_cv_y = cvTex;
+                        current_frame = MetalVideoFrame{ CVMetalTextureGetTexture(cvTex), nil, false };
+                    }
                 }
+                CVPixelBufferRelease(pb);
+                CVMetalTextureCacheFlush(texture_cache, 0);
             }
         }
-        return current_mtl_tex;
+        return current_frame;
     }
 
     ~ZeroCopyVideoPlayerMac() {
@@ -675,11 +906,18 @@ struct ZeroCopyVideoPlayerMac {
 
 struct PrezentRenderer {
     PrezentEngine* core = nullptr;
+    std::vector<EnumeratedMetalDevice> adapters;
+    int32_t active_adapter_index = 0;
+    PrezentGpuAdapterInfo active_gpu{};
+    std::string backend_name_cache = "Metal + Apple Media Engine (Zero-Copy)";
+
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLRenderPipelineState> backdrop_pso = nil;
     id<MTLRenderPipelineState> blit_pso = nil;
+    id<MTLRenderPipelineState> nv12_pso = nil;
     id<MTLSamplerState> linear_sampler = nil;
+    dispatch_semaphore_t in_flight_sem = nil;
 
     __weak CAMetalLayer* preview_layer = nil;
     uint32_t preview_w = 1280;
@@ -688,26 +926,26 @@ struct PrezentRenderer {
     NSWindow* audience_window = nil;
     CAMetalLayer* audience_layer = nil;
 
-    // Phase 3: Syphon / IOSurface zero-copy shared broadcast texture
+    // Zero-copy Syphon / IOSurface shared broadcast texture
     IOSurfaceRef syphon_iosurface = nullptr;
     id<MTLTexture> syphon_texture = nil;
 
-    // Phase 3: Live Camera Capture (Layer 2) & Multi-Channel Audio Playlist Player
+    // Live Camera Capture (Layer 2) & Multi-Channel Audio Playlist Player
     PrezentCameraCaptureDelegate* camera_capture = nil;
     bool camera_active = false;
     MacAudioPlaylistPlayer audio_player;
 
-    // Phase 5: Hardware H.264/HEVC Program Recorder & Screen Warp/Edge Blend
+    // Zero-Copy Apple Media Engine Program Recorder & Screen Warp/Edge Blend
     MacProgramRecorder program_recorder;
-    std::vector<uint8_t> rec_rgba_buf;
     PrezentScreenWarpConfig cached_warp{};
 
-    // Phase 3: NDI Livestream alpha buffer
+    // NDI Livestream alpha buffer
     std::vector<uint8_t> ndi_stream_rgba;
     uint64_t ndi_pushed_revision = 0;
 
     ZeroCopyVideoPlayerMac video_player;
     id<MTLTexture> still_bg_tex = nil;
+    bool still_bg_is_ycocg = false;
     uint64_t cached_media_revision = 0;
 
     uint64_t cached_revision = 0;
@@ -729,7 +967,12 @@ struct PrezentRenderer {
     }
 
     void init_syphon_surface(uint32_t w, uint32_t h) {
-        if (syphon_iosurface || !device) return;
+        syphon_texture = nil;
+        if (syphon_iosurface) {
+            CFRelease(syphon_iosurface);
+            syphon_iosurface = nullptr;
+        }
+        if (!device) return;
         NSDictionary* props = @{
             (NSString*)kIOSurfaceWidth: @(w),
             (NSString*)kIOSurfaceHeight: @(h),
@@ -747,25 +990,68 @@ struct PrezentRenderer {
         }
     }
 
-    bool init_metal() {
+    bool init_metal(int32_t requested_adapter_index = -1) {
         cached_warp.tr_x = 1.0f; cached_warp.br_x = 1.0f; cached_warp.br_y = 1.0f; cached_warp.bl_y = 1.0f;
         cached_warp.blend_gamma = 2.2f; cached_warp.led_crop_w = 1.0f; cached_warp.led_crop_h = 1.0f;
-        device = MTLCreateSystemDefaultDevice();
+
+        if (camera_capture) {
+            [camera_capture stopCapture];
+            camera_capture = nil;
+            camera_active = false;
+        }
+        video_player.stop();
+        still_bg_tex = nil;
+        prev_slide_tex = nil;
+        cached_slide_tex = nil;
+        cached_revision = 0;
+        cached_media_revision = 0;
+
+        adapters = enumerate_metal_devices();
+        if (adapters.empty()) {
+            std::fprintf(stderr, "[prezent_engine] No Metal GPU devices returned by MTLCopyAllDevices/MTLCreateSystemDefaultDevice.\n");
+            return false;
+        }
+
+        int32_t chosen = 0;
+        if (requested_adapter_index >= 0 && static_cast<size_t>(requested_adapter_index) < adapters.size()) {
+            chosen = requested_adapter_index;
+        }
+        active_adapter_index = chosen;
+        device = adapters[static_cast<size_t>(chosen)].device;
         if (!device) return false;
+
+        for (size_t i = 0; i < adapters.size(); ++i) {
+            adapters[i].info.is_active = (static_cast<int32_t>(i) == chosen) ? 1 : 0;
+        }
+        active_gpu = adapters[static_cast<size_t>(chosen)].info;
+        backend_name_cache = std::string(active_gpu.backend) + " (" + active_gpu.name + ") + Media Engine NV12 + HAP";
+
         queue = [device newCommandQueue];
-        if (!queue) return false;
+        if (!queue) {
+            std::fprintf(stderr, "[prezent_engine] Failed to create MTLCommandQueue.\n");
+            return false;
+        }
+        in_flight_sem = dispatch_semaphore_create(3);
+
         video_player.init(device);
+        program_recorder.init_device(device);
         camera_capture = [[PrezentCameraCaptureDelegate alloc] initWithMetalDevice:device];
         init_syphon_surface(1920, 1080);
 
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:kEmbeddedMetalShader];
-        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-        if (!lib) return false;
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
+        if (!lib) {
+            std::fprintf(stderr, "[prezent_engine] Metal shader compilation failed: %s\n",
+                         err ? [[err localizedDescription] UTF8String] : "unknown");
+            return false;
+        }
 
         id<MTLFunction> vs = [lib newFunctionWithName:@"prezent_fullscreen_vs"];
         id<MTLFunction> fs_bg = [lib newFunctionWithName:@"prezent_backdrop_fs"];
         id<MTLFunction> fs_blit = [lib newFunctionWithName:@"prezent_layer_blit_fs"];
+        id<MTLFunction> fs_nv12 = [lib newFunctionWithName:@"prezent_nv12_blit_fs"];
 
         MTLRenderPipelineDescriptor* bgDesc = [[MTLRenderPipelineDescriptor alloc] init];
         bgDesc.vertexFunction = vs;
@@ -788,10 +1074,20 @@ struct PrezentRenderer {
         blit_pso = [device newRenderPipelineStateWithDescriptor:blitDesc error:&err];
         if (!blit_pso) return false;
 
+        MTLRenderPipelineDescriptor* nv12Desc = [blitDesc copy];
+        nv12Desc.fragmentFunction = fs_nv12;
+        nv12_pso = [device newRenderPipelineStateWithDescriptor:nv12Desc error:&err];
+        if (!nv12_pso) return false;
+
         MTLSamplerDescriptor* sDesc = [[MTLSamplerDescriptor alloc] init];
         sDesc.minFilter = MTLSamplerMinMagFilterLinear;
         sDesc.magFilter = MTLSamplerMinMagFilterLinear;
+        sDesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sDesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
         linear_sampler = [device newSamplerStateWithDescriptor:sDesc];
+
+        if (CAMetalLayer* prev = preview_layer) configure_metal_layer(prev, device);
+        if (audience_layer) configure_metal_layer(audience_layer, device);
         return true;
     }
 
@@ -800,11 +1096,12 @@ struct PrezentRenderer {
         cached_media_revision = snap.media_revision;
         const std::string path(snap.active_media_path);
         still_bg_tex = nil;
+        still_bg_is_ycocg = false;
         video_player.stop();
         if (path.empty()) return;
 
         if (has_extension(path, {".hap"})) {
-            still_bg_tex = load_hap_frame_file(device, path);
+            still_bg_tex = load_hap_frame_file(device, path, &still_bg_is_ycocg);
         } else if (has_extension(path, {".mp4", ".mov", ".m4v"})) {
             video_player.load_looping_video(path);
         } else if (has_extension(path, {".png", ".jpg", ".jpeg", ".heic", ".webp", ".tiff"})) {
@@ -816,10 +1113,8 @@ struct PrezentRenderer {
         PrezentBroadcastStatus bstatus{};
         if (prezent_get_broadcast_status(core, &bstatus) != PREZENT_OK) return;
 
-        // Sync Multi-Channel Audio Playlist Player
         audio_player.sync(bstatus.active_audio_track_path, bstatus.active_audio_channel_start);
 
-        // Sync Live Camera Capture (Layer 2)
         const bool want_camera = (bstatus.live_video_input_enabled != 0);
         if (want_camera && !camera_active && camera_capture) {
             camera_active = [camera_capture startCapture];
@@ -828,7 +1123,6 @@ struct PrezentRenderer {
             camera_active = false;
         }
 
-        // Push Livestream Alpha-Keyed RGBA overlay directly to NDI when sender is active
         if (bstatus.ndi_sender_active && ndi_pushed_revision != snap.frame_revision) {
             PrezentRenderSnapshot stream_snap{};
             if (prezent_get_screen_render_snapshot(core, "screen_livestream", &stream_snap) == PREZENT_OK &&
@@ -845,7 +1139,6 @@ struct PrezentRenderer {
             }
         }
 
-        // Phase 5: Sync Screen Warp/Edge-Blend config & Hardware Program Recorder
         prezent_get_screen_warp(core, snap.screen_id, &cached_warp);
         PrezentProductionStatus prod{};
         if (prezent_get_production_status(core, &prod) == PREZENT_OK) {
@@ -854,50 +1147,38 @@ struct PrezentRenderer {
             } else if (!prod.is_recording && !program_recorder.active_path.empty()) {
                 program_recorder.stop();
             }
-            if (prod.is_recording && !program_recorder.active_path.empty() && prezent_has_deterministic_text_engine(core)) {
-                rec_rgba_buf.assign(static_cast<size_t>(program_recorder.width) * program_recorder.height * 4, 0);
-                if (prezent_render_styled_overlay_bitmap(
-                        core, &snap, program_recorder.width, program_recorder.height,
-                        rec_rgba_buf.data(), rec_rgba_buf.size()) == PREZENT_OK) {
-                    if (program_recorder.append_rgba_frame(rec_rgba_buf, program_recorder.width, program_recorder.height)) {
-                        prezent_report_recorded_frame(core);
-                    }
-                }
-            }
         }
     }
 
-    void render_to_layer(
-        CAMetalLayer* layer,
+    void encode_composite_pass(
+        id<MTLCommandBuffer> cmd,
+        id<MTLTexture> target_tex,
         const PrezentRenderSnapshot& snap,
-        id<MTLTexture> camera_tex,
-        id<MTLTexture> media_tex,
+        const MetalVideoFrame& camera_frame,
+        const MetalVideoFrame& media_frame,
+        bool media_is_ycocg,
         float alpha_t) {
-        if (!layer || !device || !queue) return;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (!drawable) return;
+        if (!cmd || !target_tex) return;
 
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].texture = target_tex;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = snap.transparent_background
             ? MTLClearColorMake(0.0, 0.0, 0.0, 0.0)
             : MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
 
-        id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
 
-        // Layer 1: Screen Color Backdrop (with GPU Corner-Pin Warp, LED Crop & 4-Edge Projector Blend)
         LayerUniforms u{};
         apply_warp_uniforms(u, cached_warp);
+
+        // Layer 1: Screen Color Backdrop (with GPU Corner-Pin Warp, LED Crop & 4-Edge Gamma Blend)
         if (!snap.transparent_background && (snap.active_layers_mask & PREZENT_LAYER_SCREEN_COLOR) != 0) {
-            u.tint[0] = snap.bg_r;
-            u.tint[1] = snap.bg_g;
-            u.tint[2] = snap.bg_b;
-            u.tint[3] = snap.bg_a;
+            u.tint[0] = snap.bg_r; u.tint[1] = snap.bg_g; u.tint[2] = snap.bg_b; u.tint[3] = snap.bg_a;
             u.opacity = 1.0f;
             u.is_blackout = snap.is_blackout ? 1.0f : 0.0f;
+            u.color_mode = 0.0f;
 
             [enc setRenderPipelineState:backdrop_pso];
             [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -905,34 +1186,44 @@ struct PrezentRenderer {
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
 
-        // Layer 2: Live Video Input (AVCaptureSession Zero-Copy Metal Camera Texture)
-        if (!snap.is_blackout && camera_tex && (snap.active_layers_mask & PREZENT_LAYER_VIDEO_INPUT) != 0) {
+        auto draw_video_frame = [&](const MetalVideoFrame& vf, bool is_ycocg) {
+            if (!vf.y_or_bgra) return;
             u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
             u.opacity = 1.0f;
-            [enc setRenderPipelineState:blit_pso];
-            [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-            [enc setFragmentTexture:camera_tex atIndex:0];
-            [enc setFragmentSamplerState:linear_sampler atIndex:0];
-            [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            u.color_mode = is_ycocg ? 1.0f : 0.0f;
+            if (vf.is_nv12 && vf.uv) {
+                [enc setRenderPipelineState:nv12_pso];
+                [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+                [enc setFragmentTexture:vf.y_or_bgra atIndex:0];
+                [enc setFragmentTexture:vf.uv atIndex:1];
+                [enc setFragmentSamplerState:linear_sampler atIndex:0];
+                [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            } else {
+                [enc setRenderPipelineState:blit_pso];
+                [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+                [enc setFragmentTexture:vf.y_or_bgra atIndex:0];
+                [enc setFragmentSamplerState:linear_sampler atIndex:0];
+                [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
+        };
+
+        // Layer 2: Live Video Input (AVCaptureSession Zero-Copy Apple Media Engine NV12 / BGRA)
+        if (!snap.is_blackout && camera_frame.y_or_bgra && (snap.active_layers_mask & PREZENT_LAYER_VIDEO_INPUT) != 0) {
+            draw_video_frame(camera_frame, false);
         }
 
-        // Layer 3: Zero-Copy Hardware Video / HAP Alpha / Still Media Background
-        if (!snap.is_blackout && media_tex && (snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0) {
-            u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
-            u.opacity = 1.0f;
-            [enc setRenderPipelineState:blit_pso];
-            [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-            [enc setFragmentTexture:media_tex atIndex:0];
-            [enc setFragmentSamplerState:linear_sampler atIndex:0];
-            [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        // Layer 3: Zero-Copy Hardware NV12 Video / HAP BC1/BC3/YCoCg / Still Media Background
+        if (!snap.is_blackout && media_frame.y_or_bgra && (snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0) {
+            draw_video_frame(media_frame, media_is_ycocg);
         }
 
-        // Layers 4-8: Deterministic Slide, Announcements, Props, Messages & Mask (smooth crossfade)
+        // Layers 4-8: Deterministic Slide, Announcements, Props, Messages & Mask (smooth GPU crossfade)
         if (!snap.is_blackout) {
+            u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
+            u.color_mode = 0.0f;
             if (prev_slide_tex && alpha_t < 0.999f) {
-                u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
                 u.opacity = 1.0f - alpha_t;
                 [enc setRenderPipelineState:blit_pso];
                 [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -942,7 +1233,6 @@ struct PrezentRenderer {
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             }
             if (cached_slide_tex) {
-                u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
                 u.opacity = alpha_t;
                 [enc setRenderPipelineState:blit_pso];
                 [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -954,6 +1244,31 @@ struct PrezentRenderer {
         }
 
         [enc endEncoding];
+    }
+
+    void render_to_layer(
+        CAMetalLayer* layer,
+        const PrezentRenderSnapshot& snap,
+        const MetalVideoFrame& camera_frame,
+        const MetalVideoFrame& media_frame,
+        bool media_is_ycocg,
+        float alpha_t) {
+        if (!layer || !device || !queue) return;
+        dispatch_semaphore_wait(in_flight_sem, DISPATCH_TIME_FOREVER);
+
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) {
+            dispatch_semaphore_signal(in_flight_sem);
+            return;
+        }
+
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        dispatch_semaphore_t sem = in_flight_sem;
+        [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+            dispatch_semaphore_signal(sem);
+        }];
+
+        encode_composite_pass(cmd, drawable.texture, snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
         [cmd presentDrawable:drawable];
         [cmd commit];
     }
@@ -965,9 +1280,7 @@ PrezentRenderer* prezent_render_create(PrezentEngine* core) {
     if (!core) return nullptr;
     auto renderer = std::make_unique<PrezentRenderer>();
     renderer->core = core;
-    if (!renderer->init_metal()) {
-        return nullptr;
-    }
+    if (!renderer->init_metal(-1)) return nullptr;
     return renderer.release();
 }
 
@@ -983,8 +1296,38 @@ void prezent_render_destroy(PrezentRenderer* renderer) {
 }
 
 const char* prezent_render_backend_name(const PrezentRenderer* renderer) {
-    (void)renderer;
-    return "Metal + AVFoundation + HAP/NDI (Zero-Copy)";
+    if (!renderer) return "Metal + Apple Media Engine (Zero-Copy)";
+    return renderer->backend_name_cache.c_str();
+}
+
+int32_t prezent_render_list_gpu_adapters(
+    const PrezentRenderer* renderer,
+    PrezentGpuAdapterInfo* out_adapters,
+    int32_t max_adapters) {
+    if (!renderer || !out_adapters || max_adapters <= 0) return 0;
+    const int32_t n = std::min(static_cast<int32_t>(renderer->adapters.size()), max_adapters);
+    for (int32_t i = 0; i < n; ++i) {
+        out_adapters[i] = renderer->adapters[static_cast<size_t>(i)].info;
+    }
+    return n;
+}
+
+PrezentStatus prezent_render_get_active_gpu_info(
+    const PrezentRenderer* renderer,
+    PrezentGpuAdapterInfo* out_info) {
+    if (!renderer || !out_info) return PREZENT_ERR_INVALID_ARG;
+    *out_info = renderer->active_gpu;
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_render_select_gpu_adapter(
+    PrezentRenderer* renderer,
+    int32_t adapter_index) {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    if (adapter_index < 0 || static_cast<size_t>(adapter_index) >= renderer->adapters.size()) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    return renderer->init_metal(adapter_index) ? PREZENT_OK : PREZENT_ERR_IO;
 }
 
 PrezentStatus prezent_render_attach_preview_surface(
@@ -994,9 +1337,7 @@ PrezentStatus prezent_render_attach_preview_surface(
     uint32_t height) {
     if (!renderer || !native_surface_handle) return PREZENT_ERR_INVALID_ARG;
     CAMetalLayer* layer = (__bridge CAMetalLayer*)native_surface_handle;
-    layer.device = renderer->device;
-    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = YES;
+    configure_metal_layer(layer, renderer->device);
     if (width > 0 && height > 0) {
         layer.drawableSize = CGSizeMake(width, height);
         renderer->preview_w = width;
@@ -1037,9 +1378,7 @@ PrezentStatus prezent_render_open_audience_output(
         NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
         content.wantsLayer = YES;
         CAMetalLayer* layer = [CAMetalLayer layer];
-        layer.device = renderer->device;
-        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        layer.framebufferOnly = YES;
+        configure_metal_layer(layer, renderer->device);
         layer.frame = content.bounds;
         layer.contentsScale = screen.backingScaleFactor;
         content.layer = layer;
@@ -1092,17 +1431,45 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
         }
     }
 
-    id<MTLTexture> camera_tex = renderer->camera_active ? [renderer->camera_capture currentTexture] : nil;
-    id<MTLTexture> media_tex = renderer->still_bg_tex
-        ? renderer->still_bg_tex
+    const MetalVideoFrame camera_frame = renderer->camera_active
+        ? [renderer->camera_capture currentFrame]
+        : MetalVideoFrame{};
+    const MetalVideoFrame media_frame = renderer->still_bg_tex
+        ? MetalVideoFrame{ renderer->still_bg_tex, nil, false }
         : renderer->video_player.acquire_current_frame();
+    const bool media_is_ycocg = renderer->still_bg_tex ? renderer->still_bg_is_ycocg : false;
 
     @autoreleasepool {
         if (CAMetalLayer* prev = renderer->preview_layer) {
-            renderer->render_to_layer(prev, snap, camera_tex, media_tex, alpha_t);
+            renderer->render_to_layer(prev, snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
         }
         if (renderer->audience_layer) {
-            renderer->render_to_layer(renderer->audience_layer, snap, camera_tex, media_tex, alpha_t);
+            renderer->render_to_layer(renderer->audience_layer, snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
+        }
+
+        // Render full 8-layer GPU composite into zero-copy IOSurface (Syphon) AND Apple Media Engine recorder!
+        if (renderer->syphon_texture && renderer->queue) {
+            id<MTLCommandBuffer> offCmd = [renderer->queue commandBuffer];
+            renderer->encode_composite_pass(offCmd, renderer->syphon_texture, snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
+
+            CVPixelBufferRef recPb = nullptr;
+            CVMetalTextureRef recCvTex = nullptr;
+            id<MTLTexture> recMtlTex = nil;
+            const bool recording_frame = renderer->program_recorder.is_ready() &&
+                renderer->program_recorder.acquire_gpu_render_target(&recPb, &recCvTex, &recMtlTex);
+            if (recording_frame) {
+                renderer->encode_composite_pass(offCmd, recMtlTex, snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
+            }
+            [offCmd commit];
+            if (recording_frame) {
+                [offCmd waitUntilCompleted];
+                if (renderer->program_recorder.commit_gpu_frame(recPb, recCvTex)) {
+                    prezent_report_recorded_frame(renderer->core);
+                }
+            }
+        }
+        if (renderer->camera_active && renderer->camera_capture) {
+            [renderer->camera_capture flushCache];
         }
     }
     return PREZENT_OK;

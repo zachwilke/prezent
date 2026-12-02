@@ -44,6 +44,23 @@ public sealed record WebLyricsDraftDto(
     string ExtractionMethod,
     string Message,
     string Lyrics);
+public sealed record GpuAdapterDto(
+    int AdapterIndex,
+    uint VendorId,
+    ulong DedicatedVramMb,
+    ulong SharedMemoryMb,
+    bool IsHardwareAccelerated,
+    bool IsUnifiedMemory,
+    bool IsHighPerformance,
+    bool SupportsHwVideoDecode,
+    bool SupportsHwVideoEncode,
+    bool SupportsBcHapTextures,
+    bool SupportsNv12ZeroCopy,
+    bool IsActive,
+    string Name,
+    string Vendor,
+    string Backend,
+    string GpuFamily);
 
 public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 {
@@ -63,6 +80,14 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<AudioTrackDto> AudioTracks { get; } = new();
     public ObservableCollection<CcliUsageDto> CcliUsage { get; } = new();
     public ObservableCollection<BibleTranslationDto> BibleTranslations { get; } = new();
+    public ObservableCollection<GpuAdapterDto> GpuAdapters { get; } = new();
+
+    private GpuAdapterDto? _activeGpu;
+    public GpuAdapterDto? ActiveGpu
+    {
+        get => _activeGpu;
+        private set { if (_activeGpu != value) { _activeGpu = value; OnPropertyChanged(); } }
+    }
 
     private string _selectedBibleTranslation = "BSB";
     public string SelectedBibleTranslation
@@ -146,6 +171,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         if (enableGpuRenderer)
         {
             _renderer = PrezentNative.RenderCreate(_core);
+            RefreshGpuAdapters();
         }
         RefreshAll();
     }
@@ -838,6 +864,55 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             IsAudienceOutputOpen = true;
         }
     }
+
+    public unsafe void RefreshGpuAdapters()
+    {
+        GpuAdapters.Clear();
+        ActiveGpu = null;
+        if (_renderer == 0) return;
+
+        if (PrezentNative.RenderGetActiveGpuInfo(_renderer, out var active) == PrezentStatus.Ok)
+        {
+            ActiveGpu = MapGpuInfo(active);
+        }
+        var buf = new PrezentGpuAdapterInfo[16];
+        fixed (PrezentGpuAdapterInfo* p = buf)
+        {
+            int n = PrezentNative.RenderListGpuAdapters(_renderer, p, buf.Length);
+            for (int i = 0; i < n; ++i) GpuAdapters.Add(MapGpuInfo(buf[i]));
+        }
+    }
+
+    public bool SelectGpuAdapter(int adapterIndex)
+    {
+        if (_renderer == 0) return false;
+        if (PrezentNative.RenderSelectGpuAdapter(_renderer, adapterIndex) == PrezentStatus.Ok)
+        {
+            RefreshGpuAdapters();
+            PresentGpuFrame();
+            return true;
+        }
+        return false;
+    }
+
+    private static GpuAdapterDto MapGpuInfo(PrezentGpuAdapterInfo g) => new(
+        g.AdapterIndex,
+        g.VendorId,
+        g.DedicatedVramMb,
+        g.SharedMemoryMb,
+        g.IsHardwareAccelerated != 0,
+        g.IsUnifiedMemory != 0,
+        g.IsHighPerformance != 0,
+        g.SupportsHwVideoDecode != 0,
+        g.SupportsHwVideoEncode != 0,
+        g.SupportsBcHapTextures != 0,
+        g.SupportsNv12ZeroCopy != 0,
+        g.IsActive != 0,
+        g.GetName(),
+        g.GetVendor(),
+        g.GetBackend(),
+        g.GetGpuFamily()
+    );
 
     public unsafe (string Reference, string Text)? LookupScripture(string bibleAbbrev, string query)
     {

@@ -46,7 +46,7 @@
 
 Churches, schools, and live-event production teams shouldn't have to choose between expensive per-seat subscription lock-in and sluggish browser-wrapped apps that stutter on Sunday morning.
 
-- **Truly Native & Ultra-Lean:** Shared **C++20** engine powering native **Metal + AVFoundation + Swift** on macOS and **Direct3D 11 + Media Foundation + decoupled Win32 flip-model HWNDs + C# / WinUI 3** on Windows. No Electron, no Chromium memory tax.
+- **Truly Native & Ultra-Lean:** Shared **C++20** engine powering native **Metal 3 + Apple Silicon Unified Memory + Media Engine NV12 + Swift** on macOS and **Direct3D 11.1 + Multi-Vendor GPU Acceleration (NVIDIA Optimus/NVDEC/NVENC, AMD PowerXpress/VCN/AMF, Intel Quick Sync/Iris Xe/Arc) + DXVA NV12 + decoupled Win32 flip-model HWNDs + C# / WinUI 3** on Windows. No Electron, no Chromium memory tax.
 - **Zero Retraining Required:** Toggle instantly between **Studio Mode** (ProPresenter-familiar) and **Classic Mode** (EasyWorship-familiar) on the exact same backend — even mid-service with zero dropped frames.
 - **Bring Your Existing Library Safely:** Strictly **read-only** migration engines import your existing ProPresenter and EasyWorship databases, slides, themes, props, and stage layouts without ever mutating your legacy files.
 - **Sunday-Morning Crash Safety:** SQLite WAL-mode storage + live-state crash journal automatically restores active schedules and outputs, paired with fuzz-hardened parsers and zero-copy GPU video pipelines.
@@ -94,8 +94,11 @@ Switch workspaces anytime in **Settings** or the top toolbar. Both modes share t
 - **Planning Center Services (PCO):** RFC 7636 PKCE OAuth 2.0 URL builder + JSON:API v2 plan/song/arrangement sync.
 - **CCLI Usage Auto-Reporter:** Automatically logs live song displays (deduplicated per song per service date) and exports RFC 4180 **CSV** or **JSON** compliance reports.
 
-### Broadcast I/O, Audio &amp; Advanced Production
-- **Zero-Copy Video &amp; GPU Alpha Media:** Hardware `AVFoundation`/`CVMetalTextureCache` (macOS) &amp; `Media Foundation`/`IMFDXGIDeviceManager` (Windows), plus a built-in zero-dependency **HAP / HAP Alpha / HAP Q + Snappy** BC1/BC3 GPU decoder.
+### Broadcast I/O, Multi-Vendor GPU Acceleration, Audio &amp; Advanced Production
+- **Multi-Vendor Hardware GPU Acceleration:**
+  - **Windows (NVIDIA, AMD, Intel):** Automatic discrete high-performance adapter selection (`IDXGIFactory6` + `NvOptimusEnablement` + `AmdPowerXpressRequestHighPerformance`), live multi-GPU adapter selector, native D3D11.1 HLSL 8-layer compositor, zero-copy DXVA2/NV12 hardware video decode &amp; hardware H.264/HEVC encode (**NVDEC/NVENC**, **AMD VCN/AMF**, **Intel Quick Sync**), triple-buffered Flip-Model swap chains, and automatic GPU TDR (`DEVICE_REMOVED`) recovery.
+  - **macOS (Apple Silicon M1–M4 &amp; Mac GPUs):** Apple GPU family detection (`Apple7`/`Apple8`/`Apple9` + `Metal 3`), zero-copy **`MTLStorageModeShared`** Unified Memory textures, native bi-planar `420v` **NV12** Apple Media Engine VideoToolbox decode (`CVMetalTextureCache` with per-frame flushing), triple-buffered ProMotion pacing, and zero-copy `IOSurface` GPU compositing for Syphon &amp; hardware `AVAssetWriter` recording.
+- **Zero-Copy Video &amp; GPU Alpha Media:** Built-in zero-dependency **HAP / HAP Alpha / HAP Q (YCoCg) + Snappy** BC1/BC3 GPU texture decoder running in native HLSL &amp; Metal shaders.
 - **Live Inputs &amp; Texture Sharing:** `AVCaptureSession` (macOS) and Media Foundation (Windows) live camera Layer 2, plus **IOSurface / Syphon** (macOS) and **DXGI Shared Texture / Spout2** (Windows).
 - **Dynamic Broadcast Plugins (Apache-2.0 Clean):** Runtime-loaded (`dlopen` / `LoadLibrary`) **NDI** alpha output and **Blackmagic DeckLink** SDI probes — zero proprietary SDK binaries bundled.
 - **Multi-Channel Audio Routing:** Discrete audio buses (`FOH Ch 1–2`, `Stream Ch 3–4`, `Stage Ch 5–6`) synced to CoreAudio / `AVAudioPlayer` (macOS) and WASAPI (Windows).

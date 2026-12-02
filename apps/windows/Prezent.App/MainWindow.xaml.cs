@@ -29,7 +29,62 @@ public sealed partial class MainWindow : Window
             ? _classicShell
             : _studioShell;
 
+        UpdateGpuBadge();
         Closed += (_, _) => _vm.Dispose();
+    }
+
+    private void UpdateGpuBadge()
+    {
+        var gpu = _vm.ActiveGpu;
+        GpuStatusButton.Content = gpu is not null
+            ? $"GPU: {gpu.Vendor} • {gpu.Name} ({gpu.Backend})"
+            : "GPU: Direct3D 11";
+    }
+
+    private async void OnOpenGpuSelector(object sender, RoutedEventArgs e)
+    {
+        _vm.RefreshGpuAdapters();
+        var combo = new ComboBox { Width = 440 };
+        foreach (var adp in _vm.GpuAdapters)
+        {
+            var mem = adp.IsUnifiedMemory ? $"{adp.SharedMemoryMb} MB Shared" : $"{adp.DedicatedVramMb} MB VRAM";
+            var tag = adp.IsHardwareAccelerated ? "HW" : "SW";
+            combo.Items.Add($"[{tag}] {adp.Vendor} — {adp.Name} ({mem})");
+        }
+        if (_vm.ActiveGpu is not null && _vm.ActiveGpu.AdapterIndex >= 0 && _vm.ActiveGpu.AdapterIndex < combo.Items.Count)
+        {
+            combo.SelectedIndex = _vm.ActiveGpu.AdapterIndex;
+        }
+
+        var g = _vm.ActiveGpu;
+        var details = new TextBlock
+        {
+            Text = g is not null
+                ? $"Family: {g.GpuFamily}\nHardware Decode/Encode (DXVA/NVDEC/VCN/QSV): {(g.SupportsHwVideoDecode ? "Enabled" : "Unavailable")}\nZero-Copy NV12 Shader: {(g.SupportsNv12ZeroCopy ? "Enabled" : "Unavailable")}  •  HAP BC1/BC3 GPU Textures: {(g.SupportsBcHapTextures ? "Enabled" : "Unavailable")}"
+                : "No GPU adapter detected.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12
+        };
+
+        var stack = new StackPanel { Spacing = 10 };
+        stack.Children.Add(details);
+        stack.Children.Add(new TextBlock { Text = "Select Active Graphics Adapter (NVIDIA / AMD / Intel):", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 12 });
+        stack.Children.Add(combo);
+
+        var dlg = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "GPU Hardware Acceleration",
+            Content = stack,
+            PrimaryButtonText = "Apply GPU",
+            CloseButtonText = "Close",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        if (await dlg.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0)
+        {
+            _vm.SelectGpuAdapter(combo.SelectedIndex);
+            UpdateGpuBadge();
+        }
     }
 
     private void OnStudioModeChecked(object sender, RoutedEventArgs e)

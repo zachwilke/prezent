@@ -248,4 +248,25 @@ AssertTrue(!string.IsNullOrEmpty(savedSongId), "Saving edited song to library & 
 var captchaDraft = vm.ExtractLyricsFromWebHtml("https://protected.example.org/song", "<html><title>Just a moment...</title><body><div class=\"cf-turnstile\">Verify you are human</div></body></html>");
 AssertTrue(!captchaDraft.Ok && captchaDraft.BlockedByCaptcha, "CAPTCHA page must be flagged honestly without bypass");
 
-Console.WriteLine("All Prezent v1.3 (ABI v9 + Web URL Lyric Importer & Lyric Editor) C# Prezent.CoreInterop P/Invoke tests passed!");
+// Live GPU Acceleration Engine P/Invoke Verification (Apple Metal on macOS / Direct3D 11 NVIDIA/AMD/Intel on Windows)
+using (var gpuVm = new EngineViewModel(":memory:", enableGpuRenderer: true))
+{
+    if (gpuVm.ActiveGpu is not null)
+    {
+        AssertTrue(gpuVm.GpuAdapters.Count >= 1, "At least one GPU adapter must be enumerated when GPU renderer initializes");
+        var g = gpuVm.ActiveGpu;
+        AssertTrue(!string.IsNullOrEmpty(g.Name) && !string.IsNullOrEmpty(g.Vendor) && !string.IsNullOrEmpty(g.Backend),
+            $"GPU info fields must be populated: {g.Vendor} / {g.Name} / {g.Backend}");
+        Console.WriteLine($"[C# GPU] {g.Vendor} — {g.Name} | {g.Backend} | {g.GpuFamily} | HW={g.IsHardwareAccelerated} | NV12={g.SupportsNv12ZeroCopy} | HAP={g.SupportsBcHapTextures}");
+        gpuVm.FireSlideLive("item_amazing_grace", 0);
+        gpuVm.PresentGpuFrame();
+    }
+    else
+    {
+        var requireGpu = Environment.GetEnvironmentVariable("PREZENT_REQUIRE_GPU") == "1";
+        AssertTrue(!requireGpu, "PREZENT_REQUIRE_GPU=1 set, but no GPU device was available to EngineViewModel.");
+        Console.WriteLine("[C# GPU] Headless environment (no Metal/DXGI device exposed to runner); verified graceful fallback.");
+    }
+}
+
+Console.WriteLine("All Prezent v1.3 (ABI v9 + Multi-Vendor GPU Acceleration) C# Prezent.CoreInterop P/Invoke tests passed!");

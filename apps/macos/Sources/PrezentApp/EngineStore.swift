@@ -222,6 +222,27 @@ public struct ExtractedWebLyricsModel: Equatable {
     public let lyrics: String
 }
 
+public struct GpuAdapterModel: Identifiable, Hashable {
+    public var id: Int { adapterIndex }
+    public let adapterIndex: Int
+    public let vendorId: UInt32
+    public let deviceId: UInt32
+    public let dedicatedVramMb: UInt64
+    public let sharedMemoryMb: UInt64
+    public let isHardwareAccelerated: Bool
+    public let isUnifiedMemory: Bool
+    public let isHighPerformance: Bool
+    public let supportsHwVideoDecode: Bool
+    public let supportsHwVideoEncode: Bool
+    public let supportsBcHapTextures: Bool
+    public let supportsNv12ZeroCopy: Bool
+    public let isActive: Bool
+    public let name: String
+    public let vendor: String
+    public let backend: String
+    public let gpuFamily: String
+}
+
 @MainActor
 public final class EngineStore: ObservableObject {
     private var core: OpaquePointer?
@@ -250,6 +271,8 @@ public final class EngineStore: ObservableObject {
     @Published public var isLogoActive: Bool = false
     @Published public var isAudienceOutputOpen: Bool = false
     @Published public var backendName: String = "Metal + AVFoundation"
+    @Published public var activeGpu: GpuAdapterModel?
+    @Published public var gpuAdapters: [GpuAdapterModel] = []
     @Published public var hasDeterministicText: Bool = false
 
     @Published public var scriptureQuery: String = "jn 3:16-17"
@@ -354,6 +377,7 @@ public final class EngineStore: ObservableObject {
             if let renderer, let cstr = prezent_render_backend_name(renderer) {
                 backendName = String(cString: cstr)
             }
+            refreshGpuInfo()
             refreshAll()
             lookupScripture()
             startRenderLoop()
@@ -389,6 +413,53 @@ public final class EngineStore: ObservableObject {
             UInt32(max(1, size.height))
         )
         _ = prezent_render_present_frame(renderer)
+    }
+
+    public func refreshGpuInfo() {
+        guard let renderer else { return }
+        if let cstr = prezent_render_backend_name(renderer) {
+            backendName = String(cString: cstr)
+        }
+        var active = PrezentGpuAdapterInfo()
+        if prezent_render_get_active_gpu_info(renderer, &active) == PREZENT_OK {
+            activeGpu = mapGpuInfo(active)
+        }
+        var buf = [PrezentGpuAdapterInfo](repeating: PrezentGpuAdapterInfo(), count: 16)
+        let n = prezent_render_list_gpu_adapters(renderer, &buf, Int32(buf.count))
+        gpuAdapters = (0..<Int(n)).map { mapGpuInfo(buf[$0]) }
+    }
+
+    public func selectGpuAdapter(_ index: Int) {
+        guard let renderer else { return }
+        if prezent_render_select_gpu_adapter(renderer, Int32(index)) == PREZENT_OK {
+            refreshGpuInfo()
+            presentGPUFrame()
+            if let gpu = activeGpu {
+                statusBanner = "Switched GPU to \(gpu.name) (\(gpu.backend))."
+            }
+        }
+    }
+
+    private func mapGpuInfo(_ g: PrezentGpuAdapterInfo) -> GpuAdapterModel {
+        GpuAdapterModel(
+            adapterIndex: Int(g.adapter_index),
+            vendorId: g.vendor_id,
+            deviceId: g.device_id,
+            dedicatedVramMb: g.dedicated_vram_mb,
+            sharedMemoryMb: g.shared_memory_mb,
+            isHardwareAccelerated: g.is_hardware_accelerated != 0,
+            isUnifiedMemory: g.is_unified_memory != 0,
+            isHighPerformance: g.is_high_performance != 0,
+            supportsHwVideoDecode: g.supports_hw_video_decode != 0,
+            supportsHwVideoEncode: g.supports_hw_video_encode != 0,
+            supportsBcHapTextures: g.supports_bc_hap_textures != 0,
+            supportsNv12ZeroCopy: g.supports_nv12_zero_copy != 0,
+            isActive: g.is_active != 0,
+            name: cTupleToString(g.name, capacity: 128),
+            vendor: cTupleToString(g.vendor, capacity: 32),
+            backend: cTupleToString(g.backend, capacity: 32),
+            gpuFamily: cTupleToString(g.gpu_family, capacity: 64)
+        )
     }
 
     public func setWorkspaceMode(_ mode: WorkspaceMode) {

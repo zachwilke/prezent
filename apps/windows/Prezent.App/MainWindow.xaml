@@ -23,6 +23,7 @@
                     <TextBlock Text="P" FontWeight="ExtraBold" Foreground="{StaticResource PrismCyanBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
                 <TextBlock Text="Prezent" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <Button x:Name="GpuStatusButton" Content="GPU: Initializing…" FontSize="11" Click="OnOpenGpuSelector" Margin="8,0,0,0" />
             </StackPanel>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">

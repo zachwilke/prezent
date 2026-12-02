@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct PrezentMacApp: App {
     @StateObject private var store = EngineStore()
+    @State private var showGpuPopover = false
 
     var body: some Scene {
         WindowGroup("Prezent") {
@@ -21,6 +22,62 @@ struct PrezentMacApp: App {
                         Text("Prezent")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BrandTokens.BoothDark.textPrimary.swiftUIColor)
+
+                        if let gpu = store.activeGpu {
+                            Button(action: { showGpuPopover = true }) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(gpu.isHardwareAccelerated
+                                              ? BrandTokens.Semantic.tallyPreview.swiftUIColor
+                                              : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                                        .frame(width: 6, height: 6)
+                                    Text("\(gpu.name) • \(gpu.backend)")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(BrandTokens.BoothDark.surfaceElevated.swiftUIColor)
+                                .cornerRadius(5)
+                            }
+                            .buttonStyle(.plain)
+                            .popover(isPresented: $showGpuPopover, arrowEdge: .bottom) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Label("GPU Hardware Acceleration", systemImage: "cpu.fill")
+                                        .font(.system(size: 12.5, weight: .bold))
+                                        .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                                    Text("\(gpu.name) (\(gpu.vendor))")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(gpu.gpuFamily)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+                                    Divider()
+                                    HStack(spacing: 12) {
+                                        Text(gpu.isUnifiedMemory ? "Unified Mem: \(gpu.sharedMemoryMb) MB" : "VRAM: \(gpu.dedicatedVramMb) MB")
+                                        Text("NV12 Zero-Copy: \(gpu.supportsNv12ZeroCopy ? "ON" : "OFF")")
+                                    }
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    HStack(spacing: 12) {
+                                        Text("HW Decode/Encode: \(gpu.supportsHwVideoDecode ? "ON" : "OFF")")
+                                        Text("HAP BC1/BC3: \(gpu.supportsBcHapTextures ? "ON" : "OFF")")
+                                    }
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    if store.gpuAdapters.count > 1 {
+                                        Divider()
+                                        Picker("Graphics Module", selection: Binding(
+                                            get: { gpu.adapterIndex },
+                                            set: { store.selectGpuAdapter($0) }
+                                        )) {
+                                            ForEach(store.gpuAdapters) { adp in
+                                                Text("\(adp.name) (\(adp.vendor))").tag(adp.adapterIndex)
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(14)
+                                .frame(width: 360)
+                            }
+                        }
                     }
 
                     Spacer()

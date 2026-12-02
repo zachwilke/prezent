@@ -11,7 +11,13 @@
   <ItemGroup Condition="Exists('..\..\..\build\core\libprezent_core.dylib')">
     <Content Include="..\..\..\build\core\libprezent_core*.dylib" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\..\build\engine\libprezent_engine.dylib')">
+    <Content Include="..\..\..\build\engine\libprezent_engine*.dylib" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
   <ItemGroup Condition="Exists('..\..\..\build\core\Release\prezent_core.dll')">
     <Content Include="..\..\..\build\core\Release\prezent_core.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\..\build\engine\Release\prezent_engine.dll')">
+    <Content Include="..\..\..\build\engine\Release\prezent_engine.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

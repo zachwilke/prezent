@@ -41,6 +41,7 @@ elseif(WIN32)
         PUBLIC prezent_core
         PRIVATE
             d3d11
+            d3dcompiler
             dxgi
             d2d1
             dwrite
@@ -58,4 +59,15 @@ elseif(WIN32)
     if(MSVC)
         target_compile_options(prezent_engine PRIVATE /W4 /permissive- /utf-8)
     endif()
+endif()
+
+if(PREZENT_BUILD_TESTS)
+    add_executable(prezent_engine_tests tests/test_engine_gpu.cpp)
+    target_link_libraries(prezent_engine_tests PRIVATE prezent_engine prezent_core)
+    if(MSVC)
+        target_compile_options(prezent_engine_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(prezent_engine_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME prezent_engine_gpu_tests COMMAND prezent_engine_tests)
 endif()

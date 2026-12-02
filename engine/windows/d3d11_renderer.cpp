@@ -4,11 +4,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <audioclient.h>
-#include <d2d1.h>
-#include <d3d11.h>
-#include <dwrite.h>
-#include <dxgi1_2.h>
+#include <d3d11_4.h>
+#include <d3dcompiler.h>
+#include <dxgi1_6.h>
 #include <mfapi.h>
+#include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mmdeviceapi.h>
@@ -16,27 +16,176 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+
+// Official hybrid-laptop GPU selection exports:
+// Automatically requests discrete NVIDIA (Optimus) or AMD (PowerXpress) GPU when present!
+extern "C" {
+__declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
 
 namespace {
 
 constexpr wchar_t kAudienceWindowClass[] = L"PrezentAudienceOutputWindow";
 
-struct MonitorRect {
-    RECT bounds;
+// Embedded HLSL matching engine/shaders/compositor.hlsl & engine/shaders/compositor.metal 1:1
+constexpr const char* kEmbeddedHlslShader = R"HLSL(
+cbuffer LayerUniforms : register(b0) {
+    float4 tint;
+    float opacity;
+    float time_sec;
+    float is_blackout;
+    float color_mode;
+    float4 corners_top;
+    float4 corners_bot;
+    float4 blend_edges;
+    float4 led_crop;
+    float blend_gamma;
+    float black_lift;
+    float2 pad2;
 };
 
-BOOL CALLBACK enum_monitors_proc(HMONITOR, HDC, LPRECT rect, LPARAM lparam) {
-    auto* list = reinterpret_cast<std::vector<MonitorRect>*>(lparam);
-    list->push_back(MonitorRect{*rect});
-    return TRUE;
+struct QuadVertexOut {
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD0;
+};
+
+QuadVertexOut prezent_fullscreen_vs(uint vid : SV_VertexID) {
+    static const float2 uv0[4] = {
+        float2(0.0, 1.0),
+        float2(1.0, 1.0),
+        float2(0.0, 0.0),
+        float2(1.0, 0.0)
+    };
+    float2 t = uv0[vid];
+    float2 top_p = lerp(corners_top.xy, corners_top.zw, t.x);
+    float2 bot_p = lerp(corners_bot.xy, corners_bot.zw, t.x);
+    float2 norm_p = lerp(top_p, bot_p, t.y);
+    float2 ndc = float2(norm_p.x * 2.0 - 1.0, 1.0 - norm_p.y * 2.0);
+
+    QuadVertexOut o;
+    o.position = float4(ndc, 0.0, 1.0);
+    o.uv = float2(led_crop.x + t.x * led_crop.z, led_crop.y + t.y * led_crop.w);
+    return o;
+}
+
+float edge_ramp(float dist, float width, float gamma) {
+    if (width <= 0.0001 || dist >= width) return 1.0;
+    float t = saturate(dist / width);
+    float s = 0.5 - 0.5 * cos(t * 3.14159265);
+    return pow(max(0.0, s), 1.0 / clamp(gamma, 0.5, 4.0));
+}
+
+float compute_blend_mask(float2 uv) {
+    float m = 1.0;
+    m *= edge_ramp(uv.x, blend_edges.x, blend_gamma);
+    m *= edge_ramp(1.0 - uv.x, blend_edges.y, blend_gamma);
+    m *= edge_ramp(uv.y, blend_edges.z, blend_gamma);
+    m *= edge_ramp(1.0 - uv.y, blend_edges.w, blend_gamma);
+    return m;
+}
+
+float4 prezent_backdrop_fs(QuadVertexOut i) : SV_Target {
+    if (is_blackout > 0.5) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float2 p = i.uv;
+    float3 base = tint.rgb;
+    float cyan_bloom = exp(-distance(p, float2(0.32, 0.42)) * 3.1) * 0.14;
+    float coral_bloom = exp(-distance(p, float2(0.72, 0.64)) * 3.5) * 0.10;
+    float3 col = base
+        + float3(0.133, 0.827, 0.933) * cyan_bloom
+        + float3(0.984, 0.573, 0.235) * coral_bloom;
+    float blend = compute_blend_mask(p);
+    col = col * blend + float3(black_lift, black_lift, black_lift) * (1.0 - blend);
+    return float4(col, 1.0);
+}
+
+Texture2D layerTex : register(t0);
+Texture2D uvTex    : register(t1);
+SamplerState linearSamp : register(s0);
+
+float4 prezent_layer_blit_fs(QuadVertexOut i) : SV_Target {
+    float4 c = layerTex.Sample(linearSamp, i.uv);
+    if (color_mode > 0.5) {
+        float scale = 1.0 / ((255.0 / 8.0) * c.b + 1.0);
+        float co = (c.r - 0.50196078) * scale;
+        float cg = (c.g - 0.50196078) * scale;
+        float y  = c.a;
+        c = float4(saturate(float3(y + co - cg, y + cg, y - co - cg)), 1.0);
+    }
+    float blend = compute_blend_mask(i.uv);
+    return float4(c.rgb * tint.rgb * blend, c.a * opacity * blend);
+}
+
+float4 prezent_nv12_blit_fs(QuadVertexOut i) : SV_Target {
+    float y_raw = layerTex.Sample(linearSamp, i.uv).r;
+    float2 uv_raw = uvTex.Sample(linearSamp, i.uv).rg;
+    float y  = 1.16438356 * max(0.0, y_raw - (16.0 / 255.0));
+    float cb = uv_raw.x - 0.5;
+    float cr = uv_raw.y - 0.5;
+    float3 rgb = saturate(float3(
+        y + 1.79274107 * cr,
+        y - 0.21324861 * cb - 0.53290933 * cr,
+        y + 2.11240179 * cb
+    ));
+    float blend = compute_blend_mask(i.uv);
+    return float4(rgb * tint.rgb * blend, opacity * blend);
+}
+)HLSL";
+
+struct alignas(16) LayerUniforms {
+    float tint[4];
+    float opacity;
+    float time_sec;
+    float is_blackout;
+    float color_mode;
+    float corners_top[4];
+    float corners_bot[4];
+    float blend_edges[4];
+    float led_crop[4];
+    float blend_gamma;
+    float black_lift;
+    float pad2[2];
+};
+
+static_assert(sizeof(LayerUniforms) % 16 == 0, "D3D11 constant buffer must be 16-byte aligned");
+
+void apply_warp_uniforms(LayerUniforms& u, const PrezentScreenWarpConfig& w) {
+    u.corners_top[0] = w.tl_x; u.corners_top[1] = w.tl_y; u.corners_top[2] = w.tr_x; u.corners_top[3] = w.tr_y;
+    u.corners_bot[0] = w.bl_x; u.corners_bot[1] = w.bl_y; u.corners_bot[2] = w.br_x; u.corners_bot[3] = w.br_y;
+    u.blend_edges[0] = w.blend_left; u.blend_edges[1] = w.blend_right; u.blend_edges[2] = w.blend_top; u.blend_edges[3] = w.blend_bottom;
+    u.led_crop[0] = w.led_crop_x; u.led_crop[1] = w.led_crop_y;
+    u.led_crop[2] = w.led_crop_w > 0.01f ? w.led_crop_w : 1.0f;
+    u.led_crop[3] = w.led_crop_h > 0.01f ? w.led_crop_h : 1.0f;
+    u.blend_gamma = w.blend_gamma > 0.1f ? w.blend_gamma : 2.2f;
+    u.black_lift = w.black_level_lift;
+}
+
+void write_cstr(char* dst, size_t cap, std::string_view src) {
+    if (!dst || cap == 0) return;
+    const size_t n = std::min(cap - 1, src.size());
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+std::string wide_to_utf8(const wchar_t* wide) {
+    if (!wide || wide[0] == L'\0') return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), len, nullptr, nullptr);
+    return out;
 }
 
 std::wstring utf8_to_wide(const char* utf8) {
@@ -59,14 +208,101 @@ bool has_ext(const std::string& path, std::initializer_list<const char*> exts) {
     return false;
 }
 
-ComPtr<ID3D11Texture2D> upload_hap_packet_to_d3d11(
+const char* vendor_name_from_pci(UINT vendor_id, bool is_software) {
+    if (is_software || vendor_id == 0x1414) return "Microsoft WARP";
+    switch (vendor_id) {
+        case 0x10DE: return "NVIDIA";
+        case 0x1002:
+        case 0x1022: return "AMD";
+        case 0x8086: return "Intel";
+        case 0x5143: return "Qualcomm";
+        default:     return "Hardware GPU";
+    }
+}
+
+const char* gpu_family_from_pci(UINT vendor_id, bool is_software) {
+    if (is_software || vendor_id == 0x1414) return "D3D11 WARP (Software Fallback)";
+    switch (vendor_id) {
+        case 0x10DE: return "D3D11 FL 11_1 (NVIDIA NVDEC/NVENC)";
+        case 0x1002:
+        case 0x1022: return "D3D11 FL 11_1 (AMD VCN/AMF)";
+        case 0x8086: return "D3D11 FL 11_1 (Intel Quick Sync / Xe)";
+        case 0x5143: return "D3D11 FL 11_1 (Qualcomm Adreno)";
+        default:     return "D3D11 FL 11_1 (DXVA Hardware)";
+    }
+}
+
+struct EnumeratedDxgiAdapter {
+    ComPtr<IDXGIAdapter1> adapter;
+    PrezentGpuAdapterInfo info{};
+};
+
+std::vector<EnumeratedDxgiAdapter> enumerate_dxgi_adapters(IDXGIFactory1* factory1) {
+    std::vector<EnumeratedDxgiAdapter> list;
+    if (!factory1) return list;
+
+    ComPtr<IDXGIFactory6> factory6;
+    const bool has_f6 = SUCCEEDED(factory1->QueryInterface(IID_PPV_ARGS(&factory6)));
+
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        HRESULT hr = has_f6
+            ? factory6->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))
+            : factory1->EnumAdapters1(i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND) break;
+        if (FAILED(hr) || !adapter) continue;
+
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc))) continue;
+
+        const bool is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || desc.VendorId == 0x1414;
+        EnumeratedDxgiAdapter entry;
+        entry.adapter = adapter;
+        entry.info.adapter_index = static_cast<int32_t>(list.size());
+        entry.info.vendor_id = desc.VendorId;
+        entry.info.device_id = desc.DeviceId;
+        entry.info.dedicated_vram_mb = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
+        entry.info.shared_memory_mb = static_cast<uint64_t>(desc.SharedSystemMemory) / (1024ULL * 1024ULL);
+        entry.info.is_hardware_accelerated = is_sw ? 0 : 1;
+        entry.info.is_unified_memory = (!is_sw && entry.info.dedicated_vram_mb < 512 && entry.info.shared_memory_mb >= 1024) ? 1 : 0;
+        entry.info.is_high_performance = (!is_sw && (list.empty() || entry.info.dedicated_vram_mb >= 1024)) ? 1 : 0;
+        entry.info.supports_hw_video_decode = is_sw ? 0 : 1;
+        entry.info.supports_hw_video_encode = is_sw ? 0 : 1;
+        entry.info.supports_bc_hap_textures = 1;
+        entry.info.supports_nv12_zero_copy = is_sw ? 0 : 1;
+        write_cstr(entry.info.name, sizeof(entry.info.name), wide_to_utf8(desc.Description));
+        write_cstr(entry.info.vendor, sizeof(entry.info.vendor), vendor_name_from_pci(desc.VendorId, is_sw));
+        write_cstr(entry.info.backend, sizeof(entry.info.backend), "Direct3D 11.1");
+        write_cstr(entry.info.gpu_family, sizeof(entry.info.gpu_family), gpu_family_from_pci(desc.VendorId, is_sw));
+        list.push_back(std::move(entry));
+    }
+    return list;
+}
+
+struct MonitorRect {
+    RECT bounds;
+};
+
+BOOL CALLBACK enum_monitors_proc(HMONITOR, HDC, LPRECT rect, LPARAM lparam) {
+    auto* list = reinterpret_cast<std::vector<MonitorRect>*>(lparam);
+    list->push_back(MonitorRect{*rect});
+    return TRUE;
+}
+
+bool upload_hap_packet_to_d3d11(
     ID3D11Device* device,
     std::span<const uint8_t> hap_packet,
     uint32_t width,
-    uint32_t height) {
-    if (!device || width == 0 || height == 0 || (width % 4) != 0 || (height % 4) != 0) return nullptr;
+    uint32_t height,
+    ComPtr<ID3D11Texture2D>& out_tex,
+    ComPtr<ID3D11ShaderResourceView>& out_srv,
+    bool& out_is_ycocg) {
+    out_tex.Reset();
+    out_srv.Reset();
+    out_is_ycocg = false;
+    if (!device || width == 0 || height == 0 || (width % 4) != 0 || (height % 4) != 0) return false;
     prezent::media::HapDecodedFrame decoded;
-    if (!prezent::media::hap_unpack_frame(hap_packet, decoded)) return nullptr;
+    if (!prezent::media::hap_unpack_frame(hap_packet, decoded)) return false;
 
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     UINT block_bytes = 0;
@@ -77,13 +313,14 @@ ComPtr<ID3D11Texture2D> upload_hap_packet_to_d3d11(
                decoded.format == prezent::media::HapTextureFormat::Dxt5YCoCg) {
         fmt = DXGI_FORMAT_BC3_UNORM;
         block_bytes = 16;
+        out_is_ycocg = (decoded.format == prezent::media::HapTextureFormat::Dxt5YCoCg);
     } else {
-        return nullptr;
+        return false;
     }
 
     const UINT blocks_x = width / 4;
     const UINT blocks_y = height / 4;
-    if (decoded.dxt_blocks.size() < static_cast<size_t>(blocks_x) * blocks_y * block_bytes) return nullptr;
+    if (decoded.dxt_blocks.size() < static_cast<size_t>(blocks_x) * blocks_y * block_bytes) return false;
 
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
@@ -99,9 +336,102 @@ ComPtr<ID3D11Texture2D> upload_hap_packet_to_d3d11(
     init.pSysMem = decoded.dxt_blocks.data();
     init.SysMemPitch = blocks_x * block_bytes;
 
-    ComPtr<ID3D11Texture2D> tex;
-    if (FAILED(device->CreateTexture2D(&desc, &init, &tex))) return nullptr;
-    return tex;
+    if (FAILED(device->CreateTexture2D(&desc, &init, &out_tex))) return false;
+    if (FAILED(device->CreateShaderResourceView(out_tex.Get(), nullptr, &out_srv))) {
+        out_tex.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool load_still_image_to_d3d11(
+    ID3D11Device* device,
+    const std::string& path,
+    ComPtr<ID3D11Texture2D>& out_tex,
+    ComPtr<ID3D11ShaderResourceView>& out_srv) {
+    out_tex.Reset();
+    out_srv.Reset();
+    if (!device || path.empty()) return false;
+
+    const std::wstring wpath = utf8_to_wide(path.c_str());
+    if (wpath.empty()) return false;
+
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return false;
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv))) return false;
+    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    UINT w = 0, h = 0;
+    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+    if (FAILED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size()), pixels.data()))) return false;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = pixels.data();
+    init.SysMemPitch = w * 4;
+
+    if (FAILED(device->CreateTexture2D(&desc, &init, &out_tex))) return false;
+    if (FAILED(device->CreateShaderResourceView(out_tex.Get(), nullptr, &out_srv))) {
+        out_tex.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool upload_rgba_texture(
+    ID3D11Device* device,
+    const uint8_t* rgba,
+    uint32_t w,
+    uint32_t h,
+    ComPtr<ID3D11Texture2D>& out_tex,
+    ComPtr<ID3D11ShaderResourceView>& out_srv) {
+    out_tex.Reset();
+    out_srv.Reset();
+    if (!device || !rgba || w == 0 || h == 0) return false;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = rgba;
+    init.SysMemPitch = w * 4;
+
+    if (FAILED(device->CreateTexture2D(&desc, &init, &out_tex))) return false;
+    if (FAILED(device->CreateShaderResourceView(out_tex.Get(), nullptr, &out_srv))) {
+        out_tex.Reset();
+        return false;
+    }
+    return true;
 }
 
 LRESULT CALLBACK audience_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -125,19 +455,145 @@ bool ensure_window_class_registered() {
 
 } // namespace
 
+// Zero-Copy GPU Video Surface (supports both NV12 bi-planar DXVA & BGRA8 on NVIDIA/AMD/Intel)
+struct D3D11VideoSurface {
+    ComPtr<ID3D11Texture2D> gpu_tex;
+    ComPtr<ID3D11ShaderResourceView> y_or_bgra_srv;
+    ComPtr<ID3D11ShaderResourceView> uv_srv;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool is_nv12 = false;
+    bool has_frame = false;
+
+    void reset() {
+        uv_srv.Reset();
+        y_or_bgra_srv.Reset();
+        gpu_tex.Reset();
+        format = DXGI_FORMAT_UNKNOWN;
+        width = 0;
+        height = 0;
+        is_nv12 = false;
+        has_frame = false;
+    }
+
+    bool ensure_allocated(ID3D11Device* device, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+        if (!device || w == 0 || h == 0) return false;
+        if (gpu_tex && width == w && height == h && format == fmt) return true;
+        reset();
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = fmt;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &gpu_tex))) return false;
+
+        if (fmt == DXGI_FORMAT_NV12) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC y_desc{};
+            y_desc.Format = DXGI_FORMAT_R8_UNORM;
+            y_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            y_desc.Texture2D.MipLevels = 1;
+            if (FAILED(device->CreateShaderResourceView(gpu_tex.Get(), &y_desc, &y_or_bgra_srv))) {
+                reset();
+                return false;
+            }
+            D3D11_SHADER_RESOURCE_VIEW_DESC uv_desc{};
+            uv_desc.Format = DXGI_FORMAT_R8G8_UNORM;
+            uv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            uv_desc.Texture2D.MipLevels = 1;
+            if (FAILED(device->CreateShaderResourceView(gpu_tex.Get(), &uv_desc, &uv_srv))) {
+                reset();
+                return false;
+            }
+            is_nv12 = true;
+        } else {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+            srv_desc.Format = fmt;
+            srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Texture2D.MipLevels = 1;
+            if (FAILED(device->CreateShaderResourceView(gpu_tex.Get(), &srv_desc, &y_or_bgra_srv))) {
+                reset();
+                return false;
+            }
+            is_nv12 = false;
+        }
+
+        width = w;
+        height = h;
+        format = fmt;
+        return true;
+    }
+
+    // Pulls decoded Media Foundation sample straight onto VRAM (zero-copy GPU->GPU when DXVA active!)
+    bool update_from_mf_sample(ID3D11Device* device, ID3D11DeviceContext* ctx, IMFSample* sample, uint32_t fallback_w, uint32_t fallback_h, bool prefer_nv12) {
+        if (!device || !ctx || !sample) return false;
+
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(sample->GetBufferByIndex(0, &buf)) || !buf) return false;
+
+        // Fast Path: True Zero-Copy DXVA / D3D11 Hardware Surface (NVIDIA NVDEC / AMD VCN / Intel Quick Sync)
+        ComPtr<IMFDXGIBuffer> dxgi_buf;
+        if (SUCCEEDED(buf.As(&dxgi_buf))) {
+            ComPtr<ID3D11Texture2D> src_tex;
+            UINT subres = 0;
+            if (SUCCEEDED(dxgi_buf->GetResource(IID_PPV_ARGS(&src_tex))) && src_tex &&
+                SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres))) {
+                D3D11_TEXTURE2D_DESC src_desc{};
+                src_tex->GetDesc(&src_desc);
+                const DXGI_FORMAT target_fmt = (src_desc.Format == DXGI_FORMAT_NV12) ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
+                if (ensure_allocated(device, src_desc.Width, src_desc.Height, target_fmt)) {
+                    ctx->CopySubresourceRegion(gpu_tex.Get(), 0, 0, 0, 0, src_tex.Get(), subres, nullptr);
+                    has_frame = true;
+                    return true;
+                }
+            }
+        }
+
+        // Fallback Path: Software codec buffer -> single GPU upload (still rendered on D3D11 HLSL shaders)
+        ComPtr<IMFMediaBuffer> contig;
+        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&contig)) && contig) {
+            BYTE* ptr = nullptr;
+            DWORD max_len = 0, cur_len = 0;
+            if (SUCCEEDED(contig->Lock(&ptr, &max_len, &cur_len)) && ptr) {
+                const DXGI_FORMAT fmt = prefer_nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
+                const UINT row_pitch = prefer_nv12 ? fallback_w : (fallback_w * 4);
+                const size_t min_bytes = prefer_nv12
+                    ? (static_cast<size_t>(fallback_w) * fallback_h * 3 / 2)
+                    : (static_cast<size_t>(fallback_w) * fallback_h * 4);
+                if (cur_len >= min_bytes && ensure_allocated(device, fallback_w, fallback_h, fmt)) {
+                    ctx->UpdateSubresource(gpu_tex.Get(), 0, nullptr, ptr, row_pitch, 0);
+                    has_frame = true;
+                }
+                contig->Unlock();
+            }
+        }
+        return has_frame;
+    }
+};
+
 struct MediaFoundationVideoPlayer {
     ComPtr<IMFDXGIDeviceManager> dxgi_manager;
     ComPtr<IMFSourceReader> reader;
+    D3D11VideoSurface surface;
     UINT reset_token = 0;
     uint32_t video_w = 0;
     uint32_t video_h = 0;
-    std::vector<uint8_t> frame_bgra;
+    bool using_nv12 = false;
     bool mf_started = false;
 
     bool init(ID3D11Device* device) {
-        if (FAILED(MFStartup(MF_VERSION))) return false;
-        mf_started = true;
-        if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager))) {
+        if (!mf_started) {
+            if (FAILED(MFStartup(MF_VERSION))) return false;
+            mf_started = true;
+        }
+        dxgi_manager.Reset();
+        if (device && SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager))) {
             dxgi_manager->ResetDevice(device, reset_token);
         }
         return true;
@@ -145,9 +601,10 @@ struct MediaFoundationVideoPlayer {
 
     void stop() {
         reader.Reset();
-        frame_bgra.clear();
+        surface.reset();
         video_w = 0;
         video_h = 0;
+        using_nv12 = false;
     }
 
     bool load_looping_video(const std::string& path) {
@@ -156,8 +613,9 @@ struct MediaFoundationVideoPlayer {
         if (wpath.empty()) return false;
 
         ComPtr<IMFAttributes> attrs;
-        if (FAILED(MFCreateAttributes(&attrs, 2))) return false;
-        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        if (FAILED(MFCreateAttributes(&attrs, 4))) return false;
+        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
         if (dxgi_manager) {
             attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgi_manager.Get());
         }
@@ -166,11 +624,22 @@ struct MediaFoundationVideoPlayer {
             return false;
         }
 
-        ComPtr<IMFMediaType> out_type;
-        if (SUCCEEDED(MFCreateMediaType(&out_type))) {
-            out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, out_type.Get());
+        // Prefer native hardware NV12 (fastest zero-copy path on NVIDIA NVDEC, AMD VCN, Intel Quick Sync)
+        ComPtr<IMFMediaType> nv12_type;
+        if (SUCCEEDED(MFCreateMediaType(&nv12_type))) {
+            nv12_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            nv12_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, nv12_type.Get()))) {
+                using_nv12 = true;
+            }
+        }
+        if (!using_nv12) {
+            ComPtr<IMFMediaType> rgb_type;
+            if (SUCCEEDED(MFCreateMediaType(&rgb_type))) {
+                rgb_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                rgb_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, rgb_type.Get());
+            }
         }
 
         ComPtr<IMFMediaType> actual;
@@ -180,11 +649,15 @@ struct MediaFoundationVideoPlayer {
                 video_w = w;
                 video_h = h;
             }
+            GUID sub{};
+            if (SUCCEEDED(actual->GetGUID(MF_MT_SUBTYPE, &sub))) {
+                using_nv12 = (sub == MFVideoFormat_NV12);
+            }
         }
         return video_w > 0 && video_h > 0;
     }
 
-    bool read_next_frame() {
+    bool read_next_frame(ID3D11Device* device, ID3D11DeviceContext* ctx) {
         if (!reader || video_w == 0 || video_h == 0) return false;
         DWORD flags = 0;
         LONGLONG ts = 0;
@@ -199,23 +672,10 @@ struct MediaFoundationVideoPlayer {
             zero.hVal.QuadPart = 0;
             reader->SetCurrentPosition(GUID_NULL, zero);
             PropVariantClear(&zero);
-            return !frame_bgra.empty();
+            return surface.has_frame;
         }
-        if (!sample) return !frame_bgra.empty();
-
-        ComPtr<IMFMediaBuffer> buf;
-        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf))) {
-            BYTE* ptr = nullptr;
-            DWORD max_len = 0, cur_len = 0;
-            if (SUCCEEDED(buf->Lock(&ptr, &max_len, &cur_len))) {
-                const size_t expected = static_cast<size_t>(video_w) * static_cast<size_t>(video_h) * 4;
-                if (cur_len >= expected) {
-                    frame_bgra.assign(ptr, ptr + expected);
-                }
-                buf->Unlock();
-            }
-        }
-        return !frame_bgra.empty();
+        if (!sample) return surface.has_frame;
+        return surface.update_from_mf_sample(device, ctx, sample.Get(), video_w, video_h, using_nv12);
     }
 
     ~MediaFoundationVideoPlayer() {
@@ -228,12 +688,13 @@ struct MediaFoundationVideoPlayer {
 struct MediaFoundationCameraInput {
     ComPtr<IMFMediaSource> source;
     ComPtr<IMFSourceReader> reader;
+    D3D11VideoSurface surface;
     uint32_t cam_w = 0;
     uint32_t cam_h = 0;
-    std::vector<uint8_t> frame_bgra;
+    bool using_nv12 = false;
     bool active = false;
 
-    bool start() {
+    bool start(IMFDXGIDeviceManager* dxgi_manager) {
         if (active) return true;
         ComPtr<IMFAttributes> attrs;
         if (FAILED(MFCreateAttributes(&attrs, 1))) return false;
@@ -248,26 +709,38 @@ struct MediaFoundationCameraInput {
         }
 
         HRESULT hr = devices[0]->ActivateObject(IID_PPV_ARGS(&source));
-        for (UINT32 i = 0; i < count; ++i) {
-            devices[i]->Release();
-        }
+        for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
         CoTaskMemFree(devices);
         if (FAILED(hr) || !source) return false;
 
         ComPtr<IMFAttributes> reader_attrs;
-        if (SUCCEEDED(MFCreateAttributes(&reader_attrs, 1))) {
-            reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        if (SUCCEEDED(MFCreateAttributes(&reader_attrs, 3))) {
+            reader_attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+            reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+            if (dxgi_manager) {
+                reader_attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgi_manager);
+            }
         }
         if (FAILED(MFCreateSourceReaderFromMediaSource(source.Get(), reader_attrs.Get(), &reader))) {
             stop();
             return false;
         }
 
-        ComPtr<IMFMediaType> out_type;
-        if (SUCCEEDED(MFCreateMediaType(&out_type))) {
-            out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, out_type.Get());
+        ComPtr<IMFMediaType> nv12_type;
+        if (SUCCEEDED(MFCreateMediaType(&nv12_type))) {
+            nv12_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            nv12_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, nv12_type.Get()))) {
+                using_nv12 = true;
+            }
+        }
+        if (!using_nv12) {
+            ComPtr<IMFMediaType> out_type;
+            if (SUCCEEDED(MFCreateMediaType(&out_type))) {
+                out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, out_type.Get());
+            }
         }
 
         ComPtr<IMFMediaType> actual;
@@ -276,6 +749,10 @@ struct MediaFoundationCameraInput {
             if (SUCCEEDED(MFGetAttributeSize(actual.Get(), MF_MT_FRAME_SIZE, &w, &h))) {
                 cam_w = w;
                 cam_h = h;
+            }
+            GUID sub{};
+            if (SUCCEEDED(actual->GetGUID(MF_MT_SUBTYPE, &sub))) {
+                using_nv12 = (sub == MFVideoFormat_NV12);
             }
         }
         active = (cam_w > 0 && cam_h > 0);
@@ -289,13 +766,14 @@ struct MediaFoundationCameraInput {
             source->Shutdown();
             source.Reset();
         }
-        frame_bgra.clear();
+        surface.reset();
         cam_w = 0;
         cam_h = 0;
+        using_nv12 = false;
         active = false;
     }
 
-    void read_frame() {
+    void read_frame(ID3D11Device* device, ID3D11DeviceContext* ctx) {
         if (!active || !reader) return;
         DWORD flags = 0;
         LONGLONG ts = 0;
@@ -303,23 +781,10 @@ struct MediaFoundationCameraInput {
         if (FAILED(reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &ts, &sample)) || !sample) {
             return;
         }
-        ComPtr<IMFMediaBuffer> buf;
-        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf))) {
-            BYTE* ptr = nullptr;
-            DWORD max_len = 0, cur_len = 0;
-            if (SUCCEEDED(buf->Lock(&ptr, &max_len, &cur_len))) {
-                const size_t expected = static_cast<size_t>(cam_w) * static_cast<size_t>(cam_h) * 4;
-                if (cur_len >= expected) {
-                    frame_bgra.assign(ptr, ptr + expected);
-                }
-                buf->Unlock();
-            }
-        }
+        surface.update_from_mf_sample(device, ctx, sample.Get(), cam_w, cam_h, using_nv12);
     }
 
-    ~MediaFoundationCameraInput() {
-        stop();
-    }
+    ~MediaFoundationCameraInput() { stop(); }
 };
 
 struct WasapiAudioController {
@@ -333,12 +798,8 @@ struct WasapiAudioController {
 
     void init_wasapi() {
         if (initialized) return;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
-            return;
-        }
-        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
-            return;
-        }
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) return;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) return;
         if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                        reinterpret_cast<void**>(audio_client.GetAddressOf())))) {
             initialized = true;
@@ -382,13 +843,19 @@ struct OutputSwapChain {
     HWND hwnd = nullptr;
     bool owns_hwnd = false;
     ComPtr<IDXGISwapChain1> swap_chain;
-    ComPtr<ID2D1RenderTarget> d2d_target;
+    ComPtr<ID3D11Texture2D> back_buffer;
+    ComPtr<ID3D11RenderTargetView> rtv;
     uint32_t width = 1280;
     uint32_t height = 720;
 
-    void reset() {
-        d2d_target.Reset();
+    void release_gpu_resources() {
+        rtv.Reset();
+        back_buffer.Reset();
         swap_chain.Reset();
+    }
+
+    void reset() {
+        release_gpu_resources();
         if (owns_hwnd && hwnd) DestroyWindow(hwnd);
         hwnd = nullptr;
         owns_hwnd = false;
@@ -397,16 +864,44 @@ struct OutputSwapChain {
 
 struct PrezentRenderer {
     PrezentEngine* core = nullptr;
+    ComPtr<IDXGIFactory2> dxgi_factory;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    ComPtr<IDXGIFactory2> dxgi_factory;
-    ComPtr<ID2D1Factory> d2d_factory;
-    ComPtr<IDWriteFactory> dwrite_factory;
+    bool tearing_supported = false;
 
-    // Phase 3: Spout2 / DXGI Shared Output Texture & HAP BC3 GPU Texture
+    // Native D3D11 HLSL Compositor Pipeline (NVIDIA / AMD / Intel)
+    ComPtr<ID3D11VertexShader> fullscreen_vs;
+    ComPtr<ID3D11PixelShader> backdrop_ps;
+    ComPtr<ID3D11PixelShader> blit_ps;
+    ComPtr<ID3D11PixelShader> nv12_ps;
+    ComPtr<ID3D11Buffer> uniform_cb;
+    ComPtr<ID3D11SamplerState> linear_sampler;
+    ComPtr<ID3D11BlendState> premul_blend;
+    ComPtr<ID3D11BlendState> opaque_blend;
+    ComPtr<ID3D11RasterizerState> no_cull_rs;
+
+    // Enumerated GPU Adapters & Active GPU Telemetry
+    std::vector<EnumeratedDxgiAdapter> adapters;
+    int32_t active_adapter_index = -1;
+    PrezentGpuAdapterInfo active_gpu{};
+    std::string backend_name_cache = "Direct3D 11 + Media Foundation + WASAPI";
+
+    // Zero-copy Spout2 / DXGI Shared Output Texture & Media GPU Textures
     ComPtr<ID3D11Texture2D> spout_shared_texture;
     HANDLE spout_shared_handle = nullptr;
     ComPtr<ID3D11Texture2D> hap_gpu_texture;
+    ComPtr<ID3D11ShaderResourceView> hap_srv;
+    bool hap_is_ycocg = false;
+    ComPtr<ID3D11Texture2D> still_bg_texture;
+    ComPtr<ID3D11ShaderResourceView> still_bg_srv;
+
+    // Smooth GPU Crossfade Slide Textures (uploaded once per slide change)
+    ComPtr<ID3D11Texture2D> prev_slide_tex;
+    ComPtr<ID3D11ShaderResourceView> prev_slide_srv;
+    ComPtr<ID3D11Texture2D> slide_tex;
+    ComPtr<ID3D11ShaderResourceView> slide_srv;
+    std::chrono::steady_clock::time_point transition_start{};
+    float transition_duration_sec = 0.35f;
 
     MediaFoundationVideoPlayer video_player;
     MediaFoundationCameraInput camera_input;
@@ -427,34 +922,192 @@ struct PrezentRenderer {
     uint32_t slide_w = 1920;
     uint32_t slide_h = 1080;
 
-    bool init_d3d11() {
-        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    bool compile_hlsl_pipelines() {
+        auto compile = [](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) -> bool {
+            ComPtr<ID3DBlob> err;
+            HRESULT hr = D3DCompile(
+                kEmbeddedHlslShader,
+                std::strlen(kEmbeddedHlslShader),
+                "prezent_compositor.hlsl",
+                nullptr, nullptr,
+                entry, target,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
+                &blob, &err);
+            return SUCCEEDED(hr) && blob != nullptr;
+        };
+
+        ComPtr<ID3DBlob> vs_blob, bg_blob, blit_blob, nv12_blob;
+        if (!compile("prezent_fullscreen_vs", "vs_5_0", vs_blob)) return false;
+        if (!compile("prezent_backdrop_fs",   "ps_5_0", bg_blob)) return false;
+        if (!compile("prezent_layer_blit_fs", "ps_5_0", blit_blob)) return false;
+        if (!compile("prezent_nv12_blit_fs",  "ps_5_0", nv12_blob)) return false;
+
+        if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &fullscreen_vs))) return false;
+        if (FAILED(device->CreatePixelShader(bg_blob->GetBufferPointer(), bg_blob->GetBufferSize(), nullptr, &backdrop_ps))) return false;
+        if (FAILED(device->CreatePixelShader(blit_blob->GetBufferPointer(), blit_blob->GetBufferSize(), nullptr, &blit_ps))) return false;
+        if (FAILED(device->CreatePixelShader(nv12_blob->GetBufferPointer(), nv12_blob->GetBufferSize(), nullptr, &nv12_ps))) return false;
+
+        D3D11_BUFFER_DESC cb{};
+        cb.ByteWidth = sizeof(LayerUniforms);
+        cb.Usage = D3D11_USAGE_DYNAMIC;
+        cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateBuffer(&cb, nullptr, &uniform_cb))) return false;
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device->CreateSamplerState(&sd, &linear_sampler))) return false;
+
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&bd, &premul_blend))) return false;
+
+        D3D11_BLEND_DESC obd{};
+        obd.RenderTarget[0].BlendEnable = FALSE;
+        obd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&obd, &opaque_blend))) return false;
+
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = FALSE;
+        if (FAILED(device->CreateRasterizerState(&rd, &no_cull_rs))) return false;
+
+        return true;
+    }
+
+    bool init_d3d11(int32_t requested_adapter_index = -1) {
+        cached_warp.tr_x = 1.0f; cached_warp.br_x = 1.0f; cached_warp.br_y = 1.0f; cached_warp.bl_y = 1.0f;
+        cached_warp.blend_gamma = 2.2f; cached_warp.led_crop_w = 1.0f; cached_warp.led_crop_h = 1.0f;
+
+        // Release previous GPU objects if switching adapters or recovering from TDR
+        preview.release_gpu_resources();
+        audience.release_gpu_resources();
+        video_player.stop();
+        camera_input.stop();
+        hap_srv.Reset(); hap_gpu_texture.Reset();
+        still_bg_srv.Reset(); still_bg_texture.Reset();
+        prev_slide_srv.Reset(); prev_slide_tex.Reset();
+        slide_srv.Reset(); slide_tex.Reset();
+        spout_shared_texture.Reset(); spout_shared_handle = nullptr;
+        fullscreen_vs.Reset(); backdrop_ps.Reset(); blit_ps.Reset(); nv12_ps.Reset();
+        uniform_cb.Reset(); linear_sampler.Reset(); premul_blend.Reset(); opaque_blend.Reset(); no_cull_rs.Reset();
+        context.Reset(); device.Reset(); dxgi_factory.Reset();
+
+        ComPtr<IDXGIFactory1> factory1;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory1)))) return false;
+        factory1.As(&dxgi_factory);
+
+        // Check variable refresh / low-latency tearing capability (DXGI 1.5+)
+        ComPtr<IDXGIFactory5> factory5;
+        if (SUCCEEDED(factory1.As(&factory5))) {
+            BOOL allow_tearing = FALSE;
+            if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow_tearing, sizeof(allow_tearing)))) {
+                tearing_supported = (allow_tearing == TRUE);
+            }
+        }
+
+        adapters = enumerate_dxgi_adapters(factory1.Get());
+
+        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        const UINT fallback_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
         D3D_FEATURE_LEVEL obtained{};
 
-        HRESULT hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, ARRAYSIZE(levels),
-            D3D11_SDK_VERSION, &device, &obtained, &context);
-        if (FAILED(hr)) {
-            hr = D3D11CreateDevice(
-                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, ARRAYSIZE(levels),
+        auto try_create_on_adapter = [&](IDXGIAdapter1* adp, D3D_DRIVER_TYPE drv_type) -> bool {
+            HRESULT hr = D3D11CreateDevice(
+                adp, drv_type, nullptr, flags, levels, ARRAYSIZE(levels),
                 D3D11_SDK_VERSION, &device, &obtained, &context);
-        }
-        if (FAILED(hr)) return false;
+            if (FAILED(hr)) {
+                hr = D3D11CreateDevice(
+                    adp, drv_type, nullptr, fallback_flags, levels, ARRAYSIZE(levels),
+                    D3D11_SDK_VERSION, &device, &obtained, &context);
+            }
+            return SUCCEEDED(hr) && device && context;
+        };
 
-        ComPtr<IDXGIDevice> dxgi_device;
-        if (FAILED(device.As(&dxgi_device))) return false;
-        ComPtr<IDXGIAdapter> adapter;
-        if (FAILED(dxgi_device->GetAdapter(&adapter))) return false;
-        if (FAILED(adapter->GetParent(IID_PPV_ARGS(&dxgi_factory)))) return false;
-
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_factory.GetAddressOf()))) return false;
-        if (FAILED(DWriteCreateFactory(
-                DWRITE_FACTORY_TYPE_SHARED,
-                __uuidof(IDWriteFactory),
-                reinterpret_cast<IUnknown**>(dwrite_factory.GetAddressOf())))) {
-            return false;
+        int32_t chosen = -1;
+        // 1. Honor explicit user adapter choice if valid
+        if (requested_adapter_index >= 0 && static_cast<size_t>(requested_adapter_index) < adapters.size()) {
+            if (try_create_on_adapter(adapters[static_cast<size_t>(requested_adapter_index)].adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN)) {
+                chosen = requested_adapter_index;
+            }
         }
+        // 2. Otherwise pick highest-performance hardware GPU (NVIDIA / AMD / Intel Arc / Iris Xe)
+        if (chosen < 0) {
+            for (size_t i = 0; i < adapters.size(); ++i) {
+                if (adapters[i].info.is_hardware_accelerated &&
+                    try_create_on_adapter(adapters[i].adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN)) {
+                    chosen = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+        }
+        // 3. Final fallback: Microsoft WARP software adapter (headless CI / remote VM with no physical GPU)
+        if (chosen < 0) {
+            if (!try_create_on_adapter(nullptr, D3D_DRIVER_TYPE_WARP)) return false;
+            for (size_t i = 0; i < adapters.size(); ++i) {
+                if (!adapters[i].info.is_hardware_accelerated) {
+                    chosen = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+        }
+
+        // REQUIRED by NVIDIA, AMD, and Intel Media Foundation DXVA decoders for thread-safe GPU sharing!
+        ComPtr<ID3D11Multithread> mt;
+        if (SUCCEEDED(device.As(&mt))) {
+            mt->SetMultithreadProtected(TRUE);
+        }
+
+        // Verify hardware D3D11 Video Device capability
+        ComPtr<ID3D11VideoDevice> video_dev;
+        const bool has_dxva_video = SUCCEEDED(device.As(&video_dev));
+
+        // Ensure dxgi_factory matches the selected device's parent factory
+        ComPtr<IDXGIDevice> dxgi_dev;
+        if (SUCCEEDED(device.As(&dxgi_dev))) {
+            ComPtr<IDXGIAdapter> adp;
+            if (SUCCEEDED(dxgi_dev->GetAdapter(&adp))) {
+                adp->GetParent(IID_PPV_ARGS(&dxgi_factory));
+            }
+        }
+        if (!dxgi_factory) return false;
+
+        active_adapter_index = chosen;
+        for (size_t i = 0; i < adapters.size(); ++i) {
+            adapters[i].info.is_active = (static_cast<int32_t>(i) == chosen) ? 1 : 0;
+            if (static_cast<int32_t>(i) == chosen) {
+                adapters[i].info.supports_hw_video_decode = (adapters[i].info.is_hardware_accelerated && has_dxva_video) ? 1 : 0;
+                adapters[i].info.supports_hw_video_encode = (adapters[i].info.is_hardware_accelerated && has_dxva_video) ? 1 : 0;
+                write_cstr(adapters[i].info.backend, sizeof(adapters[i].info.backend),
+                           obtained >= D3D_FEATURE_LEVEL_11_1 ? "Direct3D 11.1" : "Direct3D 11.0");
+                active_gpu = adapters[i].info;
+            }
+        }
+        if (chosen < 0) {
+            active_gpu = PrezentGpuAdapterInfo{};
+            write_cstr(active_gpu.name, sizeof(active_gpu.name), "Microsoft Basic Render Driver (WARP)");
+            write_cstr(active_gpu.vendor, sizeof(active_gpu.vendor), "Microsoft WARP");
+            write_cstr(active_gpu.backend, sizeof(active_gpu.backend), "Direct3D 11");
+            write_cstr(active_gpu.gpu_family, sizeof(active_gpu.gpu_family), "WARP Software Fallback");
+            active_gpu.is_active = 1;
+        }
+        backend_name_cache = std::string(active_gpu.backend) + " (" + active_gpu.name + ") + DXVA/NV12 + HAP";
+
+        if (!compile_hlsl_pipelines()) return false;
         video_player.init(device.Get());
 
         // Allocate DXGI shared texture for Spout2 zero-copy inter-app video sharing
@@ -474,12 +1127,27 @@ struct PrezentRenderer {
                 res->GetSharedHandle(&spout_shared_handle);
             }
         }
+
+        // Re-bind any existing HWNDs cleanly (supports live GPU switching & TDR device recovery!)
+        if (preview.hwnd) {
+            bind_swap_chain(preview, preview.hwnd, preview.width, preview.height, preview.owns_hwnd);
+        }
+        if (audience.hwnd) {
+            bind_swap_chain(audience, audience.hwnd, audience.width, audience.height, audience.owns_hwnd);
+        }
+        cached_revision = 0;
+        cached_media_revision = 0;
         return true;
     }
 
     bool bind_swap_chain(OutputSwapChain& target, HWND hwnd, uint32_t w, uint32_t h, bool owns_hwnd) {
-        target.reset();
-        if (!hwnd || w == 0 || h == 0) return false;
+        const bool same_hwnd = (target.hwnd == hwnd);
+        if (!same_hwnd) {
+            target.reset();
+        } else {
+            target.release_gpu_resources();
+        }
+        if (!hwnd || w == 0 || h == 0 || !dxgi_factory || !device) return false;
 
         DXGI_SWAP_CHAIN_DESC1 desc{};
         desc.Width = w;
@@ -487,29 +1155,32 @@ struct PrezentRenderer {
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.BufferCount = 2;
+        desc.BufferCount = 3; // Triple-buffered Flip-Model for tear-free 60/120Hz presentation
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        desc.Flags = tearing_supported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
         ComPtr<IDXGISwapChain1> sc;
         if (FAILED(dxgi_factory->CreateSwapChainForHwnd(device.Get(), hwnd, &desc, nullptr, nullptr, &sc))) {
-            return false;
+            // Retry with 2 buffers without tearing flag on older virtual/RDP displays
+            desc.BufferCount = 2;
+            desc.Flags = 0;
+            if (FAILED(dxgi_factory->CreateSwapChainForHwnd(device.Get(), hwnd, &desc, nullptr, nullptr, &sc))) {
+                return false;
+            }
         }
         dxgi_factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-        ComPtr<IDXGISurface> back_buffer;
-        if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) return false;
-
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        ComPtr<ID2D1RenderTarget> rt;
-        if (FAILED(d2d_factory->CreateDxgiSurfaceRenderTarget(back_buffer.Get(), &props, &rt))) return false;
+        ComPtr<ID3D11Texture2D> bb;
+        if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&bb)))) return false;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(device->CreateRenderTargetView(bb.Get(), nullptr, &rtv))) return false;
 
         target.hwnd = hwnd;
         target.owns_hwnd = owns_hwnd;
         target.swap_chain = sc;
-        target.d2d_target = rt;
+        target.back_buffer = bb;
+        target.rtv = rtv;
         target.width = w;
         target.height = h;
         return true;
@@ -520,7 +1191,9 @@ struct PrezentRenderer {
             cached_media_revision = snap.media_revision;
             const std::string path(snap.active_media_path);
             video_player.stop();
-            hap_gpu_texture.Reset();
+            hap_srv.Reset(); hap_gpu_texture.Reset(); hap_is_ycocg = false;
+            still_bg_srv.Reset(); still_bg_texture.Reset();
+
             if (!path.empty() && has_ext(path, {".hap"})) {
                 std::ifstream f(path, std::ios::binary);
                 if (f) {
@@ -530,18 +1203,28 @@ struct PrezentRenderer {
                                            (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
                         const uint32_t h = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8) |
                                            (static_cast<uint32_t>(bytes[6]) << 16) | (static_cast<uint32_t>(bytes[7]) << 24);
-                        hap_gpu_texture = upload_hap_packet_to_d3d11(
-                            device.Get(), std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8), w, h);
+                        upload_hap_packet_to_d3d11(
+                            device.Get(), std::span<const uint8_t>(bytes.data() + 8, bytes.size() - 8),
+                            w, h, hap_gpu_texture, hap_srv, hap_is_ycocg);
                     }
                 }
             } else if (!path.empty() && has_ext(path, {".mp4", ".mov", ".m4v", ".wmv"})) {
                 video_player.load_looping_video(path);
+            } else if (!path.empty() && has_ext(path, {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff"})) {
+                load_still_image_to_d3d11(device.Get(), path, still_bg_texture, still_bg_srv);
             }
         }
 
         if (snap.frame_revision != cached_revision) {
             cached_revision = snap.frame_revision;
+            prev_slide_tex = slide_tex;
+            prev_slide_srv = slide_srv;
+            slide_tex.Reset();
+            slide_srv.Reset();
             cached_slide_rgba.clear();
+            transition_duration_sec = std::max(0.05f, static_cast<float>(snap.transition_duration_ms) / 1000.0f);
+            transition_start = std::chrono::steady_clock::now();
+
             if (!snap.is_blackout && core && prezent_has_deterministic_text_engine(core)) {
                 const bool has_any_overlay =
                     snap.is_logo_active ||
@@ -554,7 +1237,9 @@ struct PrezentRenderer {
                     cached_slide_rgba.resize(static_cast<size_t>(slide_w) * static_cast<size_t>(slide_h) * 4);
                     if (prezent_render_styled_overlay_bitmap(
                             core, &snap, slide_w, slide_h,
-                            cached_slide_rgba.data(), cached_slide_rgba.size()) != PREZENT_OK) {
+                            cached_slide_rgba.data(), cached_slide_rgba.size()) == PREZENT_OK) {
+                        upload_rgba_texture(device.Get(), cached_slide_rgba.data(), slide_w, slide_h, slide_tex, slide_srv);
+                    } else {
                         cached_slide_rgba.clear();
                     }
                 }
@@ -569,12 +1254,12 @@ struct PrezentRenderer {
         audio_controller.sync(bstatus.active_audio_track_path, bstatus.active_audio_channel_start);
 
         if (bstatus.live_video_input_enabled && !camera_input.active) {
-            camera_input.start();
+            camera_input.start(video_player.dxgi_manager.Get());
         } else if (!bstatus.live_video_input_enabled && camera_input.active) {
             camera_input.stop();
         }
         if (camera_input.active) {
-            camera_input.read_frame();
+            camera_input.read_frame(device.Get(), context.Get());
         }
 
         if (bstatus.ndi_sender_active && ndi_pushed_revision != snap.frame_revision) {
@@ -593,14 +1278,21 @@ struct PrezentRenderer {
             }
         }
 
-        // Phase 5: Sync Screen Warp/Edge-Blend & Media Foundation IMFSinkWriter H.264 Program Recorder
         prezent_get_screen_warp(core, snap.screen_id, &cached_warp);
         PrezentProductionStatus prod{};
         if (prezent_get_production_status(core, &prod) == PREZENT_OK) {
             if (prod.is_recording && active_recording_path != prod.recording_path) {
                 if (sink_writer) { sink_writer->Finalize(); sink_writer.Reset(); }
                 const std::wstring wpath = utf8_to_wide(prod.recording_path);
-                if (!wpath.empty() && SUCCEEDED(MFCreateSinkWriterFromURL(wpath.c_str(), nullptr, nullptr, &sink_writer))) {
+                ComPtr<IMFAttributes> sw_attrs;
+                if (SUCCEEDED(MFCreateAttributes(&sw_attrs, 3))) {
+                    // Enables hardware NVENC (NVIDIA) / AMF (AMD) / Quick Sync (Intel) H.264/HEVC encoding!
+                    sw_attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+                    if (video_player.dxgi_manager) {
+                        sw_attrs->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, video_player.dxgi_manager.Get());
+                    }
+                }
+                if (!wpath.empty() && SUCCEEDED(MFCreateSinkWriterFromURL(wpath.c_str(), nullptr, sw_attrs.Get(), &sink_writer))) {
                     ComPtr<IMFMediaType> out_mt;
                     if (SUCCEEDED(MFCreateMediaType(&out_mt))) {
                         out_mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -626,134 +1318,122 @@ struct PrezentRenderer {
         }
     }
 
-    void render_target(OutputSwapChain& target, const PrezentRenderSnapshot& snap) {
-        if (!target.swap_chain || !target.d2d_target) return;
+    void update_uniforms(const LayerUniforms& u) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(uniform_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            std::memcpy(mapped.pData, &u, sizeof(u));
+            context->Unmap(uniform_cb.Get(), 0);
+        }
+    }
 
-        auto* rt = target.d2d_target.Get();
-        rt->BeginDraw();
+    void draw_quad_srv(const LayerUniforms& u, ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1, ID3D11PixelShader* ps) {
+        if (!srv0 || !ps) return;
+        update_uniforms(u);
+        ID3D11ShaderResourceView* srvs[2] = { srv0, srv1 };
+        context->PSSetShader(ps, nullptr, 0);
+        context->PSSetShaderResources(0, 2, srvs);
+        context->Draw(4, 0);
+        ID3D11ShaderResourceView* nulls[2] = { nullptr, nullptr };
+        context->PSSetShaderResources(0, 2, nulls);
+    }
 
-        if (snap.is_blackout) {
-            rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
-        } else {
-            // Layer 1: Screen Color Backdrop (or transparent alpha key)
-            if (snap.transparent_background || (snap.active_layers_mask & PREZENT_LAYER_SCREEN_COLOR) == 0) {
-                rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-            } else {
-                rt->Clear(D2D1::ColorF(snap.bg_r, snap.bg_g, snap.bg_b, 1.0f));
+    void render_target(OutputSwapChain& target, const PrezentRenderSnapshot& snap, float alpha_t, bool copy_to_spout) {
+        if (!target.swap_chain || !target.rtv || !context) return;
+
+        ID3D11RenderTargetView* rtv = target.rtv.Get();
+        context->OMSetRenderTargets(1, &rtv, nullptr);
+
+        const float clear_col[4] = { 0.0f, 0.0f, 0.0f, snap.transparent_background ? 0.0f : 1.0f };
+        context->ClearRenderTargetView(rtv, clear_col);
+
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<float>(target.width);
+        vp.Height = static_cast<float>(target.height);
+        vp.MaxDepth = 1.0f;
+        context->RSSetViewports(1, &vp);
+        context->RSSetState(no_cull_rs.Get());
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        context->VSSetShader(fullscreen_vs.Get(), nullptr, 0);
+
+        ID3D11Buffer* cbs[1] = { uniform_cb.Get() };
+        context->VSSetConstantBuffers(0, 1, cbs);
+        context->PSSetConstantBuffers(0, 1, cbs);
+        ID3D11SamplerState* samps[1] = { linear_sampler.Get() };
+        context->PSSetSamplers(0, 1, samps);
+
+        LayerUniforms u{};
+        apply_warp_uniforms(u, cached_warp);
+
+        // Layer 1: Screen Color Backdrop (with GPU Corner-Pin Warp, LED Crop & 4-Edge Gamma Blend)
+        if (!snap.transparent_background && (snap.active_layers_mask & PREZENT_LAYER_SCREEN_COLOR) != 0) {
+            u.tint[0] = snap.bg_r; u.tint[1] = snap.bg_g; u.tint[2] = snap.bg_b; u.tint[3] = snap.bg_a;
+            u.opacity = 1.0f;
+            u.is_blackout = snap.is_blackout ? 1.0f : 0.0f;
+            u.color_mode = 0.0f;
+            context->OMSetBlendState(opaque_blend.Get(), nullptr, 0xFFFFFFFFu);
+            update_uniforms(u);
+            context->PSSetShader(backdrop_ps.Get(), nullptr, 0);
+            context->Draw(4, 0);
+        }
+
+        context->OMSetBlendState(premul_blend.Get(), nullptr, 0xFFFFFFFFu);
+
+        if (!snap.is_blackout) {
+            // Layer 2: Zero-Copy Live Camera Input (Media Foundation DXVA NV12 / BGRA)
+            if ((snap.active_layers_mask & PREZENT_LAYER_VIDEO_INPUT) != 0 && camera_input.surface.has_frame) {
+                u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
+                u.opacity = 1.0f; u.color_mode = 0.0f;
+                draw_quad_srv(
+                    u,
+                    camera_input.surface.y_or_bgra_srv.Get(),
+                    camera_input.surface.uv_srv.Get(),
+                    camera_input.surface.is_nv12 ? nv12_ps.Get() : blit_ps.Get());
             }
 
-            const D2D1_RECT_F full_rect = D2D1::RectF(
-                0.0f, 0.0f, static_cast<float>(target.width), static_cast<float>(target.height));
-
-            // Layer 2: Live Video Input (Media Foundation Camera / Capture)
-            if ((snap.active_layers_mask & PREZENT_LAYER_VIDEO_INPUT) != 0 &&
-                !camera_input.frame_bgra.empty() && camera_input.cam_w > 0 && camera_input.cam_h > 0) {
-                ComPtr<ID2D1Bitmap> cam_bmp;
-                D2D1_BITMAP_PROPERTIES cp = D2D1::BitmapProperties(
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-                if (SUCCEEDED(rt->CreateBitmap(
-                        D2D1::SizeU(camera_input.cam_w, camera_input.cam_h),
-                        camera_input.frame_bgra.data(),
-                        camera_input.cam_w * 4,
-                        cp,
-                        &cam_bmp))) {
-                    rt->DrawBitmap(cam_bmp.Get(), full_rect);
+            // Layer 3: Hardware HAP BC1/BC3/YCoCg OR Zero-Copy DXVA Video Background OR Still Image
+            if ((snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0) {
+                u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
+                u.opacity = 1.0f;
+                if (hap_srv) {
+                    u.color_mode = hap_is_ycocg ? 1.0f : 0.0f;
+                    draw_quad_srv(u, hap_srv.Get(), nullptr, blit_ps.Get());
+                } else if (still_bg_srv) {
+                    u.color_mode = 0.0f;
+                    draw_quad_srv(u, still_bg_srv.Get(), nullptr, blit_ps.Get());
+                } else if (video_player.surface.has_frame) {
+                    u.color_mode = 0.0f;
+                    draw_quad_srv(
+                        u,
+                        video_player.surface.y_or_bgra_srv.Get(),
+                        video_player.surface.uv_srv.Get(),
+                        video_player.surface.is_nv12 ? nv12_ps.Get() : blit_ps.Get());
                 }
             }
 
-            // Layer 3: Media Foundation Hardware-Decoded Video Background
-            if ((snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0 &&
-                !video_player.frame_bgra.empty() && video_player.video_w > 0 && video_player.video_h > 0) {
-                ComPtr<ID2D1Bitmap> vid_bmp;
-                D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-                if (SUCCEEDED(rt->CreateBitmap(
-                        D2D1::SizeU(video_player.video_w, video_player.video_h),
-                        video_player.frame_bgra.data(),
-                        video_player.video_w * 4,
-                        bp,
-                        &vid_bmp))) {
-                    rt->DrawBitmap(vid_bmp.Get(), full_rect);
-                }
+            // Layers 4-8: Smooth GPU Crossfade Deterministic Slide / Announcements / Props / Captions / Mask
+            u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
+            u.color_mode = 0.0f;
+            if (prev_slide_srv && alpha_t < 0.999f) {
+                u.opacity = 1.0f - alpha_t;
+                draw_quad_srv(u, prev_slide_srv.Get(), nullptr, blit_ps.Get());
             }
-
-            // Layers 4-8: Deterministic HarfBuzz + FreeType Styled Overlay (pixel-identical to macOS Metal!)
-            if (!cached_slide_rgba.empty()) {
-                ComPtr<ID2D1Bitmap> slide_bmp;
-                D2D1_BITMAP_PROPERTIES sp = D2D1::BitmapProperties(
-                    D2D1::PixelFormat(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                if (SUCCEEDED(rt->CreateBitmap(
-                        D2D1::SizeU(slide_w, slide_h),
-                        cached_slide_rgba.data(),
-                        slide_w * 4,
-                        sp,
-                        &slide_bmp))) {
-                    rt->DrawBitmap(slide_bmp.Get(), full_rect);
-                }
-            } else {
-                const std::wstring main_text = snap.is_logo_active ? L"PREZENT" : utf8_to_wide(snap.live_slide_text);
-                if (!main_text.empty()) {
-                    const float font_size = snap.is_logo_active
-                        ? static_cast<float>(target.height) * 0.11f
-                        : static_cast<float>(target.height) * 0.062f;
-                    ComPtr<IDWriteTextFormat> fmt;
-                    if (SUCCEEDED(dwrite_factory->CreateTextFormat(
-                            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                            font_size, L"en-US", &fmt))) {
-                        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        ComPtr<ID2D1SolidColorBrush> text_brush;
-                        rt->CreateSolidColorBrush(D2D1::ColorF(0.97f, 0.98f, 1.0f, 1.0f), &text_brush);
-                        const float mx = static_cast<float>(target.width) * 0.09f;
-                        rt->DrawTextW(
-                            main_text.c_str(),
-                            static_cast<UINT32>(main_text.size()),
-                            fmt.Get(),
-                            D2D1::RectF(mx, static_cast<float>(target.height) * 0.12f,
-                                        static_cast<float>(target.width) - mx,
-                                        static_cast<float>(target.height) * 0.85f),
-                            text_brush.Get());
-                    }
-                }
-            }
-            // Phase 5: Multi-Projector 4-Edge Blend Attenuation Overlay (Direct2D linear alpha ramps)
-            auto draw_edge_blend = [&](D2D1_RECT_F rect, D2D1_POINT_2F p0, D2D1_POINT_2F p1) {
-                D2D1_GRADIENT_STOP stops[2] = {
-                    { 0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f) },
-                    { 1.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f) }
-                };
-                ComPtr<ID2D1GradientStopCollection> coll;
-                if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &coll))) {
-                    ComPtr<ID2D1LinearGradientBrush> br;
-                    if (SUCCEEDED(rt->CreateLinearGradientBrush(
-                            D2D1::LinearGradientBrushProperties(p0, p1), coll.Get(), &br))) {
-                        rt->FillRectangle(rect, br.Get());
-                    }
-                }
-            };
-            const float fw = static_cast<float>(target.width);
-            const float fh = static_cast<float>(target.height);
-            if (cached_warp.blend_left > 0.001f) {
-                const float w = fw * cached_warp.blend_left;
-                draw_edge_blend(D2D1::RectF(0, 0, w, fh), D2D1::Point2F(0, 0), D2D1::Point2F(w, 0));
-            }
-            if (cached_warp.blend_right > 0.001f) {
-                const float w = fw * cached_warp.blend_right;
-                draw_edge_blend(D2D1::RectF(fw - w, 0, fw, fh), D2D1::Point2F(fw, 0), D2D1::Point2F(fw - w, 0));
-            }
-            if (cached_warp.blend_top > 0.001f) {
-                const float h = fh * cached_warp.blend_top;
-                draw_edge_blend(D2D1::RectF(0, 0, fw, h), D2D1::Point2F(0, 0), D2D1::Point2F(0, h));
-            }
-            if (cached_warp.blend_bottom > 0.001f) {
-                const float h = fh * cached_warp.blend_bottom;
-                draw_edge_blend(D2D1::RectF(0, fh - h, fw, fh), D2D1::Point2F(0, fh), D2D1::Point2F(0, fh - h));
+            if (slide_srv) {
+                u.opacity = alpha_t;
+                draw_quad_srv(u, slide_srv.Get(), nullptr, blit_ps.Get());
             }
         }
 
-        rt->EndDraw();
-        target.swap_chain->Present(1, 0);
+        // Copy live composited frame straight to zero-copy Spout2 DXGI shared texture when resolution matches
+        if (copy_to_spout && spout_shared_texture && target.back_buffer && target.width == 1920 && target.height == 1080) {
+            context->CopyResource(spout_shared_texture.Get(), target.back_buffer.Get());
+        }
+
+        HRESULT hr = target.swap_chain->Present(1, 0);
+        // Automatic Sunday-morning TDR recovery if NVIDIA/AMD/Intel GPU driver resets mid-service!
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            init_d3d11(active_adapter_index);
+        }
     }
 };
 
@@ -763,7 +1443,7 @@ PrezentRenderer* prezent_render_create(PrezentEngine* core) {
     if (!core) return nullptr;
     auto renderer = std::make_unique<PrezentRenderer>();
     renderer->core = core;
-    if (!renderer->init_d3d11()) return nullptr;
+    if (!renderer->init_d3d11(-1)) return nullptr;
     return renderer.release();
 }
 
@@ -779,8 +1459,38 @@ void prezent_render_destroy(PrezentRenderer* renderer) {
 }
 
 const char* prezent_render_backend_name(const PrezentRenderer* renderer) {
-    (void)renderer;
-    return "Direct3D 11 + Media Foundation + WASAPI + HAP/NDI (Win32)";
+    if (!renderer) return "Direct3D 11 + Media Foundation + WASAPI (Win32)";
+    return renderer->backend_name_cache.c_str();
+}
+
+int32_t prezent_render_list_gpu_adapters(
+    const PrezentRenderer* renderer,
+    PrezentGpuAdapterInfo* out_adapters,
+    int32_t max_adapters) {
+    if (!renderer || !out_adapters || max_adapters <= 0) return 0;
+    const int32_t n = std::min(static_cast<int32_t>(renderer->adapters.size()), max_adapters);
+    for (int32_t i = 0; i < n; ++i) {
+        out_adapters[i] = renderer->adapters[static_cast<size_t>(i)].info;
+    }
+    return n;
+}
+
+PrezentStatus prezent_render_get_active_gpu_info(
+    const PrezentRenderer* renderer,
+    PrezentGpuAdapterInfo* out_info) {
+    if (!renderer || !out_info) return PREZENT_ERR_INVALID_ARG;
+    *out_info = renderer->active_gpu;
+    return PREZENT_OK;
+}
+
+PrezentStatus prezent_render_select_gpu_adapter(
+    PrezentRenderer* renderer,
+    int32_t adapter_index) {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    if (adapter_index < 0 || static_cast<size_t>(adapter_index) >= renderer->adapters.size()) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    return renderer->init_d3d11(adapter_index) ? PREZENT_OK : PREZENT_ERR_IO;
 }
 
 PrezentStatus prezent_render_attach_preview_surface(
@@ -843,9 +1553,21 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) {
     }
     renderer->sync_media_and_slide(snap);
     renderer->sync_broadcast_and_audio(snap);
-    renderer->video_player.read_next_frame();
-    renderer->render_target(renderer->preview, snap);
-    renderer->render_target(renderer->audience, snap);
+    renderer->video_player.read_next_frame(renderer->device.Get(), renderer->context.Get());
+
+    float alpha_t = 1.0f;
+    if (renderer->prev_slide_srv) {
+        const float elapsed = std::chrono::duration<float>(
+            std::chrono::steady_clock::now() - renderer->transition_start).count();
+        alpha_t = std::clamp(elapsed / renderer->transition_duration_sec, 0.0f, 1.0f);
+        if (alpha_t >= 1.0f) {
+            renderer->prev_slide_srv.Reset();
+            renderer->prev_slide_tex.Reset();
+        }
+    }
+
+    renderer->render_target(renderer->preview, snap, alpha_t, !renderer->audience.swap_chain);
+    renderer->render_target(renderer->audience, snap, alpha_t, true);
     return PREZENT_OK;
 }
 

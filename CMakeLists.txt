@@ -66,6 +66,10 @@ else()
     message(STATUS "Prezent deterministic text engine: HarfBuzz/FreeType not found (using platform fallback)")
 endif()
 
+if(PREZENT_BUILD_TESTS)
+    enable_testing()
+endif()
+
 add_subdirectory(core)
 add_subdirectory(examples/sample_plugin)
 
@@ -74,6 +78,5 @@ if(PREZENT_BUILD_ENGINE)
 endif()
 
 if(PREZENT_BUILD_TESTS)
-    enable_testing()
     add_subdirectory(core/tests)
 endif()

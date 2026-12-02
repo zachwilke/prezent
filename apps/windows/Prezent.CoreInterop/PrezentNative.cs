@@ -479,6 +479,33 @@ public unsafe struct PrezentExtractedWebLyrics
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentGpuAdapterInfo
+{
+    public int AdapterIndex;
+    public uint VendorId;
+    public uint DeviceId;
+    public ulong DedicatedVramMb;
+    public ulong SharedMemoryMb;
+    public byte IsHardwareAccelerated;
+    public byte IsUnifiedMemory;
+    public byte IsHighPerformance;
+    public byte SupportsHwVideoDecode;
+    public byte SupportsHwVideoEncode;
+    public byte SupportsBcHapTextures;
+    public byte SupportsNv12ZeroCopy;
+    public byte IsActive;
+    public fixed byte Name[128];
+    public fixed byte Vendor[32];
+    public fixed byte Backend[32];
+    public fixed byte GpuFamily[64];
+
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetVendor() { fixed (byte* p = Vendor) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetBackend() { fixed (byte* p = Backend) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetGpuFamily() { fixed (byte* p = GpuFamily) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct PrezentRenderSnapshot
 {
     public ulong FrameRevision;
@@ -868,12 +895,25 @@ public static partial class PrezentNative
         byte* outItemId,
         nuint outIdCap);
 
-    // Direct3D 11 / Win32 Decoupled Output Engine
+    // Direct3D 11 (NVIDIA / AMD / Intel) & Metal (Apple Silicon) GPU Acceleration Engine
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_create")]
     public static partial nint RenderCreate(nint core);
 
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_destroy")]
     public static partial void RenderDestroy(nint renderer);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_backend_name")]
+    public static partial nint RenderBackendNamePtr(nint renderer);
+    public static string RenderBackendName(nint renderer) => Marshal.PtrToStringUTF8(RenderBackendNamePtr(renderer)) ?? "GPU";
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_list_gpu_adapters")]
+    public static unsafe partial int RenderListGpuAdapters(nint renderer, PrezentGpuAdapterInfo* outAdapters, int maxAdapters);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_active_gpu_info")]
+    public static partial PrezentStatus RenderGetActiveGpuInfo(nint renderer, out PrezentGpuAdapterInfo outInfo);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_select_gpu_adapter")]
+    public static partial PrezentStatus RenderSelectGpuAdapter(nint renderer, int adapterIndex);
 
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_open_audience_output")]
     public static partial PrezentStatus RenderOpenAudienceOutput(nint renderer, int displayIndex);
