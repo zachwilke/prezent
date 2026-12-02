@@ -240,6 +240,14 @@ public struct SlideDeckPanel: View {
 
 public struct ScriptureDockPanel: View {
     @ObservedObject var store: EngineStore
+    @State private var showBibleSettingsPopover = false
+    @State private var pasteRefHint = ""
+    @State private var pasteRawText = ""
+
+    private var isRemoteTranslation: Bool {
+        guard let meta = store.activeBibleTranslation else { return false }
+        return meta.provider != "offline"
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -249,17 +257,45 @@ public struct ScriptureDockPanel: View {
                     .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
 
                 Picker("", selection: $store.scriptureTranslation) {
-                    Text("BSB (CC0)").tag("BSB")
-                    Text("WEB (PD)").tag("WEB")
+                    if store.bibleTranslations.isEmpty {
+                        Text("BSB (CC0)").tag("BSB")
+                        Text("ESV · ESV API").tag("ESV")
+                        Text("NIV · API.Bible").tag("NIV")
+                        Text("NLT · Tyndale").tag("NLT")
+                        Text("NASB · API.Bible").tag("NASB")
+                        Text("WEB (PD)").tag("WEB")
+                        Text("KJV · API.Bible").tag("KJV")
+                    } else {
+                        ForEach(store.bibleTranslations) { bible in
+                            Text(bible.pickerLabel).tag(bible.abbreviation)
+                        }
+                    }
                 }
                 .labelsHidden()
-                .frame(width: 110)
+                .frame(width: 148)
                 .onChange(of: store.scriptureTranslation) { _, _ in store.lookupScripture() }
 
                 TextField("Reference (jn 3:16-17) or keyword (shepherd, patient)", text: $store.scriptureQuery)
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: store.scriptureQuery) { _, _ in store.lookupScripture() }
-                    .onSubmit { store.addScriptureToSchedule() }
+                    .onSubmit {
+                        if !store.scripturePreviewRef.isEmpty {
+                            store.addScriptureToSchedule()
+                        } else if isRemoteTranslation {
+                            store.fetchSelectedOnlineScripture()
+                        }
+                    }
+
+                if store.scriptureFetchInProgress {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if isRemoteTranslation {
+                    Button("Fetch") {
+                        store.fetchSelectedOnlineScripture()
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Fetch \(store.scriptureTranslation) passage online and cache locally in SQLite")
+                }
 
                 Button("Add to \(store.workspaceMode.scheduleLabel)") {
                     store.addScriptureToSchedule()
@@ -268,16 +304,108 @@ public struct ScriptureDockPanel: View {
                 .tint(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                 .disabled(store.scripturePreviewRef.isEmpty)
 
-                Button("Import Bible…") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseFiles = true
-                    panel.canChooseDirectories = true
-                    panel.prompt = "Import USFM / OSIS / Zefania"
-                    if panel.runModal() == .OK, let url = panel.url {
-                        store.importBibleFile(path: url.path)
-                    }
+                Button("Keys / Paste") {
+                    pasteRefHint = store.scriptureQuery
+                    showBibleSettingsPopover = true
                 }
                 .buttonStyle(.bordered)
+                .popover(isPresented: $showBibleSettingsPopover, arrowEdge: .top) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("Bible Translations (ESV · NIV · NLT · NASB)", systemImage: "key.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                            Spacer()
+                            Button("Import USFM/OSIS…") {
+                                showBibleSettingsPopover = false
+                                let panel = NSOpenPanel()
+                                panel.canChooseFiles = true
+                                panel.canChooseDirectories = true
+                                panel.prompt = "Import USFM / OSIS / Zefania"
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    store.importBibleFile(path: url.path)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Text("Official BYOK API keys are stored locally and cache every fetched passage in SQLite for instant offline Sundays.")
+                            .font(.system(size: 11))
+                            .foregroundColor(BrandTokens.BoothDark.textSecondary.swiftUIColor)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("ESV Key (Crossway)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .frame(width: 145, alignment: .leading)
+                                SecureField("api.esv.org Token", text: $store.esvApiKey)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11))
+                            }
+                            HStack {
+                                Text("NIV & NASB (API.Bible)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .frame(width: 145, alignment: .leading)
+                                SecureField("rest.api.bible api-key", text: $store.apiBibleKey)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11))
+                            }
+                            HStack {
+                                Text("NLT Key (Tyndale)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .frame(width: 145, alignment: .leading)
+                                SecureField("Optional (defaults to TEST)", text: $store.nltApiKey)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11))
+                            }
+                        }
+
+                        Divider()
+
+                        Text("SMART SCRIPTURE PASTE → \(store.scriptureTranslation)")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+
+                        TextField("Reference (e.g. John 3:16-17)", text: $pasteRefHint)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+
+                        TextEditor(text: $pasteRawText)
+                            .font(.system(size: 11))
+                            .frame(height: 82)
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(BrandTokens.BoothDark.borderSubtle.swiftUIColor, lineWidth: 1))
+
+                        HStack {
+                            Button("Paste Clipboard") {
+                                if let s = NSPasteboard.general.string(forType: .string) {
+                                    pasteRawText = s
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Spacer()
+
+                            Button("Cache in \(store.scriptureTranslation) & Preview") {
+                                if store.ingestScripturePaste(
+                                    abbrev: store.scriptureTranslation,
+                                    referenceHint: pasteRefHint,
+                                    rawText: pasteRawText
+                                ) {
+                                    pasteRawText = ""
+                                    showBibleSettingsPopover = false
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                            .controlSize(.small)
+                            .disabled(pasteRawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 440)
+                }
             }
 
             if !store.scriptureKeywordHits.isEmpty {

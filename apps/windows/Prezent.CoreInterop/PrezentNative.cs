@@ -282,6 +282,10 @@ public unsafe struct PrezentBibleImportResult
     public fixed byte FormatDetected[32];
     public fixed byte Abbreviation[32];
     public fixed byte Message[256];
+
+    public string GetFormatDetected() { fixed (byte* p = FormatDetected) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetAbbreviation() { fixed (byte* p = Abbreviation) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -419,6 +423,25 @@ public unsafe struct PrezentSmartPastePreview
     public string GetTitle() { fixed (byte* p = Title) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
     public string GetAuthor() { fixed (byte* p = Author) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
     public string GetCcliNumber() { fixed (byte* p = CcliNumber) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentBibleTranslationSummary
+{
+    public fixed byte Abbreviation[16];
+    public fixed byte Name[128];
+    public fixed byte Provider[24];
+    public fixed byte DefaultApiBibleId[64];
+    public fixed byte CopyrightNotice[256];
+    public byte IsPublicDomain;
+    public byte RequiresApiKey;
+    public int CachedVerseCount;
+
+    public string GetAbbreviation() { fixed (byte* p = Abbreviation) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetProvider() { fixed (byte* p = Provider) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetDefaultApiBibleId() { fixed (byte* p = DefaultApiBibleId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCopyrightNotice() { fixed (byte* p = CopyrightNotice) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -775,6 +798,15 @@ public static partial class PrezentNative
 
     [LibraryImport(CoreLib, EntryPoint = "prezent_seed_public_domain_hymnal")]
     public static partial PrezentStatus SeedPublicDomainHymnal(nint engine, out int outHymnsAdded);
+
+    // First-Class Bible Translation Registry (BSB, ESV, NIV, NLT, NASB, WEB, KJV + Custom Imports) & Smart Scripture Paste
+    [LibraryImport(CoreLib, EntryPoint = "prezent_list_bible_translations")]
+    public static unsafe partial int ListBibleTranslations(
+        nint engine, PrezentBibleTranslationSummary* outBibles, int maxBibles);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_ingest_scripture_paste", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus IngestScripturePaste(
+        nint engine, string bibleAbbrev, string referenceHint, byte* rawText, nuint rawLen, out PrezentBibleImportResult outResult);
 
     // Direct3D 11 / Win32 Decoupled Output Engine
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_create")]

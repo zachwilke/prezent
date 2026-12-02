@@ -18,9 +18,40 @@ public sealed partial class ClassicScheduleShell : UserControl
         ScheduleView.ItemsSource = _vm.ScheduleItems;
         PreviewSlidesList.ItemsSource = _vm.SelectedSlides;
         LiveSlidesList.ItemsSource = _vm.LiveSlides;
+        BibleTranslationBox.ItemsSource = _vm.BibleTranslations;
+        BibleTranslationBox.SelectedValue = _vm.SelectedBibleTranslation;
         _vm.PropertyChanged += (_, _) => UpdateMonitors();
         UpdateMonitors();
+        UpdateScriptureHint();
     }
+
+    private string ActiveBibleAbbrev =>
+        (BibleTranslationBox.SelectedValue as string) ?? _vm.SelectedBibleTranslation;
+
+    private void UpdateScriptureHint()
+    {
+        var abbrev = ActiveBibleAbbrev;
+        var lookup = _vm.LookupScripture(abbrev, ScriptureBox.Text);
+        if (lookup.HasValue)
+        {
+            ScriptureHint.Text = $"{lookup.Value.Reference} ({abbrev}) — {lookup.Value.Text}";
+        }
+        else
+        {
+            ScriptureHint.Text = $"[{abbrev}] Drag this Scripture card directly onto the Schedule pane above, or fetch via BYOK API (ESV/NLT/NIV/NASB).";
+        }
+    }
+
+    private void OnBibleTranslationChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (BibleTranslationBox.SelectedValue is string abbrev)
+        {
+            _vm.SelectedBibleTranslation = abbrev;
+            UpdateScriptureHint();
+        }
+    }
+
+    private void OnScriptureQueryChanged(object sender, TextChangedEventArgs e) => UpdateScriptureHint();
 
     private void UpdateMonitors()
     {
@@ -53,11 +84,11 @@ public sealed partial class ClassicScheduleShell : UserControl
     }
 
     private void OnGoLive(object sender, RoutedEventArgs e) => _vm.GoLiveFromPreview();
-    private void OnAddScripture(object sender, RoutedEventArgs e) => _vm.AddScriptureToSchedule("BSB", ScriptureBox.Text);
+    private void OnAddScripture(object sender, RoutedEventArgs e) => _vm.AddScriptureToSchedule(ActiveBibleAbbrev, ScriptureBox.Text);
 
     private void OnScriptureDragStarting(UIElement sender, DragStartingEventArgs args)
     {
-        args.Data.SetText($"prezent-scripture:BSB|{ScriptureBox.Text}");
+        args.Data.SetText($"prezent-scripture:{ActiveBibleAbbrev}|{ScriptureBox.Text}");
         args.Data.RequestedOperation = DataPackageOperation.Copy;
     }
 

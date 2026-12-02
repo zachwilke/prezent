@@ -65,7 +65,7 @@ void fill_import(const prezent::importers::MigrationImportReport& src, PrezentMi
 extern "C" {
 
 uint32_t prezent_abi_version(void) { return PREZENT_ABI_VERSION; }
-const char* prezent_version_string(void) { return "1.1.0-songselect-dropin"; }
+const char* prezent_version_string(void) { return "1.2.0-bible-translations"; }
 
 PrezentEngine* prezent_engine_create(const char* db_path) {
     auto engine = std::make_unique<PrezentEngine>();
@@ -904,6 +904,35 @@ PrezentStatus prezent_seed_public_domain_hymnal(PrezentEngine* engine, int32_t* 
     const int32_t added = engine->impl->seed_public_domain_hymnal();
     if (out_hymns_added) *out_hymns_added = added;
     return PREZENT_OK;
+}
+
+int32_t prezent_list_bible_translations(
+    const PrezentEngine* engine, PrezentBibleTranslationSummary* out_bibles, int32_t max_bibles) {
+    if (!engine || !engine->impl || !out_bibles || max_bibles <= 0) return 0;
+    auto list = engine->impl->list_bible_translations();
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_bibles);
+    for (int32_t i = 0; i < n; ++i) {
+        out_bibles[i] = list[static_cast<size_t>(i)];
+    }
+    return n;
+}
+
+PrezentStatus prezent_ingest_scripture_paste(
+    PrezentEngine* engine, const char* bible_abbrev, const char* reference_hint,
+    const char* raw_text, size_t raw_len, PrezentBibleImportResult* out_result) {
+    if (!engine || !engine->impl || !raw_text || !out_result) return PREZENT_ERR_INVALID_ARG;
+    auto rep = engine->impl->ingest_scripture_paste(
+        bible_abbrev ? bible_abbrev : "ESV",
+        reference_hint ? reference_hint : "",
+        std::string_view(raw_text, raw_len));
+    *out_result = PrezentBibleImportResult{};
+    out_result->ok = rep.ok ? 1 : 0;
+    out_result->verses_imported = rep.verses_imported;
+    write_cstr(out_result->format_detected, sizeof(out_result->format_detected), rep.format_detected);
+    write_cstr(out_result->abbreviation, sizeof(out_result->abbreviation), rep.abbreviation);
+    write_cstr(out_result->message, sizeof(out_result->message),
+               rep.ok ? ("Cached " + std::to_string(rep.verses_imported) + " verse(s) in " + rep.abbreviation + ".") : rep.error_message);
+    return rep.ok ? PREZENT_OK : PREZENT_ERR_PARSE;
 }
 
 } // extern "C"

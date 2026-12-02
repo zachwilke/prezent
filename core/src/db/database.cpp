@@ -1172,6 +1172,28 @@ std::optional<std::string> Database::insert_scripture_into_schedule(
     return item_id;
 }
 
+std::vector<InstalledBibleRecord> Database::list_installed_bibles() const {
+    std::vector<InstalledBibleRecord> out;
+    if (!db_) return out;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT b.abbreviation, b.name, b.license, b.copyright_notice, COUNT(v.id) "
+        "FROM bibles b LEFT JOIN bible_verses v ON v.bible_id = b.id "
+        "GROUP BY b.id ORDER BY b.rowid ASC;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        InstalledBibleRecord r;
+        r.abbreviation = col_text(stmt, 0);
+        r.name = col_text(stmt, 1);
+        r.license = col_text(stmt, 2);
+        r.copyright_notice = col_text(stmt, 3);
+        r.verse_count = sqlite3_column_int(stmt, 4);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
 bool Database::save_journal(const JournalState& state) {
     if (!db_) return false;
     sqlite3_stmt* stmt = nullptr;

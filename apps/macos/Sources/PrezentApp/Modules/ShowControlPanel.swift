@@ -372,20 +372,22 @@ public struct ShowControlPanel: View {
 
             Divider().overlay(BrandTokens.BoothDark.borderSubtle.swiftUIColor)
 
-            Text("BYOK BIBLE API (ESV / API.BIBLE)")
+            Text("BYOK BIBLE API (ESV · NLT · NIV · NASB)")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
 
             HStack(spacing: 6) {
-                Picker("Provider", selection: $byokProvider) {
-                    Text("ESV API").tag("esv")
-                    Text("API.Bible").tag("api_bible")
+                Picker("Translation", selection: $byokProvider) {
+                    Text("ESV (Crossway)").tag("esv")
+                    Text("NLT (Tyndale)").tag("nlt")
+                    Text("NIV (API.Bible)").tag("niv")
+                    Text("NASB (API.Bible)").tag("nasb")
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 88)
+                .frame(width: 120)
 
-                SecureField("API Key", text: $byokApiKey)
+                SecureField(byokProvider == "nlt" ? "NLT Key (or TEST)" : "API Key", text: $byokApiKey)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11))
             }
@@ -395,18 +397,26 @@ public struct ShowControlPanel: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11))
                 Button("Fetch") {
-                    store.fetchByokBiblePassage(
-                        provider: byokProvider,
-                        apiKey: byokApiKey,
-                        bibleId: "de4e12af7f28f599-02",
-                        abbrev: byokProvider == "esv" ? "ESV" : "KJVAPI",
-                        query: byokQuery
-                    )
+                    switch byokProvider {
+                    case "esv":
+                        if !byokApiKey.isEmpty { store.esvApiKey = byokApiKey }
+                        store.fetchByokBiblePassage(provider: "esv", apiKey: byokApiKey.isEmpty ? store.esvApiKey : byokApiKey, bibleId: "esv", abbrev: "ESV", query: byokQuery)
+                    case "nlt":
+                        if !byokApiKey.isEmpty { store.nltApiKey = byokApiKey }
+                        let key = byokApiKey.isEmpty ? (store.nltApiKey.isEmpty ? "TEST" : store.nltApiKey) : byokApiKey
+                        store.fetchByokBiblePassage(provider: "nlt", apiKey: key, bibleId: key, abbrev: "NLT", query: byokQuery)
+                    case "niv":
+                        if !byokApiKey.isEmpty { store.apiBibleKey = byokApiKey }
+                        store.fetchByokBiblePassage(provider: "api_bible", apiKey: byokApiKey.isEmpty ? store.apiBibleKey : byokApiKey, bibleId: "78a9f6124f344018-01", abbrev: "NIV", query: byokQuery)
+                    default:
+                        if !byokApiKey.isEmpty { store.apiBibleKey = byokApiKey }
+                        store.fetchByokBiblePassage(provider: "api_bible", apiKey: byokApiKey.isEmpty ? store.apiBibleKey : byokApiKey, bibleId: "a761ca71e0b3ddcf-01", abbrev: "NASB", query: byokQuery)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                 .controlSize(.small)
-                .disabled(byokApiKey.isEmpty)
+                .disabled(byokProvider != "nlt" && byokApiKey.isEmpty && (byokProvider == "esv" ? store.esvApiKey.isEmpty : store.apiBibleKey.isEmpty))
             }
         }
         .onAppear { store.refreshCcliUsage() }

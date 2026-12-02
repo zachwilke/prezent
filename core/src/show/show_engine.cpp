@@ -737,7 +737,7 @@ network::HttpResponse ShowEngine::dispatch_http_request(std::string_view method,
     if (path == "/v1/status") {
         const PrezentRenderSnapshot snap = render_snapshot();
         std::string json = "{";
-        json += "\"version\":\"1.1.0-songselect-dropin\",";
+        json += "\"version\":\"1.2.0-bible-translations\",";
         json += "\"active_look_id\":\"" + StageServer::json_escape(snap.active_look_id) + "\",";
         json += "\"screen_id\":\"" + StageServer::json_escape(snap.screen_id) + "\",";
         json += "\"live_item_id\":\"" + StageServer::json_escape(snap.live_item_id) + "\",";
@@ -1088,6 +1088,17 @@ std::optional<std::string> ShowEngine::import_online_song_hit(const PrezentOnlin
 int32_t ShowEngine::seed_public_domain_hymnal() {
     std::lock_guard<std::mutex> lock(mu_);
     return ecosystem::seed_public_domain_hymnal(db_);
+}
+
+std::vector<PrezentBibleTranslationSummary> ShowEngine::list_bible_translations() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ecosystem::list_bible_translations(db_);
+}
+
+scripture::BibleImportReport ShowEngine::ingest_scripture_paste(
+    std::string_view bible_abbrev, std::string_view reference_hint, std::string_view raw_text) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ecosystem::ingest_scripture_paste(db_, bible_abbrev, reference_hint, raw_text);
 }
 
 bool ShowEngine::has_deterministic_text_engine() const {

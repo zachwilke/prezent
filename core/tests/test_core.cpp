@@ -535,7 +535,7 @@ void test_phase3_macros_slide_actions_audio_broadcast_rest_hap_osc_dmx() {
     char body[8192]{};
     EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/v1/status", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
-    EXPECT_EQ(std::string(body).find("1.1.0-songselect-dropin") != std::string::npos, true);
+    EXPECT_EQ(std::string(body).find("1.2.0-bible-translations") != std::string::npos, true);
 
     EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/macro/macro_sermon_mode/trigger", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
@@ -1109,6 +1109,113 @@ void test_songselect_dropin_lrclib_hymnary_and_offline_hymnal() {
     prezent_engine_destroy(engine);
 }
 
+void test_first_class_bible_translations_esv_niv_nlt_nasb() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Canonical translation registry must expose BSB, ESV, NIV, NLT, NASB, WEB, KJV
+    PrezentBibleTranslationSummary bibles[16]{};
+    const int32_t count = prezent_list_bible_translations(engine, bibles, 16);
+    EXPECT_TRUE(count >= 7);
+
+    bool has_esv = false, has_niv = false, has_nlt = false, has_nasb = false, has_bsb = false;
+    for (int32_t i = 0; i < count; ++i) {
+        const std::string abb(bibles[i].abbreviation);
+        if (abb == "BSB") { has_bsb = true; EXPECT_TRUE(bibles[i].cached_verse_count > 0); }
+        if (abb == "ESV") { has_esv = true; EXPECT_EQ(std::string(bibles[i].provider), "esv"); }
+        if (abb == "NIV") {
+            has_niv = true;
+            EXPECT_EQ(std::string(bibles[i].provider), "api_bible");
+            EXPECT_EQ(std::string(bibles[i].default_api_bible_id), "78a9f6124f344018-01");
+        }
+        if (abb == "NLT") {
+            has_nlt = true;
+            EXPECT_EQ(std::string(bibles[i].provider), "nlt");
+            EXPECT_EQ(bibles[i].requires_api_key, 0);
+        }
+        if (abb == "NASB") {
+            has_nasb = true;
+            EXPECT_EQ(std::string(bibles[i].provider), "api_bible");
+            EXPECT_EQ(std::string(bibles[i].default_api_bible_id), "a761ca71e0b3ddcf-01");
+        }
+    }
+    EXPECT_TRUE(has_bsb && has_esv && has_niv && has_nlt && has_nasb);
+
+    // 2. Official URL builders for NLT (Tyndale), NIV & NASB (API.Bible auto-ID resolution), and ESV
+    char url[1024]{};
+    EXPECT_EQ(prezent_build_byok_bible_url("nlt", "", "John 3:16-17", url, sizeof(url)), PREZENT_OK);
+    EXPECT_EQ(std::string(url), "https://api.nlt.to/api/passages?ref=John.3.16-17&version=NLT&key=TEST");
+
+    EXPECT_EQ(prezent_build_byok_bible_url("nlt", "MYKEY", "1 Cor 13:4-5", url, sizeof(url)), PREZENT_OK);
+    EXPECT_TRUE(std::string(url).find("ref=1%20Corinthians.13.4-5&version=NLT&key=MYKEY") != std::string::npos);
+
+    EXPECT_EQ(prezent_build_byok_bible_url("api_bible", "NIV", "John 3:16-17", url, sizeof(url)), PREZENT_OK);
+    EXPECT_TRUE(std::string(url).find("rest.api.bible/v1/bibles/78a9f6124f344018-01/passages/JHN.3.16-JHN.3.17") != std::string::npos);
+
+    EXPECT_EQ(prezent_build_byok_bible_url("api_bible", "NASB", "Ps 23:1", url, sizeof(url)), PREZENT_OK);
+    EXPECT_TRUE(std::string(url).find("rest.api.bible/v1/bibles/a761ca71e0b3ddcf-01/passages/PSA.23.1") != std::string::npos);
+
+    // 3. Tyndale NLT HTML ingestion (<verse_export> + footnote stripping)
+    const std::string nlt_html =
+        "<section><h2 class=\"bk_ch_vs_header\">John 3:16-17, NLT</h2>"
+        "<verse_export orig=\"jhn_3_16\" bk=\"John\" ch=\"3\" vn=\"16\">"
+        "<p><span class=\"vn\">16</span>&ldquo;For this is how God loved the world: He gave<a class=\"a-tn\">*</a><span class=\"tn\">Or For God loved the world so much</span> his one and only Son.&rdquo;</p>"
+        "</verse_export>"
+        "<verse_export orig=\"jhn_3_17\" bk=\"John\" ch=\"3\" vn=\"17\">"
+        "<p><span class=\"vn\">17</span>God sent his Son into the world not to judge the world.</p>"
+        "</verse_export></section>";
+    PrezentBibleImportResult res{};
+    EXPECT_EQ(prezent_ingest_byok_bible_json(engine, "nlt", "NLT", nlt_html.data(), nlt_html.size(), &res), PREZENT_OK);
+    EXPECT_EQ(res.ok, 1);
+    EXPECT_EQ(res.verses_imported, 2);
+
+    char out_ref[128]{}, out_txt[1024]{};
+    EXPECT_EQ(prezent_lookup_scripture_text(engine, "NLT", "jn 3:16-17", out_ref, sizeof(out_ref), out_txt, sizeof(out_txt)), PREZENT_OK);
+    EXPECT_TRUE(std::string(out_txt).find("one and only Son") != std::string::npos);
+    EXPECT_TRUE(std::string(out_txt).find("so much") == std::string::npos); // Footnote stripped cleanly!
+
+    // 4. API.Bible NIV & NASB ingestion
+    const std::string niv_json = R"JSON({"data":{"reference":"Psalm 23:1","content":"<p>[1] The LORD is my shepherd, I lack nothing.</p>"}})JSON";
+    EXPECT_EQ(prezent_ingest_byok_bible_json(engine, "api_bible", "NIV", niv_json.data(), niv_json.size(), &res), PREZENT_OK);
+    EXPECT_EQ(res.ok, 1);
+    EXPECT_EQ(prezent_lookup_scripture_text(engine, "NIV", "ps 23:1", out_ref, sizeof(out_ref), out_txt, sizeof(out_txt)), PREZENT_OK);
+    EXPECT_TRUE(std::string(out_txt).find("I lack nothing") != std::string::npos);
+
+    const std::string nasb_json = R"JSON({"data":{"reference":"Psalm 23:1","content":"<p>[1] The LORD is my shepherd, I will not be in need.</p>"}})JSON";
+    EXPECT_EQ(prezent_ingest_byok_bible_json(engine, "api_bible", "NASB", nasb_json.data(), nasb_json.size(), &res), PREZENT_OK);
+    EXPECT_EQ(res.ok, 1);
+    EXPECT_EQ(prezent_lookup_scripture_text(engine, "NASB", "ps 23:1", out_ref, sizeof(out_ref), out_txt, sizeof(out_txt)), PREZENT_OK);
+    EXPECT_TRUE(std::string(out_txt).find("will not be in need") != std::string::npos);
+
+    // 5. Smart Scripture Paste (plain unbracketed inline verse numbers) into NIV + schedule insertion
+    const std::string pasted =
+        "John 3:16-17\n"
+        "16 For God so loved the world that he gave his one and only Son. "
+        "17 For God did not send his Son into the world to condemn the world.\n";
+    EXPECT_EQ(prezent_ingest_scripture_paste(engine, "NIV", "", pasted.data(), pasted.size(), &res), PREZENT_OK);
+    EXPECT_EQ(res.ok, 1);
+    EXPECT_EQ(res.verses_imported, 2);
+
+    char item_id[64]{};
+    EXPECT_EQ(prezent_add_scripture_to_schedule(engine, "NIV", "John 3:16-17", -1, item_id, sizeof(item_id)), PREZENT_OK);
+    EXPECT_EQ(prezent_get_item_slide_count(engine, item_id), 2);
+
+    // 6. Verify cached_verse_count updates live in registry
+    const int32_t count2 = prezent_list_bible_translations(engine, bibles, 16);
+    int32_t nlt_cached = 0, niv_cached = 0, nasb_cached = 0;
+    for (int32_t i = 0; i < count2; ++i) {
+        if (std::string(bibles[i].abbreviation) == "NLT") nlt_cached = bibles[i].cached_verse_count;
+        if (std::string(bibles[i].abbreviation) == "NIV") niv_cached = bibles[i].cached_verse_count;
+        if (std::string(bibles[i].abbreviation) == "NASB") nasb_cached = bibles[i].cached_verse_count;
+    }
+    EXPECT_EQ(nlt_cached, 2);
+    EXPECT_EQ(niv_cached, 3);
+    EXPECT_EQ(nasb_cached, 1);
+
+    prezent_engine_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -1124,11 +1231,12 @@ int main() {
     test_phase4_fuzz_and_soak_chaos_hardening();
     test_phase5_edge_blend_recording_captions_rtl_i18n_and_plugin_sdk();
     test_songselect_dropin_lrclib_hymnary_and_offline_hymnal();
+    test_first_class_bible_translations_esv_niv_nlt_nasb();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";
         return 1;
     }
-    std::cout << "All Prezent v1.1 (including SongSelect drop-in, LRCLIB, Hymnary & Offline Hymnal) tests passed!\n";
+    std::cout << "All Prezent v1.2 (ABI v8 + NLT/ESV/NIV/NASB Bible Translations) tests passed!\n";
     return 0;
 }

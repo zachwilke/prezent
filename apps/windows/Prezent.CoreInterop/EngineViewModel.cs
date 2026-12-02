@@ -9,6 +9,26 @@ public sealed record ScheduleItemDto(string ItemId, string Title, string Kind);
 public sealed record LibraryItemDto(string ItemId, string LibraryName, string Kind, string Title, string Author, string CcliNumber, string SourceOrigin);
 public sealed record SlideDto(string ItemId, int Index, string GroupLabel, string GroupColorHex, string Text);
 public sealed record ScriptureHitDto(string BibleAbbrev, string Reference, string Text);
+public sealed record BibleTranslationDto(
+    string Abbreviation,
+    string Name,
+    string Provider,
+    string DefaultApiBibleId,
+    string CopyrightNotice,
+    bool IsPublicDomain,
+    bool RequiresApiKey,
+    int CachedVerseCount)
+{
+    public string DisplayLabel => CachedVerseCount > 0
+        ? $"{Abbreviation} ({CachedVerseCount})"
+        : Provider switch
+        {
+            "esv" => $"{Abbreviation} · ESV API",
+            "nlt" => $"{Abbreviation} · Tyndale",
+            "api_bible" => $"{Abbreviation} · API.Bible",
+            _ => IsPublicDomain ? $"{Abbreviation} (PD)" : Abbreviation
+        };
+}
 public sealed record MacroDto(string Id, string Name, string ColorHex, int ActionCount);
 public sealed record AudioBusDto(string Id, string Name, int ChannelStart, int ChannelCount, float GainDb, bool Muted);
 public sealed record AudioTrackDto(string Id, string Title, string FilePath, string BusId, bool LoopEnabled, bool IsPlaying);
@@ -30,6 +50,14 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<AudioBusDto> AudioBuses { get; } = new();
     public ObservableCollection<AudioTrackDto> AudioTracks { get; } = new();
     public ObservableCollection<CcliUsageDto> CcliUsage { get; } = new();
+    public ObservableCollection<BibleTranslationDto> BibleTranslations { get; } = new();
+
+    private string _selectedBibleTranslation = "BSB";
+    public string SelectedBibleTranslation
+    {
+        get => _selectedBibleTranslation;
+        set { if (_selectedBibleTranslation != value) { _selectedBibleTranslation = value; OnPropertyChanged(); } }
+    }
 
     private PrezentWorkspaceMode _workspaceMode = PrezentWorkspaceMode.Studio;
     public PrezentWorkspaceMode WorkspaceMode
@@ -205,6 +233,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public PrezentBibleImportResult ImportBible(string path, string? abbrev = null, string? name = null)
     {
         PrezentNative.ImportBibleFile(_core, path, abbrev, name, out var result);
+        if (result.Ok != 0) RefreshBibleTranslations();
         return result;
     }
 
@@ -509,6 +538,41 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         fixed (byte* p = bytes)
         {
             PrezentNative.IngestByokBibleJson(_core, provider, bibleAbbrev, p, (nuint)bytes.Length, out var res);
+            if (res.Ok != 0) RefreshBibleTranslations();
+            return res;
+        }
+    }
+
+    public unsafe void RefreshBibleTranslations()
+    {
+        BibleTranslations.Clear();
+        var buf = new PrezentBibleTranslationSummary[64];
+        fixed (PrezentBibleTranslationSummary* p = buf)
+        {
+            int n = PrezentNative.ListBibleTranslations(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                BibleTranslations.Add(new BibleTranslationDto(
+                    buf[i].GetAbbreviation(),
+                    buf[i].GetName(),
+                    buf[i].GetProvider(),
+                    buf[i].GetDefaultApiBibleId(),
+                    buf[i].GetCopyrightNotice(),
+                    buf[i].IsPublicDomain != 0,
+                    buf[i].RequiresApiKey != 0,
+                    buf[i].CachedVerseCount
+                ));
+            }
+        }
+    }
+
+    public unsafe PrezentBibleImportResult IngestScripturePaste(string bibleAbbrev, string referenceHint, string rawText)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(rawText);
+        fixed (byte* p = bytes)
+        {
+            PrezentNative.IngestScripturePaste(_core, bibleAbbrev, referenceHint, p, (nuint)bytes.Length, out var res);
+            if (res.Ok != 0) RefreshBibleTranslations();
             return res;
         }
     }
@@ -704,6 +768,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         WorkspaceMode = PrezentNative.GetWorkspaceMode(_core);
         RefreshSchedule();
         SearchLibrary("");
+        RefreshBibleTranslations();
         RefreshPhase3();
         SyncSnapshot();
         if (string.IsNullOrEmpty(SelectedItemId) && ScheduleItems.Count > 0)

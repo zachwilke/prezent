@@ -60,6 +60,30 @@ public struct ScriptureSearchHitModel: Identifiable, Hashable {
     public let text: String
 }
 
+public struct BibleTranslationModel: Identifiable, Hashable {
+    public var id: String { abbreviation }
+    public let abbreviation: String
+    public let name: String
+    public let provider: String
+    public let defaultApiBibleId: String
+    public let copyrightNotice: String
+    public let isPublicDomain: Bool
+    public let requiresApiKey: Bool
+    public let cachedVerseCount: Int
+
+    public var pickerLabel: String {
+        if cachedVerseCount > 0 {
+            return "\(abbreviation) (\(cachedVerseCount))"
+        }
+        switch provider {
+        case "esv": return "\(abbreviation) · ESV API"
+        case "nlt": return "\(abbreviation) · Tyndale"
+        case "api_bible": return "\(abbreviation) · API.Bible"
+        default: return isPublicDomain ? "\(abbreviation) (PD)" : abbreviation
+        }
+    }
+}
+
 public struct MigrationScanModel {
     public let found: Bool
     public let sourceKind: String
@@ -217,10 +241,23 @@ public final class EngineStore: ObservableObject {
 
     @Published public var scriptureQuery: String = "jn 3:16-17"
     @Published public var scriptureTranslation: String = "BSB"
+    @Published public var bibleTranslations: [BibleTranslationModel] = []
+    @Published public var scriptureFetchInProgress: Bool = false
     @Published public var scripturePreviewRef: String = ""
     @Published public var scripturePreviewText: String = ""
     @Published public var scriptureKeywordHits: [ScriptureSearchHitModel] = []
     @Published public var statusBanner: String = ""
+
+    @Published public var esvApiKey: String = UserDefaults.standard.string(forKey: "prezent.bible.esvApiKey") ?? "" {
+        didSet { UserDefaults.standard.set(esvApiKey, forKey: "prezent.bible.esvApiKey") }
+    }
+    @Published public var apiBibleKey: String = UserDefaults.standard.string(forKey: "prezent.bible.apiBibleKey") ?? "" {
+        didSet { UserDefaults.standard.set(apiBibleKey, forKey: "prezent.bible.apiBibleKey") }
+    }
+    @Published public var nltApiKey: String = UserDefaults.standard.string(forKey: "prezent.bible.nltApiKey") ?? "" {
+        didSet { UserDefaults.standard.set(nltApiKey, forKey: "prezent.bible.nltApiKey") }
+    }
+    private var scriptureAutoFetchTask: Task<Void, Never>?
 
     @Published public var showOnboarding: Bool = false
     @Published public var showSongSelect: Bool = false
@@ -669,24 +706,90 @@ public final class EngineStore: ObservableObject {
         }
     }
 
+    public var activeBibleTranslation: BibleTranslationModel? {
+        bibleTranslations.first { $0.abbreviation.caseInsensitiveCompare(scriptureTranslation) == .orderedSame }
+    }
+
+    public func refreshBibleTranslations() {
+        guard let core else { return }
+        var buf = [PrezentBibleTranslationSummary](repeating: PrezentBibleTranslationSummary(), count: 64)
+        let n = prezent_list_bible_translations(core, &buf, Int32(buf.count))
+        bibleTranslations = (0..<Int(n)).map { i in
+            let b = buf[i]
+            return BibleTranslationModel(
+                abbreviation: cTupleToString(b.abbreviation, capacity: 16),
+                name: cTupleToString(b.name, capacity: 128),
+                provider: cTupleToString(b.provider, capacity: 24),
+                defaultApiBibleId: cTupleToString(b.default_api_bible_id, capacity: 64),
+                copyrightNotice: cTupleToString(b.copyright_notice, capacity: 256),
+                isPublicDomain: b.is_public_domain != 0,
+                requiresApiKey: b.requires_api_key != 0,
+                cachedVerseCount: Int(b.cached_verse_count)
+            )
+        }
+    }
+
+    public func fetchSelectedOnlineScripture() {
+        guard let meta = activeBibleTranslation else { return }
+        let trimmedQuery = scriptureQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return }
+        switch meta.provider {
+        case "nlt":
+            let key = nltApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            fetchByokBiblePassage(
+                provider: "nlt",
+                apiKey: key.isEmpty ? "TEST" : key,
+                bibleId: key.isEmpty ? "TEST" : key,
+                abbrev: meta.abbreviation,
+                query: trimmedQuery
+            )
+        case "esv":
+            let key = esvApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                statusBanner = "Enter your free Crossway ESV API key (api.esv.org) in Keys / Paste."
+                return
+            }
+            fetchByokBiblePassage(provider: "esv", apiKey: key, bibleId: "esv", abbrev: meta.abbreviation, query: trimmedQuery)
+        case "api_bible":
+            let key = apiBibleKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                statusBanner = "Enter your API.Bible key in Keys / Paste to fetch \(meta.abbreviation) live."
+                return
+            }
+            let targetId = meta.defaultApiBibleId.isEmpty ? meta.abbreviation : meta.defaultApiBibleId
+            fetchByokBiblePassage(provider: "api_bible", apiKey: key, bibleId: targetId, abbrev: meta.abbreviation, query: trimmedQuery)
+        default:
+            statusBanner = "\(meta.abbreviation) is an offline local translation."
+        }
+    }
+
     public func fetchByokBiblePassage(provider: String, apiKey: String, bibleId: String, abbrev: String, query: String) {
         guard let core else { return }
+        let effectiveBibleId = (provider == "nlt") ? (apiKey.isEmpty ? "TEST" : apiKey) : bibleId
         var urlBuf = [CChar](repeating: 0, count: 1024)
-        guard prezent_build_byok_bible_url(provider, bibleId, query, &urlBuf, urlBuf.count) == PREZENT_OK,
+        guard prezent_build_byok_bible_url(provider, effectiveBibleId, query, &urlBuf, urlBuf.count) == PREZENT_OK,
               let url = URL(string: String(cString: urlBuf)) else {
-            statusBanner = "Invalid BYOK Bible URL parameters."
+            statusBanner = "Invalid Bible API URL parameters for \(abbrev)."
             return
         }
         var req = URLRequest(url: url)
+        req.timeoutInterval = 12
         if provider == "esv" {
             req.setValue("Token \(apiKey)", forHTTPHeaderField: "Authorization")
-        } else {
+        } else if provider == "api_bible" {
             req.setValue(apiKey, forHTTPHeaderField: "api-key")
         }
-        statusBanner = "Fetching \(query) via \(provider.uppercased())…"
+        scriptureFetchInProgress = true
+        statusBanner = "Fetching \(query) (\(abbrev.uppercased())) via \(provider.uppercased())…"
         Task {
+            defer { scriptureFetchInProgress = false }
             do {
-                let (data, _) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await URLSession.shared.data(for: req)
+                if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                    statusBanner = "\(abbrev.uppercased()) API returned HTTP \(http.statusCode) — check API key in Keys / Paste."
+                    scripturePreviewText = "\(abbrev.uppercased()) API returned HTTP \(http.statusCode). Verify your key or paste/import the passage offline."
+                    return
+                }
                 let body = String(data: data, encoding: .utf8) ?? ""
                 var res = PrezentBibleImportResult()
                 _ = body.withCString { cstr in
@@ -695,14 +798,37 @@ public final class EngineStore: ObservableObject {
                 let msg = cTupleToString(res.message, capacity: 256)
                 statusBanner = msg
                 if res.ok != 0 {
+                    refreshBibleTranslations()
                     scriptureTranslation = abbrev.uppercased()
                     scriptureQuery = query
-                    lookupScripture()
+                    lookupScripture(allowAutoFetch: false)
+                } else {
+                    scripturePreviewText = msg
                 }
             } catch {
-                statusBanner = "BYOK fetch error: \(error.localizedDescription)"
+                statusBanner = "\(abbrev.uppercased()) fetch error: \(error.localizedDescription)"
             }
         }
+    }
+
+    @discardableResult
+    public func ingestScripturePaste(abbrev: String, referenceHint: String, rawText: String) -> Bool {
+        guard let core else { return false }
+        var res = PrezentBibleImportResult()
+        _ = rawText.withCString { cstr in
+            prezent_ingest_scripture_paste(core, abbrev, referenceHint, cstr, rawText.utf8.count, &res)
+        }
+        let msg = cTupleToString(res.message, capacity: 256)
+        statusBanner = res.ok != 0 ? "Cached \(abbrev.uppercased()): \(msg)" : "Paste failed: \(msg)"
+        if res.ok != 0 {
+            refreshBibleTranslations()
+            scriptureTranslation = abbrev.uppercased()
+            let trimmedRef = referenceHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRef.isEmpty { scriptureQuery = trimmedRef }
+            lookupScripture(allowAutoFetch: false)
+            return true
+        }
+        return false
     }
 
     // Phase 5: Edge Blend/Warp, Hardware Recording/RTMP, Live Captions, RTL/i18n & C ABI Plugins
@@ -1060,8 +1186,11 @@ public final class EngineStore: ObservableObject {
         refreshTimers()
     }
 
-    public func lookupScripture() {
+    public func lookupScripture(allowAutoFetch: Bool = true) {
         guard let core else { return }
+        scriptureAutoFetchTask?.cancel()
+        scriptureAutoFetchTask = nil
+
         var refBuf = [CChar](repeating: 0, count: 128)
         var textBuf = [CChar](repeating: 0, count: 2048)
         let status = prezent_lookup_scripture_text(
@@ -1075,24 +1204,58 @@ public final class EngineStore: ObservableObject {
             scripturePreviewRef = String(cString: refBuf)
             scripturePreviewText = String(cString: textBuf)
             scriptureKeywordHits = []
-        } else {
-            scripturePreviewRef = ""
-            // Automatically fall back to FTS5 keyword search when query isn't a reference!
-            var hits = [PrezentScriptureSearchHit](repeating: PrezentScriptureSearchHit(), count: 12)
-            let count = prezent_search_scripture_keyword(core, scriptureTranslation, scriptureQuery, &hits, Int32(hits.count))
-            var parsed: [ScriptureSearchHitModel] = []
-            for i in 0..<Int(count) {
-                let h = hits[i]
-                let ref = cTupleToString(h.reference, capacity: 96)
-                let txt = cTupleToString(h.text, capacity: 512)
-                let abb = cTupleToString(h.bible_abbrev, capacity: 16)
-                parsed.append(ScriptureSearchHitModel(id: "\(abb)_\(ref)", bibleAbbrev: abb, reference: ref, text: txt))
-            }
-            scriptureKeywordHits = parsed
-            scripturePreviewText = parsed.isEmpty
-                ? "Type a reference (e.g. \"jn 3:16-17\", \"ps 23\") or keyword (e.g. \"shepherd\", \"patient\")."
-                : "Found \(parsed.count) keyword match(es) — click or drag any verse below."
+            return
         }
+
+        scripturePreviewRef = ""
+        // Check if query parses as a valid scripture reference for online BYOK auto-fetch (NLT / ESV / NIV / NASB)
+        var parsedRef = PrezentScriptureRef()
+        let isValidRef = prezent_parse_scripture_ref(scriptureQuery, &parsedRef) == PREZENT_OK
+        if isValidRef, let meta = activeBibleTranslation, meta.provider != "offline" {
+            scriptureKeywordHits = []
+            let canAutoFetch: Bool = {
+                switch meta.provider {
+                case "nlt": return true // Tyndale NLT works out-of-the-box with key=TEST or user key
+                case "esv": return !esvApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case "api_bible": return !apiBibleKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                default: return false
+                }
+            }()
+
+            if allowAutoFetch && canAutoFetch {
+                scripturePreviewText = "Fetching \(scriptureQuery) (\(meta.abbreviation)) from \(meta.provider.uppercased()) and caching locally…"
+                scriptureAutoFetchTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.fetchSelectedOnlineScripture()
+                }
+            } else if !canAutoFetch {
+                if meta.provider == "esv" {
+                    scripturePreviewText = "ESV is ready — click \"Keys / Paste\" to enter your free Crossway ESV API key (api.esv.org) or paste/import \(scriptureQuery) to cache offline."
+                } else {
+                    scripturePreviewText = "\(meta.abbreviation) is ready (ID pre-wired) — click \"Keys / Paste\" to enter your API.Bible key (scripture.api.bible) or paste/import \(scriptureQuery) to cache offline."
+                }
+            } else {
+                scripturePreviewText = "No verses returned for '\(scriptureQuery)' in \(meta.abbreviation). Check your reference or use Keys / Paste."
+            }
+            return
+        }
+
+        // Fall back to offline SQLite FTS5 keyword search when query isn't a reference
+        var hits = [PrezentScriptureSearchHit](repeating: PrezentScriptureSearchHit(), count: 12)
+        let count = prezent_search_scripture_keyword(core, scriptureTranslation, scriptureQuery, &hits, Int32(hits.count))
+        var parsed: [ScriptureSearchHitModel] = []
+        for i in 0..<Int(count) {
+            let h = hits[i]
+            let ref = cTupleToString(h.reference, capacity: 96)
+            let txt = cTupleToString(h.text, capacity: 512)
+            let abb = cTupleToString(h.bible_abbrev, capacity: 16)
+            parsed.append(ScriptureSearchHitModel(id: "\(abb)_\(ref)", bibleAbbrev: abb, reference: ref, text: txt))
+        }
+        scriptureKeywordHits = parsed
+        scripturePreviewText = parsed.isEmpty
+            ? "Type a reference (e.g. \"jn 3:16-17\", \"ps 23\") or keyword (e.g. \"shepherd\", \"patient\")."
+            : "Found \(parsed.count) keyword match(es) — click or drag any verse below."
     }
 
     public func addScriptureToSchedule(query: String? = nil, at index: Int = -1) {
@@ -1116,8 +1279,9 @@ public final class EngineStore: ObservableObject {
         let abbrev = cTupleToString(res.abbreviation, capacity: 32)
         statusBanner = res.ok != 0 ? "Bible imported (\(abbrev)): \(msg)" : "Bible import failed: \(msg)"
         if res.ok != 0 && !abbrev.isEmpty {
+            refreshBibleTranslations()
             scriptureTranslation = abbrev
-            lookupScripture()
+            lookupScripture(allowAutoFetch: false)
         }
     }
 
@@ -1186,6 +1350,7 @@ public final class EngineStore: ObservableObject {
         workspaceMode = prezent_get_workspace_mode(core) == PREZENT_WORKSPACE_CLASSIC ? .classic : .studio
         refreshSchedule()
         refreshLibrary()
+        refreshBibleTranslations()
         refreshPhase2Controls()
         refreshPhase3Controls()
         refreshCcliUsage()

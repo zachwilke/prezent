@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define PREZENT_ABI_VERSION 7
+#define PREZENT_ABI_VERSION 8
 
 typedef struct PrezentEngine PrezentEngine;
 
@@ -319,6 +319,17 @@ typedef struct PrezentSmartPastePreview {
     char ccli_number[32];
     int32_t estimated_slides;
 } PrezentSmartPastePreview;
+
+typedef struct PrezentBibleTranslationSummary {
+    char abbreviation[16];
+    char name[128];
+    char provider[24];             /* "offline", "esv", "nlt", "api_bible" */
+    char default_api_bible_id[64]; /* Official API.Bible ID (e.g. NIV 78a9f6124f344018-01, NASB a761ca71e0b3ddcf-01) */
+    char copyright_notice[256];
+    uint8_t is_public_domain;
+    uint8_t requires_api_key;
+    int32_t cached_verse_count;
+} PrezentBibleTranslationSummary;
 
 typedef struct PrezentRenderSnapshot {
     uint64_t frame_revision;
@@ -707,6 +718,20 @@ PREZENT_API PrezentStatus prezent_import_online_song_hit(
 PREZENT_API PrezentStatus prezent_seed_public_domain_hymnal(
     PrezentEngine* engine,
     int32_t* out_hymns_added);
+
+/* First-Class Bible Translation Registry (BSB, ESV, NIV, NLT, NASB, WEB, KJV + Custom Imports) & Smart Scripture Paste */
+PREZENT_API int32_t prezent_list_bible_translations(
+    const PrezentEngine* engine,
+    PrezentBibleTranslationSummary* out_bibles,
+    int32_t max_bibles);
+
+PREZENT_API PrezentStatus prezent_ingest_scripture_paste(
+    PrezentEngine* engine,
+    const char* bible_abbrev,
+    const char* reference_hint,
+    const char* raw_text,
+    size_t raw_len,
+    PrezentBibleImportResult* out_result);
 
 #ifdef __cplusplus
 }

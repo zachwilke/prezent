@@ -86,6 +86,14 @@ struct BibleVerseInput {
     std::string text;
 };
 
+struct InstalledBibleRecord {
+    std::string abbreviation;
+    std::string name;
+    std::string license;
+    std::string copyright_notice;
+    int32_t verse_count = 0;
+};
+
 struct ThemeRecord {
     std::string id;
     std::string name;
@@ -263,6 +271,8 @@ public:
         const std::string& schedule_id,
         const ScriptureLookupResult& lookup,
         int32_t insert_index);
+
+    std::vector<InstalledBibleRecord> list_installed_bibles() const;
 
     // Crash-safe Sunday-morning journal
     bool save_journal(const JournalState& state);

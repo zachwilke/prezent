@@ -17,9 +17,40 @@ public sealed partial class ProStudioShell : UserControl
         _vm = vm;
         PlaylistView.ItemsSource = _vm.ScheduleItems;
         SlideGrid.ItemsSource = _vm.SelectedSlides;
+        BibleTranslationBox.ItemsSource = _vm.BibleTranslations;
+        BibleTranslationBox.SelectedValue = _vm.SelectedBibleTranslation;
         _vm.PropertyChanged += (_, _) => UpdateMonitors();
         UpdateMonitors();
+        UpdateScriptureHint();
     }
+
+    private string ActiveBibleAbbrev =>
+        (BibleTranslationBox.SelectedValue as string) ?? _vm.SelectedBibleTranslation;
+
+    private void UpdateScriptureHint()
+    {
+        var abbrev = ActiveBibleAbbrev;
+        var lookup = _vm.LookupScripture(abbrev, ScriptureBox.Text);
+        if (lookup.HasValue)
+        {
+            ScriptureHint.Text = $"{lookup.Value.Reference} ({abbrev}) — {lookup.Value.Text}";
+        }
+        else
+        {
+            ScriptureHint.Text = $"[{abbrev}] Drag this Scripture card onto the Playlist above, fetch via BYOK API (ESV/NLT/NIV/NASB), or paste/import offline.";
+        }
+    }
+
+    private void OnBibleTranslationChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (BibleTranslationBox.SelectedValue is string abbrev)
+        {
+            _vm.SelectedBibleTranslation = abbrev;
+            UpdateScriptureHint();
+        }
+    }
+
+    private void OnScriptureQueryChanged(object sender, TextChangedEventArgs e) => UpdateScriptureHint();
 
     private void UpdateMonitors()
     {
@@ -43,11 +74,11 @@ public sealed partial class ProStudioShell : UserControl
     }
 
     private void OnAddScripture(object sender, RoutedEventArgs e) =>
-        _vm.AddScriptureToSchedule("BSB", ScriptureBox.Text);
+        _vm.AddScriptureToSchedule(ActiveBibleAbbrev, ScriptureBox.Text);
 
     private void OnScriptureDragStarting(UIElement sender, DragStartingEventArgs args)
     {
-        args.Data.SetText($"prezent-scripture:BSB|{ScriptureBox.Text}");
+        args.Data.SetText($"prezent-scripture:{ActiveBibleAbbrev}|{ScriptureBox.Text}");
         args.Data.RequestedOperation = DataPackageOperation.Copy;
     }
 

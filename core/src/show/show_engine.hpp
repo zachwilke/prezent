@@ -165,6 +165,11 @@ public:
     std::optional<std::string> import_online_song_hit(const PrezentOnlineSongHit& hit, bool add_to_schedule);
     int32_t seed_public_domain_hymnal();
 
+    // First-Class Bible Translation Registry (BSB, ESV, NIV, NLT, NASB, WEB, KJV + Custom Imports)
+    std::vector<PrezentBibleTranslationSummary> list_bible_translations() const;
+    scripture::BibleImportReport ingest_scripture_paste(
+        std::string_view bible_abbrev, std::string_view reference_hint, std::string_view raw_text);
+
     bool has_deterministic_text_engine() const;
     layout::RenderedBitmap render_slide_bitmap(std::string_view main_text, std::string_view reference_footer, uint32_t width, uint32_t height);
     layout::RenderedBitmap render_styled_overlay_bitmap(const PrezentRenderSnapshot& snap, uint32_t width, uint32_t height);

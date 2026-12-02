@@ -9,8 +9,8 @@ static void AssertTrue(bool condition, string message)
     }
 }
 
-AssertTrue(PrezentNative.AbiVersion() == 7, "ABI version must equal 7");
-AssertTrue(PrezentNative.VersionString().StartsWith("1.1.0"), "Version string must start with 1.1.0");
+AssertTrue(PrezentNative.AbiVersion() == 8, "ABI version must equal 8");
+AssertTrue(PrezentNative.VersionString().StartsWith("1.2.0"), "Version string must start with 1.2.0");
 
 var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
 AssertTrue(plain.Contains("Be Thou my Vision\nO Lord of my heart"), $"Unexpected RTF output: {plain}");
@@ -188,4 +188,30 @@ var pdAdded = vm.SeedPublicDomainHymnal();
 AssertTrue(pdAdded == 25, $"Expected 25 offline public-domain hymns seeded, got {pdAdded}");
 AssertTrue(vm.SeedPublicDomainHymnal() == 0, "Re-seeding public-domain hymnal must be idempotent");
 
-Console.WriteLine("All Prezent v1.1 (ABI v7 + SongSelect Drop-In) C# Prezent.CoreInterop P/Invoke tests passed!");
+// First-Class Bible Translations (BSB, ESV, NIV, NLT, NASB, WEB, KJV) & Smart Scripture Paste via C# P/Invoke!
+AssertTrue(vm.BibleTranslations.Count >= 7, "Canonical Bible registry must include BSB, ESV, NIV, NLT, NASB, WEB, KJV");
+AssertTrue(vm.BibleTranslations.Any(b => b.Abbreviation == "ESV" && b.Provider == "esv"), "ESV must be registered");
+AssertTrue(vm.BibleTranslations.Any(b => b.Abbreviation == "NIV" && b.DefaultApiBibleId == "78a9f6124f344018-01"), "NIV must be pre-wired with API.Bible ID");
+AssertTrue(vm.BibleTranslations.Any(b => b.Abbreviation == "NLT" && b.Provider == "nlt"), "NLT must be registered with Tyndale provider");
+AssertTrue(vm.BibleTranslations.Any(b => b.Abbreviation == "NASB" && b.DefaultApiBibleId == "a761ca71e0b3ddcf-01"), "NASB must be pre-wired with API.Bible ID");
+
+var nltUrl = vm.BuildByokBibleUrl("nlt", "", "John 3:16-17");
+AssertTrue(nltUrl.Contains("api.nlt.to/api/passages?ref=John.3.16-17&version=NLT&key=TEST"), $"Unexpected NLT URL: {nltUrl}");
+var nivUrl = vm.BuildByokBibleUrl("api_bible", "NIV", "John 3:16");
+AssertTrue(nivUrl.Contains("rest.api.bible/v1/bibles/78a9f6124f344018-01/passages/JHN.3.16"), $"Unexpected NIV URL: {nivUrl}");
+
+var nltHtml = """<section><verse_export orig="jhn_3_16" bk="John" ch="3" vn="16"><p><span class="vn">16</span>For this is how God loved the world: He gave<span class="tn">footnote</span> his one and only Son.</p></verse_export></section>""";
+var nltImp = vm.IngestByokBibleJson("nlt", "NLT", nltHtml);
+AssertTrue(nltImp.Ok == 1 && nltImp.VersesImported == 1, $"NLT HTML ingestion failed: {nltImp.GetMessage()}");
+var nltLookup = vm.LookupScripture("NLT", "John 3:16");
+AssertTrue(nltLookup.HasValue && nltLookup.Value.Text.Contains("one and only Son") && !nltLookup.Value.Text.Contains("footnote"),
+    "Cached NLT verse must resolve without footnote text");
+
+var nasbPaste = vm.IngestScripturePaste("NASB", "John 3:16", "16 For God so loved the world, that He gave His only Son.");
+AssertTrue(nasbPaste.Ok == 1 && nasbPaste.VersesImported == 1, $"NASB smart paste failed: {nasbPaste.GetMessage()}");
+var nasbScheduleId = vm.AddScriptureToSchedule("NASB", "John 3:16");
+AssertTrue(!string.IsNullOrEmpty(nasbScheduleId), "Adding pasted NASB passage to schedule must succeed");
+AssertTrue(vm.BibleTranslations.First(b => b.Abbreviation == "NLT").CachedVerseCount == 1, "NLT cached verse count must update live");
+AssertTrue(vm.BibleTranslations.First(b => b.Abbreviation == "NASB").CachedVerseCount == 1, "NASB cached verse count must update live");
+
+Console.WriteLine("All Prezent v1.2 (ABI v8 + NLT/ESV/NIV/NASB Bible Translations) C# Prezent.CoreInterop P/Invoke tests passed!");
