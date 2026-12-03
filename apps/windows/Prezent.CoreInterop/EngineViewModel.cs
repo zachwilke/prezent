@@ -119,6 +119,9 @@ public sealed record DisplayDto(int Index, uint DisplayId, string Name, int Widt
     public string Label => $"{Name} — {Width}x{Height}{(IsPrimary ? " (primary)" : "")}";
 }
 
+/// <summary>A configured Prezent logical screen (Main Sanctuary, Livestream, Lobby, Stage) from prezent_list_screens.</summary>
+public sealed record ScreenSummaryDto(string Id, string Name, string Role, int DisplayIndex, uint Width, uint Height);
+
 /// <summary>
 /// The display an operator chose for the audience output, remembered by name and resolution because a
 /// display's index changes when cables move. IsPrimary: it was the operator's own display when chosen.
@@ -380,6 +383,16 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>The <see cref="DisplayDto.DisplayId"/> of the display the open audience output is on (0 when it is closed).</summary>
     public uint AudienceOutputDisplayId { get; private set; }
 
+    /// <summary>True when the open audience output's physical display is currently connected.</summary>
+    public bool AudienceOutputDisplayConnected { get; private set; }
+
+    private bool _isMaskEnabled;
+    public bool IsMaskEnabled
+    {
+        get => _isMaskEnabled;
+        private set { if (_isMaskEnabled != value) { _isMaskEnabled = value; OnPropertyChanged(); } }
+    }
+
     // Blackout / logo as the core has them: MIDI, macros and the web remote change them too.
     private bool _isBlackout;
     public bool IsBlackout
@@ -522,6 +535,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         {
             IsAudienceOutputOpen = os.IsOpen != 0;
             AudienceOutputDisplayId = os.IsOpen != 0 ? os.DisplayId : 0;
+            AudienceOutputDisplayConnected = os.IsOpen != 0 && os.DisplayConnected != 0;
             var display = os.GetDisplayName();
             var named = display.Length != 0 ? $" ({display})" : "";
             if (os.IsOpen != 0 && os.DisplayConnected == 0)
@@ -533,6 +547,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         {
             IsAudienceOutputOpen = false;
             AudienceOutputDisplayId = 0;
+            AudienceOutputDisplayConnected = false;
         }
 
         if (_gpuPresentFailing)
@@ -1247,14 +1262,84 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     }
 
     // Phase 5: Edge Blend/Warp, Hardware Recording/RTMP, Live Captions, RTL/i18n & C ABI Plugin Host
+    public unsafe IReadOnlyList<ScreenSummaryDto> ListScreens()
+    {
+        var list = new List<ScreenSummaryDto>();
+        if (_core == 0) return list;
+        var buf = new PrezentScreenSummary[16];
+        fixed (PrezentScreenSummary* p = buf)
+        {
+            int n = Math.Min(PrezentNative.ListScreens(_core, p, buf.Length), buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                list.Add(new ScreenSummaryDto(
+                    buf[i].GetId(),
+                    buf[i].GetName(),
+                    buf[i].GetRole(),
+                    buf[i].DisplayIndex,
+                    buf[i].Width,
+                    buf[i].Height));
+            }
+        }
+        return list;
+    }
+
+    public bool SetActivePreviewScreen(string screenId)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(screenId)) return false;
+        if (PrezentNative.SetActivePreviewScreen(_core, screenId) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool SetMaskEnabled(bool enabled)
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.SetMaskEnabled(_core, enabled) != PrezentStatus.Ok) return false;
+        IsMaskEnabled = enabled;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
     public PrezentScreenWarpConfig GetScreenWarp(string screenId)
     {
         PrezentNative.GetScreenWarp(_core, screenId, out var cfg);
         return cfg;
     }
 
-    public bool SetScreenWarp(PrezentScreenWarpConfig cfg) =>
-        PrezentNative.SetScreenWarp(_core, in cfg) == PrezentStatus.Ok;
+    public bool SetScreenWarp(PrezentScreenWarpConfig cfg)
+    {
+        if (PrezentNative.SetScreenWarp(_core, in cfg) != PrezentStatus.Ok) return false;
+        PresentGpuFrame();
+        return true;
+    }
+
+    public ScreenWarpModel GetScreenWarpModel(string screenId)
+    {
+        if (_core == 0) return ScreenWarpModel.Identity;
+        return PrezentNative.GetScreenWarp(_core, screenId, out var cfg) == PrezentStatus.Ok
+            ? ScreenWarpModel.FromCConfig(cfg)
+            : ScreenWarpModel.Identity;
+    }
+
+    public bool ApplyScreenWarp(ScreenWarpModel warp, string screenId = "screen_main")
+    {
+        if (_core == 0) return false;
+        var cfg = warp.ToCConfig(screenId);
+        if (PrezentNative.SetScreenWarp(_core, in cfg) != PrezentStatus.Ok) return false;
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool ResetScreenWarp(string screenId = "screen_main")
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.ResetScreenWarp(_core, screenId) != PrezentStatus.Ok) return false;
+        PresentGpuFrame();
+        return true;
+    }
 
     public bool StartProgramRecording(string outputMp4Path, uint bitrateKbps = 8000, bool useHevc = false)
     {
@@ -2089,6 +2174,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             PreviewSlideText = snap.GetPreviewSlideText();
             IsBlackout = snap.IsBlackout;
             IsLogoActive = snap.IsLogoActive;
+            IsMaskEnabled = snap.MaskEnabled;
             if (newLiveItemId != prevLiveItemId || (LiveSlides.Count == 0 && !string.IsNullOrEmpty(newLiveItemId)))
             {
                 ReloadSlides(LiveItemId, LiveSlides);

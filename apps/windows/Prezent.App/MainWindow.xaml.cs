@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Prezent.App.Screens;
 using Prezent.App.Shells;
 using Prezent.CoreInterop;
 using Prezent.Windows.Brand;
@@ -38,7 +39,8 @@ public sealed partial class MainWindow : Window
     private string _ccliLicenseNumber = "";
     private string _rtmpUrl = "rtmp://a.rtmp.youtube.com/live2";
     private AudienceDisplayChoice? _audienceDisplay;   // null = Automatic (the first external display)
-    private Action? _refreshDisplayPicker;             // set while Settings is showing the display picker
+    private Action? _refreshDisplayPicker;             // set while Settings is showing the screen positioning studio
+    private readonly ScreenIdentifyOverlayManager _identifyManager = new();
     private int _watchTicks;
 
     // The library is opened by App (which also handles a library that will not open); `vm` is ready to use.
@@ -99,6 +101,7 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            _identifyManager.DismissAll();
             _watchTimer.Stop();
             _frameTimer.Stop();
             _vm.PropertyChanged -= OnViewModelPropertyChanged;
@@ -641,7 +644,11 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowSettingsDialogAsync(int initialPivotIndex)
     {
-        var pivot = new Pivot { SelectedIndex = initialPivotIndex, Width = 640, Height = 400 };
+        double hostW = RootGrid.ActualWidth > 200 ? RootGrid.ActualWidth : 1200;
+        double hostH = RootGrid.ActualHeight > 200 ? RootGrid.ActualHeight : 800;
+        double pivotW = Math.Clamp(hostW - 120, 680, 900);
+        double pivotH = Math.Clamp(hostH - 180, 480, 680);
+        var pivot = new Pivot { SelectedIndex = initialPivotIndex, Width = pivotW, Height = pivotH };
 
         // 1. General (includes Operator Interface Mode switcher removed from top bar!)
         var modeCombo = new ComboBox { Header = "Operator Interface Mode", Width = 340 };
@@ -755,35 +762,45 @@ public sealed partial class MainWindow : Window
         }
         pivot.Items.Add(new PivotItem { Header = "General", Content = new ScrollViewer { Content = generalPanel } });
 
-        // 2. Screens & Edge Blend
-        var warp = _vm.GetScreenWarp("screen_main");
-        var leftBlend = new Slider { Header = "Left Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.BlendLeft * 100 };
-        var rightBlend = new Slider { Header = "Right Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.BlendRight * 100 };
-        void ApplyBlend()
-        {
-            var cfg = _vm.GetScreenWarp("screen_main");
-            cfg.BlendLeft = (float)(leftBlend.Value / 100.0);
-            cfg.BlendRight = (float)(rightBlend.Value / 100.0);
-            _vm.SetScreenWarp(cfg);
-        }
-        leftBlend.ValueChanged += (_, _) => ApplyBlend();
-        rightBlend.ValueChanged += (_, _) => ApplyBlend();
+        // 2. Screens & Interactive Positioning Studio
+        var screenStudio = new ScreenPositioningStudioControl(
+            _vm,
+            DispatcherQueue,
+            _identifyManager,
+            getAudienceChoice: () => _audienceDisplay,
+            setAudienceChoice: choice =>
+            {
+                _audienceDisplay = choice;
+                SaveAppearancePreferences();
+                MoveOpenAudienceOutput();
+            },
+            toggleAudienceOutput: () => _vm.ToggleAudienceOutput(_vm.IsAudienceOutputOpen ? -1 : ResolveAudienceDisplayIndex(_vm.ListDisplays())),
+            showNotice: ShowNotice);
 
         var videoInToggle = new ToggleSwitch { Header = "Enable Live Camera / Video Input (Layer 2)", IsOn = _vm.GetBroadcastStatus().LiveVideoInputEnabled != 0 };
         videoInToggle.Toggled += (_, _) => _vm.SetLiveVideoInputEnabled(videoInToggle.IsOn);
         // Off stays possible (a request from the web remote may have turned it on); on is not offered.
         if (!_vm.IsLiveCameraSupported && !videoInToggle.IsOn) videoInToggle.IsEnabled = false;
 
-        var (displayPicker, refreshDisplayPicker) = BuildAudienceDisplayPicker();
-        var screensPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
-        screensPanel.Children.Add(displayPicker);
-        screensPanel.Children.Add(leftBlend);
-        screensPanel.Children.Add(rightBlend);
-        screensPanel.Children.Add(videoInToggle);
+        var inputsCardStack = new StackPanel { Spacing = 8 };
+        inputsCardStack.Children.Add(videoInToggle);
         if (!_vm.IsLiveCameraSupported)
         {
-            screensPanel.Children.Add(new TextBlock { Text = EngineViewModel.CameraUnsupportedNotice, TextWrapping = TextWrapping.Wrap, FontSize = 12 });
+            inputsCardStack.Children.Add(new TextBlock { Text = EngineViewModel.CameraUnsupportedNotice, TextWrapping = TextWrapping.Wrap, FontSize = 12 });
         }
+        var inputsCard = new Border
+        {
+            Background = Application.Current.Resources.TryGetValue("BoothElevatedBrush", out var eb) && eb is Brush elevatedBrush ? elevatedBrush : null,
+            BorderBrush = Application.Current.Resources.TryGetValue("BoothBorderBrush", out var bb) && bb is Brush borderBrush ? borderBrush : null,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14),
+            Child = inputsCardStack
+        };
+
+        var screensPanel = new StackPanel { Spacing = 14, Padding = new Thickness(0, 10, 12, 10) };
+        screensPanel.Children.Add(screenStudio);
+        screensPanel.Children.Add(inputsCard);
         pivot.Items.Add(new PivotItem { Header = "Screens & Inputs", Content = new ScrollViewer { Content = screensPanel } });
 
         // 3. Audio & Network
@@ -953,9 +970,11 @@ public sealed partial class MainWindow : Window
             Content = pivot,
             CloseButtonText = "Done"
         };
+        dlg.Resources["ContentDialogMaxWidth"] = pivotW + 64;
+        dlg.Resources["ContentDialogMaxHeight"] = pivotH + 140;
         // Another dialog is up, so this one will not be shown: the hook belongs to the Settings already open.
         if (_dialogOpen) return;
-        _refreshDisplayPicker = refreshDisplayPicker;
+        _refreshDisplayPicker = screenStudio.RefreshExternalState;
         try
         {
             await ShowDialogAsync(dlg);
@@ -988,109 +1007,6 @@ public sealed partial class MainWindow : Window
         var target = _audienceDisplay?.FindIn(displays) ?? displays.FirstOrDefault(d => !d.IsPrimary);   // nothing chosen: what Automatic picks
         if (target is not null && target.DisplayId == _vm.AudienceOutputDisplayId) return;
         _vm.OpenAudienceOutput(ResolveAudienceDisplayIndex(displays));
-    }
-
-    // The display picker for Settings: Automatic, every attached display, and the remembered display
-    // when it is not attached. Refresh re-reads the displays; it is called on the status poll.
-    private (StackPanel Panel, Action Refresh) BuildAudienceDisplayPicker()
-    {
-        var combo = new ComboBox { Header = "Audience Output Display", Width = 460 };
-        var confirmPanel = new StackPanel { Spacing = 6, Visibility = Visibility.Collapsed };
-        var confirmBtn = new Button { Content = "Use this display anyway" };
-        var cancelBtn = new Button { Content = "Cancel" };
-        var confirmBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        confirmBtns.Children.Add(confirmBtn);
-        confirmBtns.Children.Add(cancelBtn);
-        confirmPanel.Children.Add(new TextBlock
-        {
-            Text = "That is the display you are working on: the audience output will cover this window. Ctrl+1 closes the output again.",
-            TextWrapping = TextWrapping.Wrap,
-            FontSize = 12
-        });
-        confirmPanel.Children.Add(confirmBtns);
-
-        var choices = new List<AudienceDisplayChoice?>();   // what each item stands for; null = Automatic
-        IReadOnlyList<DisplayDto>? shownDisplays = null;
-        AudienceDisplayChoice? shownChoice = null;
-        var shownSelection = -1;                            // the item that stands for the choice in force
-        AudienceDisplayChoice? pendingPrimary = null;       // picked, waiting for the confirmation
-
-        void Refresh()
-        {
-            // Never rebuilt under the operator's hand: not while the list is open or a confirmation is pending.
-            if (combo.IsDropDownOpen || pendingPrimary is not null) return;
-            var displays = _vm.ListDisplays();
-            if (shownDisplays is not null && shownDisplays.SequenceEqual(displays) && shownChoice == _audienceDisplay) return;
-            shownDisplays = displays;
-            shownChoice = _audienceDisplay;
-            choices.Clear();
-            combo.Items.Clear();
-            combo.Items.Add("Automatic (first external display)");
-            choices.Add(null);
-            foreach (var d in displays)
-            {
-                combo.Items.Add(d.Label);
-                choices.Add(new AudienceDisplayChoice(d.Name, d.Width, d.Height, d.IsPrimary));
-            }
-            var match = _audienceDisplay?.FindIn(displays);
-            shownSelection = match is not null ? match.Index + 1 : 0;
-            if (_audienceDisplay is not null && match is null)
-            {
-                // Still listed, so the picker shows what is remembered rather than what is used meanwhile.
-                combo.Items.Add($"{_audienceDisplay.Name} — {_audienceDisplay.Width}x{_audienceDisplay.Height} (not connected: Automatic is used)");
-                choices.Add(_audienceDisplay);
-                shownSelection = choices.Count - 1;
-            }
-            combo.SelectedIndex = shownSelection;   // set last: the handler below ignores this item
-        }
-
-        // The list itself is not rebuilt here (this runs inside the combo's own selection handling):
-        // the next Refresh does it, because the choice it was built for has changed.
-        void Apply(AudienceDisplayChoice? choice)
-        {
-            _audienceDisplay = choice;
-            shownSelection = combo.SelectedIndex;
-            SaveAppearancePreferences();
-            MoveOpenAudienceOutput();
-        }
-
-        combo.SelectionChanged += (_, _) =>
-        {
-            var selected = combo.SelectedIndex;
-            if (selected < 0 || selected >= choices.Count) return;
-            pendingPrimary = null;
-            confirmPanel.Visibility = Visibility.Collapsed;
-            if (selected == shownSelection) return;   // set by Refresh, or the operator went back to the choice in force
-            var choice = choices[selected];
-            if (choice is { IsPrimary: true })
-            {
-                // Not applied until confirmed: it would put the output over the operator's own screen.
-                pendingPrimary = choice;
-                confirmPanel.Visibility = Visibility.Visible;
-                return;
-            }
-            Apply(choice);
-        };
-        confirmBtn.Click += (_, _) =>
-        {
-            var choice = pendingPrimary;
-            if (choice is null) return;
-            pendingPrimary = null;
-            confirmPanel.Visibility = Visibility.Collapsed;
-            Apply(choice);
-        };
-        cancelBtn.Click += (_, _) =>
-        {
-            pendingPrimary = null;
-            confirmPanel.Visibility = Visibility.Collapsed;
-            combo.SelectedIndex = shownSelection;
-        };
-
-        Refresh();
-        var panel = new StackPanel { Spacing = 6 };
-        panel.Children.Add(combo);
-        panel.Children.Add(confirmPanel);
-        return (panel, Refresh);
     }
 
     private void OnOpenCaptureSettings(object sender, RoutedEventArgs e) => RunGuarded("capture settings", ShowCaptureSettingsDialogAsync);

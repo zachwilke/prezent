@@ -724,4 +724,73 @@ finally
     try { Directory.Delete(brokenDir, recursive: true); } catch { }
 }
 
+// Interactive Screen Positioning Studio: ScreenWarpModel, magnetic snapping, LED crop & DisplayArrangementMath
+{
+    AssertTrue(ScreenWarpModel.Identity.IsIdentity, "ScreenWarpModel.Identity must be identity");
+
+    var custom = new ScreenWarpModel(
+        0.05, 0.02, 0.96, 0.04, 0.94, 0.98, 0.03, 0.95,
+        0.15, 0.20, 0.05, 0.10, 2.4, 0.04,
+        0.25, 0.10, 0.50, 0.75);
+    AssertTrue(custom.IsKeystoneModified && custom.IsBlendModified && custom.IsCropModified && !custom.IsIdentity,
+        "Modified ScreenWarpModel must flag keystone, blend, and crop");
+
+    // Live SQLite/core round-trip via EngineViewModel.ApplyScreenWarp + GetScreenWarpModel + ResetScreenWarp + ListScreens + SetMaskEnabled
+    var screens = vm.ListScreens();
+    AssertTrue(screens.Count >= 1 && screens.Any(s => s.Id == "screen_main"), "ListScreens must include screen_main");
+    AssertTrue(vm.ApplyScreenWarp(custom, "screen_main"), "ApplyScreenWarp must persist all 18 fields");
+    var readBack = vm.GetScreenWarpModel("screen_main");
+    AssertTrue(Math.Abs(readBack.TlX - 0.05) < 0.001 && Math.Abs(readBack.BlendGamma - 2.4) < 0.001 && Math.Abs(readBack.LedCropW - 0.50) < 0.001,
+        "GetScreenWarpModel must round-trip keystone, gamma, and LED crop");
+    AssertTrue(vm.ResetScreenWarp("screen_main") && vm.GetScreenWarpModel("screen_main").IsIdentity,
+        "ResetScreenWarp must restore identity");
+    AssertTrue(vm.SetMaskEnabled(true) && vm.IsMaskEnabled, "SetMaskEnabled(true) must update IsMaskEnabled");
+    AssertTrue(vm.SetMaskEnabled(false) && !vm.IsMaskEnabled, "SetMaskEnabled(false) must clear IsMaskEnabled");
+
+    // Bilinear evaluation & cosine-gamma ramp
+    var trap = ScreenWarpModel.Identity with { TlX = 0.10, TlY = 0.05, TrX = 0.90, TrY = 0.05 };
+    var center = trap.BilinearPoint(0.5, 0.5);
+    AssertTrue(Math.Abs(center.X - 0.5) < 0.0001 && Math.Abs(center.Y - 0.525) < 0.0001, "Bilinear midpoint must match shader math");
+    AssertTrue(Math.Abs(ScreenWarpModel.EdgeBlendAlpha(0.0, 0.2, 2.2)) < 0.0001, "Edge blend at edge must be 0");
+    AssertTrue(Math.Abs(ScreenWarpModel.EdgeBlendAlpha(0.2, 0.2, 2.2) - 1.0) < 0.0001, "Edge blend past width must be 1");
+    AssertTrue(ScreenWarpModel.EdgeBlendAlpha(0.15, 0.2, 2.2) > ScreenWarpModel.EdgeBlendAlpha(0.05, 0.2, 2.2),
+        "Cosine-gamma edge blend ramp must be strictly monotonic");
+
+    // Corner magnetic snap, quad pan snap, scale, and LED crop clamping
+    var (snappedCorner, cornerGuides) = ScreenGeometryMath.MoveCorner(WarpCorner.TopLeft, ScreenWarpModel.Identity, new Point2D(0.008, 0.007), snapEnabled: true);
+    AssertTrue(Math.Abs(snappedCorner.TlX) < 0.0001 && Math.Abs(snappedCorner.TlY) < 0.0001 && cornerGuides.Count == 2,
+        "Corner near origin must snap magnetically to (0,0) with 2 guides");
+
+    var centered80 = GeometryPreset.Centered80.Apply(ScreenWarpModel.Identity);
+    var offsetQuad = centered80 with { TlX = centered80.TlX + 0.06, TrX = centered80.TrX + 0.06, BrX = centered80.BrX + 0.06, BlX = centered80.BlX + 0.06 };
+    var (pannedQuad, _) = ScreenGeometryMath.PanQuad(offsetQuad, new Size2D(-0.055, 0.004), snapEnabled: true);
+    AssertTrue(Math.Abs(pannedQuad.Centroid.X - 0.5) < 0.0001 && Math.Abs(pannedQuad.Centroid.Y - 0.5) < 0.0001,
+        "Panning quad near center must snap centroid to (0.5, 0.5)");
+
+    var scaled = ScreenGeometryMath.Scaled(ScreenWarpModel.Identity, 0.80);
+    AssertTrue(Math.Abs(scaled.AverageScale - 0.80) < 0.002, "Uniform scale must preserve target ratio");
+
+    var leftHalf = LedCropPreset.LeftHalf.Apply(ScreenWarpModel.Identity);
+    var (slidCrop, _) = ScreenGeometryMath.AdjustLedCrop(leftHalf, new Size2D(0.495, 0.2), snapEnabled: true);
+    AssertTrue(Math.Abs(slidCrop.LedCropX - 0.5) < 0.0001 && Math.Abs(slidCrop.LedCropW - 0.5) < 0.0001,
+        "LED crop pan must snap and clamp cleanly inside [0, 1]");
+
+    // Display arrangement fit, snap, and non-overlapping flush contact resolution
+    var primary = new DisplayLayoutRect(1, new Rect2D(0, 0, 1920, 1080), true);
+    var (_, ghost) = DisplayArrangementMath.FitTransform([primary], new Size2D(640, 212));
+    AssertTrue(ghost is Rect2D gr && gr.Left > primary.Frame.Right, "Single-display fit must reserve a ghost projector slot to the right");
+
+    var ext = new DisplayLayoutRect(2, new Rect2D(1920, 0, 2560, 1440), false);
+    var (snapOrigin, dispGuides) = DisplayArrangementMath.SnapDisplayOrigin(2, new Point2D(1955, 22), [primary, ext]);
+    AssertTrue(Math.Abs(snapOrigin.X - 1920) < 0.5 && Math.Abs(snapOrigin.Y) < 0.5 && dispGuides.Count == 2,
+        "External display drag near flush-right/top must snap magnetically");
+
+    var resolved = DisplayArrangementMath.ResolveContactOrigin(2, new Point2D(1100, 80), [primary, ext]);
+    var resolvedRect = new Rect2D(resolved.X, resolved.Y, ext.Frame.Width, ext.Frame.Height).InsetBy(1, 1);
+    AssertTrue(!resolvedRect.Intersects(primary.Frame) && Math.Abs(resolved.X - primary.Frame.Right) < 0.5,
+        "Overlapping display release must resolve to clean flush non-overlapping contact");
+
+    Console.WriteLine("[C# screens] Interactive screen positioning math, warp round-trip & display arrangement tests passed");
+}
+
 Console.WriteLine("All Prezent v1.4 (ABI v11 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");
