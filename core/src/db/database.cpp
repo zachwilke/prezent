@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -666,6 +667,25 @@ bool Database::open(const std::string& path) {
         if (instance_lock_ == -1) {
             open_error_code_ = lock_code;
             return false;
+        }
+        // Refuse non-SQLite files BEFORE sqlite3_open_v2 so SQLite 3.54.1+ cannot delete or alter
+        // any adjacent -wal/-shm sidecar evidence prior to prezent_quarantine_database().
+        const auto db_fs_path = utf8_path(path);
+        std::error_code sz_ec;
+        if (std::filesystem::is_regular_file(db_fs_path, sz_ec) && !sz_ec) {
+            const auto sz = std::filesystem::file_size(db_fs_path, sz_ec);
+            if (!sz_ec && sz > 0) {
+                std::ifstream probe(db_fs_path, std::ios::binary);
+                if (probe.is_open()) {
+                    static constexpr char kSqliteMagic[16] = "SQLite format 3";
+                    char hdr[16]{};
+                    probe.read(hdr, sizeof(hdr));
+                    if (probe.gcount() < 16 || std::memcmp(hdr, kSqliteMagic, 16) != 0) {
+                        return fail_open(PREZENT_CREATE_ERR_CORRUPT,
+                                         "cannot use '" + path_ + "' as a Prezent library: file is not a database");
+                    }
+                }
+            }
         }
     }
     const int rc = sqlite3_open_v2(

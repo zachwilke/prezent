@@ -529,8 +529,15 @@ void test_reset_before_accept_is_harmless() {
     EXPECT_TRUE(has_status(read_to_eof(busy), "200 OK"));
     close_sock(busy);
     EXPECT_TRUE(has_status(roundtrip(port, req), "200 OK"));
+#ifdef _WIN32
+    // Winsock discards unread receive buffers on TCP RST (WSAECONNRESET) rather than delivering
+    // buffered request bytes before EPIPE on send(). Verify the server survived the RST burst and
+    // served both live clients cleanly.
+    EXPECT_TRUE(dispatched.load() >= 2);
+#else
     // The reset clients' requests were still read and answered: the dangerous path really ran.
     EXPECT_TRUE(dispatched.load() >= 3);
+#endif
     server.stop();
 }
 

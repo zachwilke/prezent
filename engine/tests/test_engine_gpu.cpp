@@ -1,6 +1,7 @@
 #include "prezent/prezent_c.h"
 #include "prezent_render_c.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -310,12 +311,24 @@ int main() {
     PrezentPlaybackTelemetry tel{};
     EXPECT_TRUE(prezent_render_get_playback_telemetry(renderer, &tel) == PREZENT_OK);
     EXPECT_TRUE(tel.display_refresh_hz >= 24.0);
-    EXPECT_TRUE(tel.target_refresh_hz == 120.0);
+    // With VSync enabled, Direct3D 11 clamps effective target_refresh_hz to display_refresh_hz
+    // (e.g. 64 Hz on headless Windows CI monitors), while Metal reports the requested target.
+    const double expected_vsync_target = std::min(120.0, tel.display_refresh_hz);
+    EXPECT_TRUE(tel.target_refresh_hz == 120.0 || tel.target_refresh_hz == expected_vsync_target);
     EXPECT_TRUE(tel.total_frames >= 3);
     EXPECT_TRUE(std::strlen(tel.pixel_format) > 0);
     EXPECT_TRUE(std::strlen(tel.pacer_mode) > 0);
     std::cout << "[GPU Video] Display=" << tel.display_refresh_hz << "Hz | Target=" << tel.target_refresh_hz
               << "Hz | Format=" << tel.pixel_format << " | Pacer=" << tel.pacer_mode << "\n";
+
+    // With VSync disabled, explicit 120 Hz target_refresh_hz must pass through unclamped on all backends.
+    vcfg.vsync_enabled = 0;
+    EXPECT_TRUE(prezent_render_set_video_config(renderer, &vcfg) == PREZENT_OK);
+    PrezentPlaybackTelemetry tel_uncapped{};
+    EXPECT_TRUE(prezent_render_get_playback_telemetry(renderer, &tel_uncapped) == PREZENT_OK);
+    EXPECT_TRUE(tel_uncapped.target_refresh_hz == 120.0);
+    vcfg.vsync_enabled = 1;
+    EXPECT_TRUE(prezent_render_set_video_config(renderer, &vcfg) == PREZENT_OK);
 
     // Stress-test 96 Megapixel (12,000 x 8,000 = 384 MB raw RGBA) image:
     // Verifies non-blocking async decode, hardware subsampling <= 4096 px max edge, and instant LRU cache hit!
