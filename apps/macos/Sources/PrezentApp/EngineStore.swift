@@ -2537,6 +2537,7 @@ public final class EngineStore: ObservableObject {
         let count = prezent_get_schedule_item_count(core)
         var list: [ScheduleItemModel] = []
         list.reserveCapacity(Int(count))
+        var seenCount: [String: Int] = [:]
         for i in 0..<count {
             var idBuf = [CChar](repeating: 0, count: 64)
             var titleBuf = [CChar](repeating: 0, count: 256)
@@ -2545,8 +2546,10 @@ public final class EngineStore: ObservableObject {
                 core, i, &idBuf, idBuf.count, &titleBuf, titleBuf.count, &kindBuf, kindBuf.count
             ) == PREZENT_OK {
                 let itemId = String(cString: idBuf)
+                let occ = seenCount[itemId, default: 0]
+                seenCount[itemId] = occ + 1
                 list.append(ScheduleItemModel(
-                    id: "\(i)_\(itemId)",
+                    id: "\(itemId)#\(occ)",
                     index: Int(i),
                     itemId: itemId,
                     title: String(cString: titleBuf),

@@ -165,17 +165,58 @@ public final class PrezentDragCoordinator: ObservableObject {
     }
 }
 
-/// DropDelegate attached to each Schedule/Playlist row for pixel-accurate top/bottom insertion lines.
-public struct ScheduleRowDropDelegate: DropDelegate {
-    public let rowIndex: Int
+/// Single container-level DropDelegate for the entire Schedule/Playlist list.
+/// Eliminates all row-seam dropExited flicker and vertical layout feedback loops:
+/// rows stay at fixed y = topPadding + index * rowHeight while the insertion bar renders as a zero-shift overlay!
+public struct ScheduleListDropDelegate: DropDelegate {
     public let rowHeight: CGFloat
+    public let topPadding: CGFloat
     public let store: EngineStore
     public let coordinator: PrezentDragCoordinator
+
+    private let boundaryHysteresis: CGFloat = 4.0
 
     @MainActor
-    private func insertionSlot(for info: DropInfo) -> Int {
-        // Upper half drops BEFORE this row; lower half drops AFTER this row.
-        return info.location.y < (rowHeight * 0.5) ? rowIndex : (rowIndex + 1)
+    private func computeSlot(for info: DropInfo, applyHysteresis: Bool) -> Int {
+        let count = store.scheduleItems.count
+        guard count > 0 else { return 0 }
+
+        let y = info.location.y - topPadding
+        if applyHysteresis, let current = coordinator.hoveredScheduleSlot, current >= 0, current <= count {
+            let lowerKeep = (CGFloat(current) - 0.5) * rowHeight - boundaryHysteresis
+            let upperKeep = (CGFloat(current) + 0.5) * rowHeight + boundaryHysteresis
+            if y >= lowerKeep && y <= upperKeep {
+                return current
+            }
+        }
+        let raw = Int(floor((y + rowHeight * 0.5) / rowHeight))
+        return max(0, min(raw, count))
+    }
+
+    @MainActor
+    private func updateVisualSlot(for info: DropInfo) {
+        // Clear any stale internal payload if an external Finder file is being dragged in
+        if info.hasItemsConforming(to: [.fileURL]), coordinator.activePayload != nil {
+            coordinator.activePayload = nil
+        }
+
+        let slot = computeSlot(for: info, applyHysteresis: true)
+        var visualSlot: Int? = slot
+        if case let .scheduleRow(fromIndex, _) = coordinator.activePayload {
+            if PrezentDragCoordinator.targetReorderIndex(
+                from: fromIndex,
+                insertionSlot: slot,
+                count: store.scheduleItems.count
+            ) == nil {
+                visualSlot = nil
+            }
+        }
+        if coordinator.hoveredScheduleSlot != visualSlot {
+            coordinator.hoveredScheduleSlot = visualSlot
+        }
+        if !coordinator.isScheduleContainerHovered {
+            coordinator.isScheduleContainerHovered = true
+        }
     }
 
     public func validateDrop(info: DropInfo) -> Bool {
@@ -183,18 +224,11 @@ public struct ScheduleRowDropDelegate: DropDelegate {
     }
 
     public func dropEntered(info: DropInfo) {
-        let slot = insertionSlot(for: info)
-        if coordinator.hoveredScheduleSlot != slot {
-            coordinator.hoveredScheduleSlot = slot
-        }
-        coordinator.isScheduleContainerHovered = true
+        updateVisualSlot(for: info)
     }
 
     public func dropUpdated(info: DropInfo) -> DropProposal? {
-        let slot = insertionSlot(for: info)
-        if coordinator.hoveredScheduleSlot != slot {
-            coordinator.hoveredScheduleSlot = slot
-        }
+        updateVisualSlot(for: info)
         if case .scheduleRow = coordinator.activePayload {
             return DropProposal(operation: .move)
         }
@@ -202,56 +236,15 @@ public struct ScheduleRowDropDelegate: DropDelegate {
     }
 
     public func dropExited(info: DropInfo) {
-        let topSlot = rowIndex
-        let bottomSlot = rowIndex + 1
-        if coordinator.hoveredScheduleSlot == topSlot || coordinator.hoveredScheduleSlot == bottomSlot {
-            coordinator.hoveredScheduleSlot = nil
-        }
-    }
-
-    public func performDrop(info: DropInfo) -> Bool {
-        let slot = insertionSlot(for: info)
-        let active = coordinator.activePayload
-        coordinator.endDrag()
-
-        PrezentDragCoordinator.extractDroppedPayloads(from: info, activeInternal: active) { payloads, fileUrls in
-            store.handleScheduleDrop(payloads: payloads, fileUrls: fileUrls, insertAt: slot)
-        }
-        return true
-    }
-}
-
-/// DropDelegate for the empty space below the last Schedule row (always drops cleanly at end of list).
-public struct ScheduleEndDropDelegate: DropDelegate {
-    public let store: EngineStore
-    public let coordinator: PrezentDragCoordinator
-
-    public func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: PrezentDragCoordinator.acceptedDropTypes)
-    }
-
-    public func dropEntered(info: DropInfo) {
-        coordinator.hoveredScheduleSlot = store.scheduleItems.count
-        coordinator.isScheduleContainerHovered = true
-    }
-
-    public func dropUpdated(info: DropInfo) -> DropProposal? {
-        coordinator.hoveredScheduleSlot = store.scheduleItems.count
-        if case .scheduleRow = coordinator.activePayload {
-            return DropProposal(operation: .move)
-        }
-        return DropProposal(operation: .copy)
-    }
-
-    public func dropExited(info: DropInfo) {
-        if coordinator.hoveredScheduleSlot == store.scheduleItems.count {
-            coordinator.hoveredScheduleSlot = nil
-        }
+        coordinator.hoveredScheduleSlot = nil
         coordinator.isScheduleContainerHovered = false
     }
 
     public func performDrop(info: DropInfo) -> Bool {
-        let slot = store.scheduleItems.count
+        if info.hasItemsConforming(to: [.fileURL]), coordinator.activePayload != nil {
+            coordinator.activePayload = nil
+        }
+        let slot = computeSlot(for: info, applyHysteresis: false)
         let active = coordinator.activePayload
         coordinator.endDrag()
 

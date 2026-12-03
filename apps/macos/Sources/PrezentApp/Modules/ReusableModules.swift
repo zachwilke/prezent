@@ -234,6 +234,7 @@ public struct SchedulePlaylistPanel: View {
     @ObservedObject private var dragCoordinator = PrezentDragCoordinator.shared
     @State private var hoveredRowIndex: Int?
     private let rowHeight: CGFloat = 34
+    private let listTopPadding: CGFloat = 4
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -252,61 +253,54 @@ public struct SchedulePlaylistPanel: View {
 
             Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(store.scheduleItems) { item in
-                        VStack(spacing: 0) {
-                            if dragCoordinator.hoveredScheduleSlot == item.index {
-                                ScheduleDropInsertionBar()
-                                    .padding(.vertical, 2)
-                            }
-
+            GeometryReader { geo in
+                ScrollView {
+                    // Fixed-geometry VStack + single container DropDelegate + overlay insertion bar:
+                    // rows NEVER shift vertically during drag, completely eliminating jumpiness & seam flicker!
+                    VStack(spacing: 0) {
+                        ForEach(store.scheduleItems) { item in
                             scheduleRow(item)
                                 .frame(height: rowHeight)
                                 .onDrag {
                                     dragCoordinator.beginDrag(.scheduleRow(index: item.index, itemId: item.itemId))
                                 }
-                                .onDrop(
-                                    of: PrezentDragCoordinator.acceptedDropTypes,
-                                    delegate: ScheduleRowDropDelegate(
-                                        rowIndex: item.index,
-                                        rowHeight: rowHeight,
-                                        store: store,
-                                        coordinator: dragCoordinator
-                                    )
-                                )
                         }
-                    }
 
-                    if dragCoordinator.hoveredScheduleSlot == store.scheduleItems.count {
-                        ScheduleDropInsertionBar()
-                            .padding(.vertical, 3)
-                    }
-
-                    // Generous trailing drop zone so dropping anywhere below the last item ALWAYS lands cleanly!
-                    VStack(spacing: 4) {
-                        if store.scheduleItems.isEmpty || dragCoordinator.isScheduleContainerHovered {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.down.to.line")
-                                    .font(.system(size: 10))
-                                Text("Drop songs, scriptures, or files here")
-                                    .font(.system(size: 10.5))
-                            }
-                            .foregroundColor(dragCoordinator.hoveredScheduleSlot == store.scheduleItems.count
-                                             ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
-                                             : BrandTokens.Surface.textMuted.swiftUIColor)
-                            .padding(.top, 12)
+                        // Fixed-height trailing drop hint (opacity-only toggle so layout height never shifts!)
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 10))
+                            Text("Drop songs, scriptures, or files here")
+                                .font(.system(size: 10.5))
                         }
-                        Spacer(minLength: 100)
+                        .foregroundColor(dragCoordinator.hoveredScheduleSlot == store.scheduleItems.count
+                                         ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                         : BrandTokens.Surface.textMuted.swiftUIColor)
+                        .padding(.top, 14)
+                        .opacity((store.scheduleItems.isEmpty || dragCoordinator.isScheduleContainerHovered) ? 1.0 : 0.0)
+                        .allowsHitTesting(false)
+
+                        Spacer(minLength: 0)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 110)
+                    .padding(.vertical, listTopPadding)
+                    .frame(maxWidth: .infinity, minHeight: max(geo.size.height, CGFloat(store.scheduleItems.count) * rowHeight + 120), alignment: .top)
                     .contentShape(Rectangle())
+                    .overlay(alignment: .top) {
+                        if let slot = dragCoordinator.hoveredScheduleSlot {
+                            ScheduleDropInsertionBar()
+                                .offset(y: listTopPadding + CGFloat(slot) * rowHeight - 3.5)
+                        }
+                    }
                     .onDrop(
                         of: PrezentDragCoordinator.acceptedDropTypes,
-                        delegate: ScheduleEndDropDelegate(store: store, coordinator: dragCoordinator)
+                        delegate: ScheduleListDropDelegate(
+                            rowHeight: rowHeight,
+                            topPadding: listTopPadding,
+                            store: store,
+                            coordinator: dragCoordinator
+                        )
                     )
                 }
-                .padding(.vertical, 4)
             }
             .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
             .overlay(
@@ -327,7 +321,13 @@ public struct SchedulePlaylistPanel: View {
     private func scheduleRow(_ item: ScheduleItemModel) -> some View {
         let isSelected = item.itemId == store.selectedItemId
         let isLive = item.itemId == store.liveItemId
-        let isHovered = hoveredRowIndex == item.index
+        let isHovered = !dragCoordinator.isScheduleContainerHovered && hoveredRowIndex == item.index
+        let isDraggedSource: Bool = {
+            if case let .scheduleRow(dragIdx, _) = dragCoordinator.activePayload, dragCoordinator.isScheduleContainerHovered {
+                return dragIdx == item.index
+            }
+            return false
+        }()
 
         return HStack(spacing: 7) {
             Image(systemName: "line.3.horizontal")
@@ -370,7 +370,9 @@ public struct SchedulePlaylistPanel: View {
                 .padding(.horizontal, 4)
         )
         .contentShape(Rectangle())
+        .opacity(isDraggedSource ? 0.42 : 1.0)
         .onHover { hovering in
+            guard !dragCoordinator.isScheduleContainerHovered else { return }
             hoveredRowIndex = hovering ? item.index : (hoveredRowIndex == item.index ? nil : hoveredRowIndex)
         }
         .onTapGesture {
