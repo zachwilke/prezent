@@ -262,20 +262,30 @@ std::optional<ParsedEcosystemItem> parse_chordpro(std::string_view text, std::st
     std::string current_label = "Verse 1";
     int verse_num = 1;
     std::vector<std::string> buf_lines;
+    std::vector<std::string> buf_chord_lines;
+    bool has_any_chords = false;
 
     auto flush = [&]() {
         if (buf_lines.empty()) return;
         std::ostringstream oss;
+        std::ostringstream chords_oss;
         for (size_t i = 0; i < buf_lines.size(); ++i) {
-            if (i > 0) oss << "\n";
+            if (i > 0) {
+                oss << "\n";
+                chords_oss << "\n";
+            }
             oss << buf_lines[i];
+            if (i < buf_chord_lines.size()) chords_oss << buf_chord_lines[i];
         }
         db::SlideInput sl;
         sl.group_label = current_label;
         sl.group_color = color_for_label(current_label);
         sl.plain_text = oss.str();
+        if (has_any_chords) sl.chords_text = chords_oss.str();
         item.slides.push_back(std::move(sl));
         buf_lines.clear();
+        buf_chord_lines.clear();
+        has_any_chords = false;
     };
 
     std::istringstream iss{std::string(text)};
@@ -320,7 +330,13 @@ std::optional<ParsedEcosystemItem> parse_chordpro(std::string_view text, std::st
         }
 
         const std::string clean = strip_chordpro_chords(t);
-        if (!clean.empty()) buf_lines.push_back(clean);
+        if (!clean.empty()) {
+            buf_lines.push_back(clean);
+            buf_chord_lines.push_back(t);
+            if (t.find('[') != std::string::npos && t.find(']') != std::string::npos) {
+                has_any_chords = true;
+            }
+        }
     }
     flush();
 

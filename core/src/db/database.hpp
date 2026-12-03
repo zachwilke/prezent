@@ -26,6 +26,12 @@ struct SlideRecord {
     std::string plain_text;
     std::string notes;
     std::string background_media_path;
+    int32_t auto_advance_seconds = 0;
+    std::string secondary_text;
+    std::string chords_text;
+    bool has_transition_override = false;
+    uint8_t transition_kind = PREZENT_TRANSITION_DISSOLVE;
+    uint32_t transition_duration_ms = 350;
 };
 
 struct SlideInput {
@@ -34,6 +40,20 @@ struct SlideInput {
     std::string plain_text;
     std::string notes;
     std::string background_media_path;
+    int32_t auto_advance_seconds = 0;
+    std::string secondary_text;
+    std::string chords_text;
+    bool has_transition_override = false;
+    uint8_t transition_kind = PREZENT_TRANSITION_DISSOLVE;
+    uint32_t transition_duration_ms = 350;
+
+    SlideInput() = default;
+    SlideInput(std::string lbl, std::string col, std::string txt, std::string n = "", std::string media = "")
+        : group_label(std::move(lbl)),
+          group_color(std::move(col)),
+          plain_text(std::move(txt)),
+          notes(std::move(n)),
+          background_media_path(std::move(media)) {}
 };
 
 struct LibraryItemRecord {
@@ -52,6 +72,26 @@ struct ScheduleEntry {
     std::string item_id;
     std::string entry_kind;
     std::string display_title;
+    int32_t sort_order = 0;
+    std::string arrangement_id;
+};
+
+struct ItemMetadataRecord {
+    std::string item_id;
+    std::string kind;
+    std::string title;
+    std::string author;
+    std::string copyright;
+    std::string ccli_number;
+    std::string default_theme_id;
+};
+
+struct SongArrangementRecord {
+    std::string id;
+    std::string item_id;
+    std::string name;
+    std::vector<std::string> group_sequence;
+    bool is_default = false;
     int32_t sort_order = 0;
 };
 
@@ -111,12 +151,31 @@ struct ThemeRecord {
     std::string id;
     std::string name;
     PrezentThemeLayoutStyle layout_style = PREZENT_THEME_FULLSCREEN;
+    PrezentTextAlign text_align = PREZENT_TEXT_ALIGN_CENTER;
+    PrezentVerticalAlign vertical_align = PREZENT_VALIGN_MIDDLE;
+    int32_t font_weight = 700;
     float font_size_ratio = 0.062f;
+    float line_spacing_ratio = 1.28f;
+    float box_x = 0.09f;
+    float box_y = 0.12f;
+    float box_w = 0.82f;
+    float box_h = 0.76f;
+    float outline_width = 0.0f;
+    float shadow_offset_x = 3.0f;
+    float shadow_offset_y = 4.0f;
+    std::string font_family = "System Sans";
     std::string text_color = "#F8FAFC";
+    std::string outline_color = "#000000";
+    std::string shadow_color = "#000000B8";
     std::string scrim_color = "#00000000";
+    std::string background_color = "#0B0D12";
+    std::string background_media_path;
     bool transparent_bg = false;
     bool draw_shadow = true;
+    bool uppercase = false;
     std::string source_origin = "prezent";
+    float secondary_font_size_ratio = 0.044f;
+    std::string secondary_text_color = "#67E8F9";
 };
 
 struct ScreenRecord {
@@ -171,6 +230,27 @@ struct StageLayoutRecord {
     bool show_stage_message = true;
     bool is_active = false;
     std::string source_origin = "prezent";
+    std::string layout_json;
+};
+
+struct WatchFolderRecord {
+    std::string id;
+    std::string folder_path;
+    std::string label;
+    std::string default_tag = "Motion";
+    bool enabled = true;
+    int32_t item_count = 0;
+};
+
+struct MediaAssetRecord {
+    std::string id;
+    std::string file_path;
+    std::string folder_id;
+    std::string title;
+    std::string media_kind = "video";
+    std::string tag = "Motion";
+    int64_t file_size_bytes = 0;
+    int64_t mtime_sec = 0;
 };
 
 struct MacroActionRecord {
@@ -232,6 +312,10 @@ public:
         const std::string& ccli_number,
         const std::string& source_origin,
         const std::vector<SlideInput>& slides) = 0;
+    virtual std::optional<std::string> find_item_id_by_ccli(const std::string& ccli_number) const {
+        (void)ccli_number;
+        return std::nullopt;
+    }
     virtual bool add_item_to_schedule(const std::string& schedule_id, const std::string& item_id, int32_t insert_index) = 0;
     virtual bool upsert_theme(const ThemeRecord& theme) = 0;
     virtual std::optional<std::string> upsert_prop(const PropRecord& prop) = 0;
@@ -274,7 +358,7 @@ public:
     Database& operator=(const Database&) = delete;
 
     // Newest PRAGMA user_version this build understands; open() refuses anything newer.
-    static constexpr int32_t kSchemaVersion = 3;
+    static constexpr int32_t kSchemaVersion = 5;
 
     bool open(const std::string& path);
     void close();
@@ -344,9 +428,86 @@ public:
     // Library / Songs / Slides CRUD
     std::vector<LibraryItemRecord> search_library_items(std::string_view query, int32_t max_results) const;
     std::optional<LibraryItemRecord> get_library_item(const std::string& item_id) const;
+    std::optional<ItemMetadataRecord> get_item_metadata(const std::string& item_id) const;
     std::vector<SlideRecord> list_item_slides(const std::string& item_id) const;
     std::optional<std::string> get_item_title(const std::string& item_id) const;
     bool update_slide_text(const std::string& item_id, int32_t slide_index, std::string_view new_text);
+    bool update_slide_details(
+        const std::string& item_id,
+        int32_t slide_index,
+        std::string_view plain_text,
+        std::string_view group_label,
+        std::string_view group_color,
+        std::string_view notes);
+    bool insert_slide(const std::string& item_id, int32_t insert_index, const SlideInput& slide);
+    bool delete_slide(const std::string& item_id, int32_t slide_index);
+    bool set_slide_auto_advance(const std::string& item_id, int32_t slide_index, int32_t seconds);
+    bool update_slide_bilingual_and_chords(
+        const std::string& item_id,
+        int32_t slide_index,
+        std::string_view secondary_text,
+        std::string_view chords_text);
+    bool set_slide_transition(
+        const std::string& item_id,
+        int32_t slide_index,
+        bool has_override,
+        PrezentTransitionKind kind,
+        uint32_t duration_ms);
+    bool replace_item_slides(const std::string& item_id, const std::vector<SlideInput>& slides);
+    bool replace_schedule_entries(const std::string& schedule_id, const std::vector<ScheduleEntry>& entries);
+    bool upsert_item_for_sync(
+        const std::string& item_id,
+        const std::string& library_name,
+        const std::string& kind,
+        const std::string& title,
+        const std::string& author,
+        const std::string& copyright,
+        const std::string& ccli_number,
+        const std::string& updated_at,
+        const std::vector<SlideInput>& slides);
+    struct SyncItemRow {
+        std::string item_id;
+        std::string library_name;
+        std::string kind;
+        std::string title;
+        std::string author;
+        std::string copyright;
+        std::string ccli_number;
+        std::string updated_at;
+        std::vector<SlideRecord> slides;
+    };
+    std::vector<SyncItemRow> list_items_modified_since(std::string_view since_iso) const;
+
+    // Tier 3.2: Media Watch Folders & Smart Media Library
+    std::vector<WatchFolderRecord> list_watch_folders() const;
+    std::optional<std::string> add_watch_folder(
+        const std::string& folder_path,
+        const std::string& label,
+        const std::string& default_tag);
+    bool remove_watch_folder(const std::string& folder_id);
+    bool upsert_media_asset(const MediaAssetRecord& asset);
+    bool prune_missing_folder_assets(const std::string& folder_id, const std::vector<std::string>& active_paths);
+    std::vector<MediaAssetRecord> list_media_assets(
+        std::string_view tag_filter,
+        std::string_view query,
+        int32_t max_assets) const;
+    bool set_media_asset_tag(const std::string& asset_id, std::string_view tag);
+
+    // ABI v13: Item/Schedule Theme Assignment & Non-Destructive Song Arrangements
+    bool set_item_default_theme(const std::string& item_id, const std::string& theme_id);
+    bool set_schedule_items_theme(const std::string& schedule_id, const std::string& theme_id);
+    bool delete_theme(const std::string& theme_id);
+    std::optional<std::string> upsert_theme_returning_id(const ThemeRecord& theme);
+
+    std::vector<SongArrangementRecord> list_item_arrangements(const std::string& item_id) const;
+    std::optional<SongArrangementRecord> get_arrangement(const std::string& arrangement_id) const;
+    std::optional<std::string> upsert_item_arrangement(const SongArrangementRecord& arr);
+    bool delete_item_arrangement(const std::string& arrangement_id);
+    bool set_schedule_item_arrangement(
+        const std::string& schedule_id,
+        const std::string& item_id,
+        const std::string& arrangement_id);
+    std::string get_schedule_item_arrangement(const std::string& schedule_id, const std::string& item_id) const;
 
     std::optional<std::string> import_song_item(
         const std::string& library_name,
@@ -445,6 +606,7 @@ public:
     bool upsert_theme(const ThemeRecord& theme) override;
 
     std::vector<ScreenRecord> list_screens() const;
+    bool set_screen_display_index(const std::string& screen_id, int32_t display_index);
     std::vector<LookRecord> list_looks() const;
     bool set_active_look(const std::string& look_id);
     std::optional<LookScreenRuleRecord> get_look_rule(const std::string& look_id, const std::string& screen_id) const;
@@ -470,6 +632,8 @@ public:
     bool list_slide_media_paths(std::vector<std::string>& out) const;
 
     std::vector<AudioBusRecord> list_audio_buses() const;
+    bool update_audio_bus(const std::string& bus_id, int32_t channel_start, int32_t channel_count, float gain_db, bool muted);
+    std::optional<std::string> find_item_id_by_ccli(const std::string& ccli_number) const override;
     std::vector<AudioTrackRecord> list_audio_tracks() const;
     std::optional<AudioTrackRecord> get_audio_track(const std::string& track_id) const;
     std::optional<std::string> add_audio_track(const AudioTrackRecord& track);
@@ -495,7 +659,11 @@ private:
     bool init_schema();
     bool apply_schema_v2();
     bool apply_schema_v3();
+    bool apply_schema_v4();
+    bool apply_schema_v5();
     bool ensure_v3_objects();
+    bool ensure_v4_objects();
+    bool ensure_v5_objects();
     bool add_column_if_missing(const char* table, const char* column, const char* declaration);
     bool rebuild_search_indexes();
     bool ensure_essential_rows();

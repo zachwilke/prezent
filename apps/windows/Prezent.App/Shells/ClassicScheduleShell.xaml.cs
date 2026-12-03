@@ -2,6 +2,8 @@ using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Prezent.App.Controls;
 using Prezent.CoreInterop;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
@@ -10,7 +12,14 @@ namespace Prezent.App.Shells;
 
 public sealed partial class ClassicScheduleShell : UserControl
 {
+    private const uint MonitorPreviewW = 480;
+    private const uint MonitorPreviewH = 270;
     private readonly EngineViewModel _vm;
+    private readonly MediaTransportBarControl _mediaTransportBar;
+    private readonly WriteableBitmap _previewMonitorBitmap = new((int)MonitorPreviewW, (int)MonitorPreviewH);
+    private readonly WriteableBitmap _liveMonitorBitmap = new((int)MonitorPreviewW, (int)MonitorPreviewH);
+    private string _lastPreviewRenderKey = "";
+    private string _lastLiveRenderKey = "";
     private int _draggedScheduleIndex = -1;
     private readonly SolidColorBrush _dropHighlightBrush = new(ColorHelper.FromArgb(255, 34, 211, 238));
     public bool AdvanceScheduleAfterGoLive { get; set; }
@@ -21,11 +30,18 @@ public sealed partial class ClassicScheduleShell : UserControl
     public Action? OpenScheduleRequested { get; set; }
     public Action? ImportScheduleRequested { get; set; }
     public Action? ClearScheduleRequested { get; set; }
+    public Action<SlideDto>? QuickEditSlideRequested { get; set; }
+    public Action<string, SongArrangementDto?>? EditArrangementRequested { get; set; }
+    public Action? PickForegroundVideoRequested { get; set; }
 
     public ClassicScheduleShell(EngineViewModel vm)
     {
         _vm = vm;   // before InitializeComponent: handlers wired in XAML can fire while it runs
         InitializeComponent();
+        _mediaTransportBar = new MediaTransportBarControl(_vm);
+        MediaTransportHost.Content = _mediaTransportBar;
+        PreviewMonitorImage.Source = _previewMonitorBitmap;
+        LiveMonitorImage.Source = _liveMonitorBitmap;
         ScheduleView.ItemsSource = _vm.ScheduleItems;
         PreviewSlidesList.ItemsSource = _vm.SelectedSlides;
         LiveSlidesList.ItemsSource = _vm.LiveSlides;
@@ -111,13 +127,84 @@ public sealed partial class ClassicScheduleShell : UserControl
 
     private void UpdateMonitors()
     {
-        PreviewMonitorText.Text = string.IsNullOrEmpty(_vm.PreviewSlideText) ? "Select an item in Schedule to preview" : _vm.PreviewSlideText;
-        if (_vm.IsBlackout)
-            LiveMonitorText.Text = "[BLACKOUT ACTIVE — Audience Output is Black]";
-        else if (_vm.IsLogoActive)
-            LiveMonitorText.Text = "[LOGO ACTIVE — Showing Logo on Audience Output]";
+        var prevKey = $"{_vm.SelectedItemId}|{_vm.PreviewSlideText}|{_vm.SelectedItemThemeId}";
+        bool prevRendered = false;
+        if (!string.IsNullOrEmpty(_vm.PreviewSlideText))
+        {
+            if (prevKey != _lastPreviewRenderKey)
+            {
+                var rgba = _vm.RenderScreenPreviewRgba("screen_main", isPreviewDeck: true, MonitorPreviewW, MonitorPreviewH);
+                if (RgbaBitmapHelper.UploadRgba(_previewMonitorBitmap, rgba, (int)MonitorPreviewW, (int)MonitorPreviewH))
+                {
+                    _lastPreviewRenderKey = prevKey;
+                    prevRendered = true;
+                }
+            }
+            else if (!string.IsNullOrEmpty(_lastPreviewRenderKey))
+            {
+                prevRendered = true;
+            }
+        }
         else
-            LiveMonitorText.Text = string.IsNullOrEmpty(_vm.LiveSlideText) ? "(No slide text is live)" : _vm.LiveSlideText;
+        {
+            _lastPreviewRenderKey = "";
+        }
+
+        PreviewMonitorImage.Visibility = prevRendered ? Visibility.Visible : Visibility.Collapsed;
+        PreviewMonitorText.Visibility = prevRendered ? Visibility.Collapsed : Visibility.Visible;
+        if (!prevRendered)
+            PreviewMonitorText.Text = string.IsNullOrEmpty(_vm.PreviewSlideText) ? "Select an item in Schedule to preview" : _vm.PreviewSlideText;
+
+        var liveKey = $"{_vm.LiveItemId}|{_vm.LiveSlideIndex}|{_vm.LiveSlideText}|{_vm.IsBlackout}|{_vm.IsLogoActive}|{_vm.ActiveMediaPath}|{_vm.SelectedItemThemeId}";
+        bool liveRendered = false;
+        if (!_vm.IsBlackout && !_vm.IsLogoActive)
+        {
+            if (liveKey != _lastLiveRenderKey)
+            {
+                var rgba = _vm.RenderScreenPreviewRgba("screen_main", isPreviewDeck: false, MonitorPreviewW, MonitorPreviewH);
+                if (RgbaBitmapHelper.UploadRgba(_liveMonitorBitmap, rgba, (int)MonitorPreviewW, (int)MonitorPreviewH))
+                {
+                    _lastLiveRenderKey = liveKey;
+                    liveRendered = true;
+                }
+            }
+            else if (!string.IsNullOrEmpty(_lastLiveRenderKey))
+            {
+                liveRendered = true;
+            }
+        }
+        else
+        {
+            _lastLiveRenderKey = "";
+        }
+
+        if (liveRendered)
+        {
+            LiveMonitorImage.Visibility = Visibility.Visible;
+            LiveMonitorText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            LiveMonitorImage.Visibility = Visibility.Collapsed;
+            LiveMonitorText.Visibility = Visibility.Visible;
+            if (_vm.IsBlackout)
+                LiveMonitorText.Text = "[BLACKOUT ACTIVE — Audience Output is Black]";
+            else if (_vm.IsLogoActive)
+                LiveMonitorText.Text = "[LOGO ACTIVE — Showing Logo on Audience Output]";
+            else
+                LiveMonitorText.Text = string.IsNullOrEmpty(_vm.LiveSlideText) ? "(No slide text is live)" : _vm.LiveSlideText;
+        }
+
+        if (_vm.LiveAutoAdvanceSeconds > 0)
+        {
+            AutoAdvanceBadge.Text = $"AUTO-NEXT {_vm.LiveAutoAdvanceSeconds}s";
+            AutoAdvanceBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            AutoAdvanceBadge.Text = "";
+            AutoAdvanceBadge.Visibility = Visibility.Collapsed;
+        }
 
         if (!string.IsNullOrEmpty(_vm.CurrentScheduleFilePath))
         {
@@ -137,6 +224,47 @@ public sealed partial class ClassicScheduleShell : UserControl
     private void OnOpenScheduleClick(object sender, RoutedEventArgs e) => OpenScheduleRequested?.Invoke();
     private void OnImportScheduleClick(object sender, RoutedEventArgs e) => ImportScheduleRequested?.Invoke();
     private void OnClearScheduleClick(object sender, RoutedEventArgs e) => ClearScheduleRequested?.Invoke();
+
+    private void OnEditArrangementClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_vm.SelectedItemId)) return;
+        var active = _vm.SelectedItemArrangements.FirstOrDefault(a => a.Id == _vm.ActiveArrangementId);
+        EditArrangementRequested?.Invoke(_vm.SelectedItemId, active);
+    }
+
+    private void OnQuickEditPreviewClick(object sender, RoutedEventArgs e)
+    {
+        if (PreviewSlidesList.SelectedItem is SlideDto sel)
+        {
+            QuickEditSlideRequested?.Invoke(sel);
+        }
+        else if (_vm.SelectedSlides.Count > 0)
+        {
+            QuickEditSlideRequested?.Invoke(_vm.SelectedSlides[0]);
+        }
+    }
+
+    private void OnSlideContextFireLive(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is SlideDto sl) _vm.FireSlideLive(sl.ItemId, sl.Index);
+    }
+
+    private void OnSlideContextQuickEdit(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is SlideDto sl) QuickEditSlideRequested?.Invoke(sl);
+    }
+
+    private void OnSlideContextInsertAfter(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is SlideDto sl)
+            _vm.InsertSlide(sl.ItemId, sl.ResolvedMasterIndex + 1, sl.GroupLabel, sl.GroupColorHex, "", "");
+    }
+
+    private void OnSlideContextDelete(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is SlideDto sl)
+            _vm.DeleteSlide(sl.ItemId, sl.ResolvedMasterIndex);
+    }
 
     private void OnScheduleSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -399,6 +527,7 @@ public sealed partial class ClassicScheduleShell : UserControl
     }
 
     private void OnClearSlide(object sender, RoutedEventArgs e) => _vm.ClearLayers(PrezentLayerFlags.Slide);
+    private void OnPickForegroundVideo(object sender, RoutedEventArgs e) => PickForegroundVideoRequested?.Invoke();
     // Toggle what the core says is on screen: MIDI, macros and the web remote change blackout / logo too.
     private void OnToggleBlackout(object sender, RoutedEventArgs e) => _vm.SetBlackout(!_vm.IsBlackout);
     private void OnToggleLogo(object sender, RoutedEventArgs e) => _vm.SetLogo(!_vm.IsLogoActive);

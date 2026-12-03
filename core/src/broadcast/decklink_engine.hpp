@@ -53,6 +53,8 @@ struct AtemSwitcherConfig {
     bool dsk2_on_air = false;
     uint64_t commands_sent = 0;
     std::string last_status = "Idle";
+    bool connected = false;
+    uint16_t session_id = 0;
 };
 
 // Production Blackmagic Design DeckLink / UltraStudio / ATEM Integration Engine
@@ -93,13 +95,20 @@ public:
     bool submit_rgba_frame(const uint8_t* rgba, uint32_t width, uint32_t height);
     uint64_t frames_submitted() const;
 
-    // Blackmagic ATEM Switcher Control (Port 9910 UDP commands: Cut, Auto, Program, Preview, DSK1, DSK2)
+    // Blackmagic ATEM Switcher Control (Port 9910 UDP 3-way handshake + Cut, Auto, Program, Preview, DSK1, DSK2)
     AtemSwitcherConfig atem_config() const;
     bool set_atem_config(const AtemSwitcherConfig& cfg);
+    bool connect_atem();
+    void disconnect_atem();
     bool send_atem_command(const std::string& command_kind, int32_t param = 0);
 
 private:
     void enumerate_devices_locked();
+    void close_atem_socket_locked();
+    bool handshake_atem_locked();
+    void drain_atem_replies_locked(int timeout_ms);
+    void release_decklink_output_locked();
+    void sync_decklink_output_locked();
 
     mutable std::mutex mu_;
     void* dll_handle_ = nullptr;
@@ -111,6 +120,12 @@ private:
     std::vector<DeckLinkDeviceInfo> devices_;
     DeckLinkOutputConfig config_{};
     AtemSwitcherConfig atem_{};
+    intptr_t atem_sock_ = -1;
+    uint16_t atem_local_pkt_id_ = 1;
+    void* active_dl_device_ = nullptr;
+    void* active_dl_output_ = nullptr;
+    void* active_dl_keyer_ = nullptr;
+    bool dl_video_enabled_ = false;
     std::vector<uint8_t> fill_scratch_;
     std::vector<uint8_t> key_scratch_;
     uint64_t frames_submitted_ = 0;

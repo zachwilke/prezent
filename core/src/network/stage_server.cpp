@@ -90,60 +90,210 @@ constexpr const char* kStageHtml = R"HTML(<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Prezent Stage Display</title>
 <style>
-  :root { --bg:#080a0f; --panel:#121620; --border:#252c3d; --cyan:#22d3ee; --amber:#f59e0b; --live:#ef4444; --text:#f8fafc; --muted:#94a3b8; }
+  :root { --bg:#080a0f; --panel:#121620; --elev:#1a2130; --border:#252c3d; --cyan:#22d3ee; --amber:#f59e0b; --live:#ef4444; --text:#f8fafc; --muted:#94a3b8; }
   * { box-sizing:border-box; margin:0; padding:0; }
-  body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif; height:100vh; display:grid; grid-template-rows:64px 1fr 110px; gap:12px; padding:14px; }
-  header { display:flex; align-items:center; justify-content:space-between; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:0 18px; }
-  .brand { font-weight:700; letter-spacing:-0.02em; color:var(--cyan); font-size:18px; }
-  .metrics { display:flex; gap:28px; font-variant-numeric:tabular-nums; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
-  .timer { font-size:32px; font-weight:700; color:var(--amber); }
+  body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif; min-height:100vh; display:grid; grid-template-rows:auto 1fr auto; gap:12px; padding:14px; }
+  header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px 18px; }
+  .brand { font-weight:700; letter-spacing:-0.02em; color:var(--cyan); font-size:17px; }
+  .band-bar { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .band-btn { background:var(--elev); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:6px 11px; font-size:13px; font-weight:600; cursor:pointer; }
+  .band-btn.active { background:var(--cyan); color:#07131a; border-color:var(--cyan); }
+  .band-pill { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:13px; color:var(--amber); padding:0 6px; font-weight:700; }
+  .metrics { display:flex; gap:24px; font-variant-numeric:tabular-nums; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; align-items:center; }
+  .timer { font-size:30px; font-weight:700; color:var(--amber); }
   .timer.overrun { color:var(--live); }
-  .clock { font-size:28px; color:var(--text); opacity:0.9; }
+  .clock { font-size:26px; color:var(--text); opacity:0.9; }
   main { display:grid; grid-template-columns:1.35fr 1fr; gap:12px; min-height:0; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:20px; display:flex; flex-direction:column; overflow:hidden; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:20px; display:flex; flex-direction:column; overflow:auto; position:relative; }
   .card.current { border-color:var(--live); border-width:2px; }
-  .label { font-size:12px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--muted); margin-bottom:14px; }
-  .slide { font-size:clamp(26px,3.6vw,54px); font-weight:600; line-height:1.28; white-space:pre-wrap; flex:1; display:flex; align-items:center; }
-  .next-slide { font-size:clamp(20px,2.4vw,36px); color:#cbd5e1; line-height:1.35; white-space:pre-wrap; }
+  .label { font-size:12px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--muted); margin-bottom:12px; }
+  .slide { font-size:clamp(24px,3.4vw,50px); font-weight:600; line-height:1.32; white-space:pre-wrap; flex:1; display:flex; flex-direction:column; justify-content:center; gap:10px; }
+  .secondary { font-size:clamp(18px,2.2vw,34px); color:#67e8f9; font-weight:500; line-height:1.3; white-space:pre-wrap; }
+  .next-slide { font-size:clamp(18px,2.2vw,34px); color:#cbd5e1; line-height:1.38; white-space:pre-wrap; }
+  .chord-line { display:flex; flex-wrap:wrap; align-items:flex-end; margin-bottom:0.35em; line-height:1.25; }
+  .chord-seg { display:inline-flex; flex-direction:column; align-items:flex-start; margin-right:0.08em; }
+  .chord-badge { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:0.62em; font-weight:800; color:var(--cyan); letter-spacing:0.01em; min-height:1.15em; padding-right:6px; }
+  .chord-lyric { white-space:pre; }
+  .prog-track { height:5px; width:100%; background:#1f2937; border-radius:4px; overflow:hidden; margin-top:12px; }
+  .prog-fill { height:100%; width:0%; background:var(--cyan); transition:width 200ms ease; }
   footer { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  @media (max-width:760px) { footer { grid-template-columns:1fr; } }
   .note-box { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px 16px; }
   .alert-box { background:#1f1612; border:1px solid var(--amber); border-radius:10px; padding:12px 16px; }
   .msg { font-size:20px; font-weight:600; color:var(--amber); margin-top:4px; }
-  #offline { display:none; position:fixed; top:0; left:0; right:0; z-index:10; background:var(--live); color:#fff; font-size:22px; font-weight:700; letter-spacing:0.04em; text-align:center; padding:12px; }
+  #offline { display:none; position:fixed; top:0; left:0; right:0; z-index:10; background:var(--live); color:#fff; font-size:20px; font-weight:700; letter-spacing:0.04em; text-align:center; padding:10px; }
 </style>
 </head>
 <body>
   <div id="offline"></div>
   <header>
-    <div class="brand">PREZENT • STAGE DISPLAY</div>
+    <div class="brand" id="brandTitle">PREZENT • STAGE DISPLAY</div>
+    <div class="band-bar">
+      <button id="chordsToggle" class="band-btn" type="button">Chords</button>
+      <button id="trDown" class="band-btn" type="button" title="Transpose down 1 semitone">−</button>
+      <span id="trLabel" class="band-pill">Orig</span>
+      <button id="trUp" class="band-btn" type="button" title="Transpose up 1 semitone">+</button>
+      <button id="nashToggle" class="band-btn" type="button" title="Nashville Number System (1-4-5)">1-4-5</button>
+    </div>
     <div class="metrics">
       <div id="timer" class="timer">00:00</div>
       <div id="clock" class="clock">--:--</div>
     </div>
   </header>
   <main>
-    <section class="card current">
+    <section id="curCard" class="card current">
       <div id="curLabel" class="label">CURRENT SLIDE</div>
       <div id="curSlide" class="slide">Waiting for live slide...</div>
+      <div id="progTrack" class="prog-track"><div id="progFill" class="prog-fill"></div></div>
     </section>
-    <section class="card">
+    <section id="nextCard" class="card">
       <div id="nextLabel" class="label">NEXT SLIDE</div>
       <div id="nextSlide" class="next-slide">—</div>
     </section>
   </main>
   <footer>
-    <div class="note-box">
+    <div id="noteBox" class="note-box">
       <div class="label" style="margin-bottom:4px;">SLIDE NOTES / CHORDS</div>
-      <div id="notes" style="font-size:16px;color:#e2e8f0;">—</div>
+      <div id="notes" style="font-size:16px;color:#e2e8f0;white-space:pre-wrap;">—</div>
     </div>
-    <div class="alert-box">
+    <div id="msgBox" class="alert-box">
       <div class="label" style="margin-bottom:4px;color:var(--amber);">STAGE MESSAGE</div>
       <div id="stageMsg" class="msg">—</div>
     </div>
   </footer>
 <script>
-// A dead server or dropped Wi-Fi must be obvious: stale lyrics look exactly like live ones.
-// Use performance.now() so NTP / wall-clock jumps never falsely trigger or suppress the alert.
+const params = new URLSearchParams(location.search);
+let showChords = params.get('mode') === 'chords' || localStorage.getItem('pzt_stage_chords') === '1';
+let transposeSemi = Math.max(-6, Math.min(6, parseInt(localStorage.getItem('pzt_stage_transpose') || '0', 10) || 0));
+let nashville = localStorage.getItem('pzt_stage_nashville') === '1';
+
+const NOTES_SHARP = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const NOTES_FLAT  = ['C','Db','D','Eb','E','F','Gb','G','Ab','A','Bb','B'];
+const NASH = ['1','b2','2','b3','3','4','#4','5','b6','6','b7','7'];
+function parseNote(s) {
+  if (!s) return null;
+  const map = {C:0,D:2,E:4,F:5,G:7,A:9,B:11};
+  const b = map[s[0]];
+  if (b === undefined) return null;
+  let len = 1, val = b;
+  if (s[1] === '#') { val = (val + 1) % 12; len = 2; }
+  else if (s[1] === 'b') { val = (val + 11) % 12; len = 2; }
+  return { val, len };
+}
+function mod12(n) { return ((n % 12) + 12) % 12; }
+function xformChord(tok, semi, nash, keyRoot) {
+  const parts = tok.split('/');
+  const main = parseNote(parts[0]);
+  if (!main) return tok;
+  const qual = parts[0].slice(main.len);
+  const targetKey = mod12(keyRoot + semi);
+  const useFlat = [5,10,3,8,1].includes(targetKey);
+  const nr = mod12(main.val + semi);
+  let out = nash ? NASH[mod12(nr - targetKey)] + qual : (useFlat ? NOTES_FLAT[nr] : NOTES_SHARP[nr]) + qual;
+  if (parts.length === 2) {
+    const bass = parseNote(parts[1]);
+    if (bass) {
+      const nb = mod12(bass.val + semi);
+      out += '/' + (nash ? NASH[mod12(nb - targetKey)] : (useFlat ? NOTES_FLAT[nb] : NOTES_SHARP[nb]));
+    }
+  }
+  return out;
+}
+function renderChordText(container, chordpro, fallbackPlain, secondaryText, songKey) {
+  container.textContent = '';
+  const krObj = parseNote(songKey || 'C');
+  const keyRoot = krObj ? krObj.val : 0;
+  if (showChords && chordpro && chordpro.includes('[')) {
+    const lines = chordpro.split('\n');
+    for (const line of lines) {
+      const lineDiv = document.createElement('div');
+      lineDiv.className = 'chord-line';
+      const re = /\[([^\]]+)\]/g;
+      let last = 0, m;
+      const tokens = [];
+      while ((m = re.exec(line)) !== null) {
+        if (m.index > last) tokens.push({ chord: '', text: line.slice(last, m.index) });
+        tokens.push({ chord: xformChord(m[1], transposeSemi, nashville, keyRoot), text: '' });
+        last = re.lastIndex;
+      }
+      if (last < line.length) tokens.push({ chord: '', text: line.slice(last) });
+      // Attach trailing lyric chunk to preceding chord
+      const merged = [];
+      for (const tk of tokens) {
+        if (tk.chord) merged.push({ chord: tk.chord, text: '' });
+        else if (merged.length > 0 && merged[merged.length - 1].text === '') merged[merged.length - 1].text = tk.text;
+        else merged.push({ chord: '', text: tk.text });
+      }
+      for (const seg of merged) {
+        const s = document.createElement('span');
+        s.className = 'chord-seg';
+        const b = document.createElement('span');
+        b.className = 'chord-badge';
+        b.textContent = seg.chord || ' ';
+        const l = document.createElement('span');
+        l.className = 'chord-lyric';
+        l.textContent = seg.text || ' ';
+        s.appendChild(b); s.appendChild(l);
+        lineDiv.appendChild(s);
+      }
+      container.appendChild(lineDiv);
+    }
+  } else {
+    const mainDiv = document.createElement('div');
+    mainDiv.textContent = fallbackPlain || '(Clear)';
+    container.appendChild(mainDiv);
+  }
+  if (secondaryText) {
+    const secDiv = document.createElement('div');
+    secDiv.className = 'secondary';
+    secDiv.textContent = secondaryText;
+    container.appendChild(secDiv);
+  }
+}
+function syncBandButtons(songKey) {
+  document.getElementById('chordsToggle').className = 'band-btn' + (showChords ? ' active' : '');
+  document.getElementById('nashToggle').className = 'band-btn' + (nashville ? ' active' : '');
+  const krObj = parseNote(songKey || 'C');
+  const keyStr = krObj ? NOTES_SHARP[mod12(krObj.val + transposeSemi)] : '';
+  document.getElementById('trLabel').textContent = nashville ? 'Nashville' : (transposeSemi === 0 ? (keyStr ? 'Key ' + keyStr : 'Orig') : (transposeSemi > 0 ? '+' + transposeSemi : '' + transposeSemi) + (keyStr ? ' (' + keyStr + ')' : ''));
+}
+let latestState = null;
+function renderFromState() {
+  if (!latestState) return;
+  const s = latestState;
+  syncBandButtons(s.song_key);
+  document.getElementById('curLabel').textContent = 'CURRENT' + (s.current_group ? ' • ' + s.current_group : '');
+  renderChordText(document.getElementById('curSlide'), s.current_chords, s.current_slide || '(Clear)', s.current_secondary || '', s.song_key);
+  document.getElementById('nextLabel').textContent = 'NEXT' + (s.next_group ? ' • ' + s.next_group : '');
+  renderChordText(document.getElementById('nextSlide'), s.next_chords, s.next_slide || '—', '', s.song_key);
+  document.getElementById('notes').textContent = s.notes || '—';
+  document.getElementById('stageMsg').textContent = s.stage_message || '—';
+  document.getElementById('clock').textContent = s.clock || '--:--';
+  const tEl = document.getElementById('timer');
+  tEl.textContent = s.timer || '00:00';
+  tEl.className = s.timer_overrun ? 'timer overrun' : 'timer';
+  const prog = Math.max(0, Math.min(1, Number(s.slide_progress) || 0));
+  document.getElementById('progFill').style.width = Math.round(prog * 100) + '%';
+  if (Array.isArray(s.layout_widgets) && s.layout_widgets.length > 0) {
+    const vis = {};
+    for (const w of s.layout_widgets) vis[w.id] = !!w.visible;
+    const setVis = (id, key) => { const el = document.getElementById(id); if (el && key in vis) el.style.display = vis[key] ? '' : 'none'; };
+    setVis('curCard', 'current_slide');
+    setVis('nextCard', 'next_slide');
+    setVis('clock', 'clock');
+    setVis('timer', 'timer');
+    setVis('noteBox', 'notes');
+    setVis('msgBox', 'stage_message');
+    setVis('progTrack', 'progress_bar');
+  }
+}
+document.getElementById('chordsToggle').onclick = () => { showChords = !showChords; localStorage.setItem('pzt_stage_chords', showChords ? '1' : '0'); renderFromState(); };
+document.getElementById('nashToggle').onclick = () => { nashville = !nashville; localStorage.setItem('pzt_stage_nashville', nashville ? '1' : '0'); if (nashville) { showChords = true; localStorage.setItem('pzt_stage_chords', '1'); } renderFromState(); };
+document.getElementById('trDown').onclick = () => { transposeSemi = Math.max(-6, transposeSemi - 1); localStorage.setItem('pzt_stage_transpose', String(transposeSemi)); renderFromState(); };
+document.getElementById('trUp').onclick = () => { transposeSemi = Math.min(6, transposeSemi + 1); localStorage.setItem('pzt_stage_transpose', String(transposeSemi)); renderFromState(); };
+syncBandButtons('C');
+
 let lastOk = performance.now();
 async function poll() {
   const ctl = new AbortController();
@@ -151,17 +301,8 @@ async function poll() {
   try {
     const r = await fetch('/api/stage/state', { cache: 'no-store', signal: ctl.signal });
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    const s = await r.json();
-    document.getElementById('curLabel').textContent = 'CURRENT' + (s.current_group ? ' • ' + s.current_group : '');
-    document.getElementById('curSlide').textContent = s.current_slide || '(Clear)';
-    document.getElementById('nextLabel').textContent = 'NEXT' + (s.next_group ? ' • ' + s.next_group : '');
-    document.getElementById('nextSlide').textContent = s.next_slide || '—';
-    document.getElementById('notes').textContent = s.notes || '—';
-    document.getElementById('stageMsg').textContent = s.stage_message || '—';
-    document.getElementById('clock').textContent = s.clock || '--:--';
-    const tEl = document.getElementById('timer');
-    tEl.textContent = s.timer || '00:00';
-    tEl.className = s.timer_overrun ? 'timer overrun' : 'timer';
+    latestState = await r.json();
+    renderFromState();
     lastOk = performance.now();
   } catch (e) {}
   clearTimeout(timer);
@@ -170,6 +311,80 @@ async function poll() {
   off.textContent = 'CONNECTION LOST • NOT LIVE • LAST UPDATE ' + stale + 's AGO';
   off.style.display = stale >= 2 ? 'block' : 'none';
   setTimeout(poll, 250);
+}
+poll();
+</script>
+</body>
+</html>
+)HTML";
+
+constexpr const char* kCaptionsHtml = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Prezent Live Captions</title>
+<style>
+  :root { --bg:#05070b; --card:#101520; --border:#252f42; --text:#ffffff; --muted:#94a3b8; --accent:#22d3ee; }
+  body.light { --bg:#ffffff; --card:#f8fafc; --border:#cbd5e1; --text:#0f172a; --muted:#475569; --accent:#0284c7; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif; min-height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:12px 16px; background:var(--card); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:5; }
+  .title { font-weight:700; font-size:15px; color:var(--accent); letter-spacing:0.04em; text-transform:uppercase; }
+  .ctrls { display:flex; gap:8px; }
+  button { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 12px; font-size:14px; font-weight:700; cursor:pointer; }
+  main { flex:1; padding:20px 18px 40px; max-width:860px; width:100%; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+  .status { font-size:13px; color:var(--muted); }
+  .line { font-size:var(--cap-size, 28px); line-height:1.45; letter-spacing:0.015em; font-weight:600; opacity:0.78; }
+  .line.latest { opacity:1; color:var(--text); border-left:4px solid var(--accent); padding-left:14px; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="title">Live Captions</div>
+    <div class="ctrls">
+      <button id="smaller" type="button">A−</button>
+      <button id="larger" type="button">A+</button>
+      <button id="contrast" type="button">Contrast</button>
+    </div>
+  </header>
+  <main>
+    <div id="status" class="status">Connecting to sanctuary captions…</div>
+    <div id="feed"></div>
+  </main>
+<script>
+let fontSize = parseInt(localStorage.getItem('pzt_cap_size') || '28', 10) || 28;
+let lightMode = localStorage.getItem('pzt_cap_light') === '1';
+function applyPrefs() {
+  document.documentElement.style.setProperty('--cap-size', fontSize + 'px');
+  document.body.className = lightMode ? 'light' : '';
+}
+document.getElementById('smaller').onclick = () => { fontSize = Math.max(18, fontSize - 4); localStorage.setItem('pzt_cap_size', String(fontSize)); applyPrefs(); };
+document.getElementById('larger').onclick = () => { fontSize = Math.min(56, fontSize + 4); localStorage.setItem('pzt_cap_size', String(fontSize)); applyPrefs(); };
+document.getElementById('contrast').onclick = () => { lightMode = !lightMode; localStorage.setItem('pzt_cap_light', lightMode ? '1' : '0'); applyPrefs(); };
+applyPrefs();
+async function poll() {
+  try {
+    const r = await fetch('/api/captions/state', { cache: 'no-store' });
+    if (r.ok) {
+      const s = await r.json();
+      const feed = document.getElementById('feed');
+      const status = document.getElementById('status');
+      status.textContent = s.enabled ? 'Live captions active' : 'Live captions are currently paused';
+      feed.textContent = '';
+      const lines = (Array.isArray(s.history) && s.history.length > 0) ? s.history : (s.text ? [s.text] : []);
+      lines.forEach((txt, i) => {
+        const div = document.createElement('div');
+        div.className = 'line' + (i === lines.length - 1 ? ' latest' : '');
+        div.textContent = txt;
+        feed.appendChild(div);
+      });
+      window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+    }
+  } catch (e) {
+    document.getElementById('status').textContent = 'Reconnecting to sanctuary Wi-Fi…';
+  }
+  setTimeout(poll, 300);
 }
 poll();
 </script>
@@ -475,6 +690,23 @@ constexpr const char* kRemoteHtml = R"HTML(<!DOCTYPE html>
           <div id="nextStrip" class="next-strip" style="display:none;">
             <span class="next-tag">Next</span>
             <span id="nextBody" class="next-body"></span>
+          </div>
+        </div>
+
+        <div id="mediaCard" class="panel-box" style="display:none;margin-bottom:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+              <span id="mediaKindChip" class="state-chip">VIDEO</span>
+              <span id="mediaName" class="live-title">Active Video</span>
+            </div>
+            <span id="mediaTime" class="live-counter num">00:00 / 00:00</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1.25fr 1fr 1fr 1fr 1fr;gap:6px;">
+            <button id="btnMediaPlay" class="btn sm primary" onclick="act('/v1/media/toggle')">Pause</button>
+            <button class="btn sm" onclick="act('/v1/media/restart')">0:00</button>
+            <button class="btn sm" onclick="act('/v1/media/seek?delta=-10')">-10s</button>
+            <button class="btn sm" onclick="act('/v1/media/seek?delta=10')">+10s</button>
+            <button id="btnMediaMute" class="btn sm" onclick="act('/v1/media/mute/toggle')">Audio</button>
           </div>
         </div>
 
@@ -791,6 +1023,33 @@ function renderState(s) {
   }
 
   // Output toggles & dock Blackout state
+  const media = s.media || {};
+  const mediaCard = document.getElementById('mediaCard');
+  if (media.has_media && media.is_video) {
+    mediaCard.style.display = 'block';
+    const kindChip = document.getElementById('mediaKindChip');
+    kindChip.textContent = media.is_foreground ? 'FG VIDEO' : 'BG LOOP';
+    kindChip.className = media.is_foreground ? 'state-chip logo' : 'state-chip';
+    const rawPath = media.media_path || '';
+    const fname = rawPath.split(/[\\/]/).pop() || 'Video';
+    document.getElementById('mediaName').textContent = fname;
+    const fmtSec = sec => {
+      const n = Math.max(0, Math.floor(sec || 0));
+      const m = Math.floor(n / 60);
+      const r = n % 60;
+      return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+    };
+    document.getElementById('mediaTime').textContent = fmtSec(media.position_sec) + ' / ' + fmtSec(media.duration_sec);
+    const playBtn = document.getElementById('btnMediaPlay');
+    playBtn.textContent = media.is_playing ? 'Pause' : 'Play';
+    playBtn.className = media.is_playing ? 'btn sm primary' : 'btn sm amber';
+    const muteBtn = document.getElementById('btnMediaMute');
+    muteBtn.textContent = media.is_muted ? 'Muted' : 'Audio';
+    muteBtn.className = media.is_muted ? 'btn sm active-amber' : 'btn sm';
+  } else {
+    mediaCard.style.display = 'none';
+  }
+
   const btnB = document.getElementById('btnBlackout');
   const dockB = document.getElementById('dockBlackout');
   btnB.className = live.is_blackout ? 'btn active-amber' : 'btn';
@@ -1228,6 +1487,7 @@ std::string StageServer::json_escape(std::string_view s) {
 
 const char* StageServer::stage_html() { return kStageHtml; }
 const char* StageServer::remote_html() { return kRemoteHtml; }
+const char* StageServer::captions_html() { return kCaptionsHtml; }
 
 StageServer::~StageServer() {
     stop();

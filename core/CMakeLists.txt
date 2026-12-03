@@ -25,6 +25,8 @@ set(PREZENT_CORE_SOURCES
     src/io/midi_engine.cpp
     src/broadcast/ndi_dynamic.cpp
     src/broadcast/decklink_engine.cpp
+    src/audio/worship_pad_synth.cpp
+    src/music/chord_transposer.cpp
     src/db/database.cpp
     src/show/show_engine.cpp
     src/show/http_api.cpp

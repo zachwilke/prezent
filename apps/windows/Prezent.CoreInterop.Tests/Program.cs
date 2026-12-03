@@ -9,7 +9,7 @@ static void AssertTrue(bool condition, string message)
     }
 }
 
-AssertTrue(PrezentNative.AbiVersion() == EngineViewModel.ExpectedAbiVersion && EngineViewModel.ExpectedAbiVersion == 12, "ABI version must equal 12");
+AssertTrue(PrezentNative.AbiVersion() == EngineViewModel.ExpectedAbiVersion && EngineViewModel.ExpectedAbiVersion == 16, "ABI version must equal 16");
 AssertTrue(PrezentNative.VersionString().StartsWith("1.3.0"), "Version string must start with 1.3.0");
 
 var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
@@ -283,12 +283,12 @@ using (var gpuVm = new EngineViewModel(":memory:", enableGpuRenderer: true))
         AssertTrue(gpuVm.AudienceOutputDisplayId == 0, "A closed output is on no display");
 
         // Capability bits come from the renderer, and whatever it lacks must be refused with a notice
-        // instead of setting state that nothing acts on. No renderer implements RTMP; the Direct3D one
-        // has no audio playback or recording either.
+        // instead of setting state that nothing acts on. Both Metal (macOS) and D3D11 + WASAPI + MF (Windows)
+        // implement audio playback and hardware MP4 program recording; RTMP remains unimplemented.
         Console.WriteLine($"[C# GPU] capabilities: audio={gpuVm.IsAudioPlaybackSupported} recording={gpuVm.IsProgramRecordingSupported} rtmp={gpuVm.IsRtmpStreamSupported} camera={gpuVm.IsLiveCameraSupported}");
         AssertTrue(!gpuVm.IsRtmpStreamSupported, "No renderer implements RTMP streaming yet");
-        AssertTrue(gpuVm.IsAudioPlaybackSupported == !OperatingSystem.IsWindows() && gpuVm.IsProgramRecordingSupported == !OperatingSystem.IsWindows(),
-            "Audio playback and program recording exist in the Metal renderer only");
+        AssertTrue(gpuVm.IsAudioPlaybackSupported && gpuVm.IsProgramRecordingSupported,
+            "Audio playback and program recording must be supported on both Metal and D3D11/WASAPI/MF");
         AssertTrue(!gpuVm.SetRtmpStream(true, "rtmp://live.example.org/app/stream") && gpuVm.Notice == EngineViewModel.RtmpUnsupportedNotice,
             $"RTMP must be refused with a notice, got '{gpuVm.Notice}'");
         AssertTrue(gpuVm.GetProductionStatus().IsStreamingRtmp == 0, "A refused stream must not be marked as running");
@@ -1025,4 +1025,337 @@ finally
     Console.WriteLine("[C# firewall] Windows Defender Firewall rule parser & official netsh fix builder tests passed");
 }
 
-Console.WriteLine("All Prezent v1.4 (ABI v12 + Full Backups + Schedule Files + Wi-Fi Phone Remote QR + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");
+// Phase A (ABI v13): Visual Theme Designer, Legal Copyright Overlay, Song Arrangements & Quick Inline Slide Edit
+{
+    AssertTrue(vm.ThemeConfigs.Count >= 3, "At least 3 built-in themes must load");
+    AssertTrue(vm.AvailableFonts.Contains("System Sans"), "System Sans must be available");
+
+    var customTheme = new ThemeConfigDto
+    {
+        Name = "C# Gold Outline",
+        LayoutStyle = PrezentThemeLayoutStyle.Fullscreen,
+        TextAlign = PrezentTextAlign.Left,
+        VerticalAlign = PrezentVerticalAlign.Top,
+        FontWeight = 700,
+        FontSizeRatio = 0.068f,
+        LineSpacingRatio = 1.30f,
+        BoxX = 0.08f,
+        BoxY = 0.14f,
+        BoxW = 0.80f,
+        BoxH = 0.70f,
+        OutlineWidth = 3.0f,
+        ShadowOffsetX = 3.0f,
+        ShadowOffsetY = 4.0f,
+        DrawShadow = true,
+        Uppercase = true,
+        FontFamily = "System Sans",
+        TextColor = "#FACC15",
+        OutlineColor = "#000000",
+        ScrimColor = "#0B0D1288",
+        BackgroundColor = "#101828"
+    };
+    var savedThemeId = vm.SaveThemeConfig(customTheme);
+    AssertTrue(!string.IsNullOrEmpty(savedThemeId), "Saving custom theme via ABI v13 must succeed");
+    AssertTrue(vm.ApplyThemeToItem("item_amazing_grace", savedThemeId!), "Applying custom theme to song must succeed");
+    vm.FireSlideLive("item_amazing_grace", 0);
+
+    var styledSnap = vm.GetSnapshotForScreen("screen_main");
+    AssertTrue(styledSnap.GetThemeId() == savedThemeId && styledSnap.GetThemeTextColor() == "#FACC15" && styledSnap.ThemeUppercase == 1,
+        $"Snapshot must carry resolved custom theme fields, got id={styledSnap.GetThemeId()} color={styledSnap.GetThemeTextColor()}");
+
+    var previewRgba = vm.RenderThemePreviewRgba(customTheme, "Amazing grace", "\"Amazing Grace\" — John Newton", 320, 180);
+    AssertTrue(previewRgba is not null && previewRgba.Length == 320 * 180 * 4, "Theme preview RGBA buffer must match 320x180x4");
+
+    // Legal Copyright Overlay Config
+    AssertTrue(vm.SetCopyrightConfig(new CopyrightConfigDto(
+        PrezentCopyrightDisplayMode.FirstSlide, 0.022f, true, true, true, true, "9876543")),
+        "Setting copyright overlay config must succeed");
+    var ccRead = vm.GetCopyrightConfig();
+    AssertTrue(ccRead.Mode == PrezentCopyrightDisplayMode.FirstSlide && ccRead.CcliLicenseNumber == "9876543",
+        "Reading copyright overlay config must round-trip");
+    var cSnap0 = vm.GetSnapshotForScreen("screen_main");
+    AssertTrue(cSnap0.GetCopyrightOverlayText().Contains("CCLI License #9876543") && cSnap0.GetCopyrightOverlayText().Contains("22025"),
+        $"Slide 0 must carry CCLI copyright overlay, got: {cSnap0.GetCopyrightOverlayText()}");
+    vm.FireSlideLive("item_amazing_grace", 1);
+    AssertTrue(string.IsNullOrEmpty(vm.GetSnapshotForScreen("screen_main").GetCopyrightOverlayText()),
+        "Slide 1 must not show copyright overlay under FirstSlide mode");
+
+    // Non-Destructive Song Arrangements & Live Shared-Chorus Edit
+    var arrSongId = vm.CreateSong("Arrangement Probe", "Prezent Band",
+        "Verse 1\nFirst verse line\n\nChorus\nOriginal chorus line\n\nVerse 2\nSecond verse line\n");
+    AssertTrue(!string.IsNullOrEmpty(arrSongId), "Creating arrangement test song must succeed");
+    vm.AddItemToSchedule(arrSongId!);
+    vm.SelectScheduleItem(arrSongId!);
+    var savedArrId = vm.SaveItemArrangement(arrSongId!, "", "Sunday Flow", ["Verse 1", "Chorus", "Verse 2", "Chorus"], setAsDefault: true);
+    AssertTrue(!string.IsNullOrEmpty(savedArrId), "Saving song arrangement must succeed");
+    AssertTrue(vm.SelectedSlides.Count == 4 && vm.SelectedSlides[3].ResolvedMasterIndex == 1,
+        $"Arranged song must have 4 effective slides with slide 3 pointing to master 1, got count={vm.SelectedSlides.Count}");
+
+    vm.FireSlideLive(arrSongId!, 3);
+    AssertTrue(vm.UpdateSlideDetails(arrSongId!, 1, "Updated Chorus Live", "Chorus", "#10B981", "Band swells"),
+        "Updating master Chorus slide details must succeed");
+    AssertTrue(vm.LiveSlideText == "Updated Chorus Live" && vm.SelectedSlides[1].Text == "Updated Chorus Live" && vm.SelectedSlides[3].Text == "Updated Chorus Live",
+        "Live output and all repeated Chorus occurrences must update simultaneously");
+
+    AssertTrue(vm.InsertSlide(arrSongId!, 2, "Bridge", "#F59E0B", "New bridge lyrics", "Build drums"), "InsertSlide must succeed");
+    AssertTrue(vm.DeleteSlide(arrSongId!, 2), "DeleteSlide must succeed");
+    AssertTrue(vm.SetActiveItemArrangement(arrSongId!, ""), "Switching back to Master order must succeed");
+    AssertTrue(vm.SelectedSlides.Count == 3, "Master order must restore 3 slides");
+    AssertTrue(vm.DeleteItemArrangement(savedArrId!), "Deleting arrangement must succeed");
+    AssertTrue(vm.DeleteThemeConfig(savedThemeId!), "Deleting custom theme must succeed");
+
+    Console.WriteLine("[C# Phase A] Visual Theme Designer, Legal Copyright Overlay, Song Arrangements & Inline Slide Edit tests passed");
+}
+
+// Phase B (ABI v14): Multi-Output Screen Assignments, Native HDMI Stage Display, Foreground Media Transport & Per-Slide Auto-Advance
+{
+    AssertTrue(EngineViewModel.LogicalOutputDefinitions.Count == 4, "4 simultaneous logical output definitions must exist");
+
+    // 1. Persisted physical monitor assignments for DB screens AND virtual Native Stage Display
+    AssertTrue(vm.AssignScreenToDisplay("screen_main", 1, reopenIfLive: false), "Assigning screen_main display must succeed");
+    AssertTrue(vm.AssignScreenToDisplay("screen_stage", 2, reopenIfLive: false), "Assigning screen_stage display must succeed");
+    vm.LoadScreenDisplayAssignments();
+    AssertTrue(vm.GetScreenDisplayAssignment("screen_main") == 1 && vm.GetScreenDisplayAssignment("screen_stage") == 2,
+        "Screen display assignments must round-trip cleanly");
+
+    // 2. Native HDMI Stage Display deterministic rasterizer
+    vm.FireSlideLive("item_amazing_grace", 0);
+    var stageRgba = vm.RenderStageDisplayBitmap(320, 180);
+    AssertTrue(stageRgba is not null && stageRgba.Length == 320 * 180 * 4 && stageRgba.Any(b => b != 0),
+        "Native HDMI Stage Display RGBA bitmap must render non-empty pixels");
+
+    // 3. Foreground media mode + End Action in snapshot
+    AssertTrue(vm.SetActiveMedia("/tmp/sermon_intro.mp4", isForeground: true, endAction: PrezentMediaEndAction.NextSlide),
+        "Setting foreground video media must succeed");
+    var fgSnap = vm.GetSnapshotForScreen("screen_main");
+    AssertTrue(fgSnap.MediaIsForeground == 1 && fgSnap.MediaEndAction == (byte)PrezentMediaEndAction.NextSlide,
+        $"Snapshot must reflect foreground mode and NextSlide end action, got fg={fgSnap.MediaIsForeground} end={fgSnap.MediaEndAction}");
+
+    // 4. Per-slide Go-to-Next Auto-Advance timer
+    AssertTrue(vm.SetSlideAutoAdvance("item_amazing_grace", 0, 15), "Setting slide auto-advance must succeed");
+    AssertTrue(vm.GetSlideAutoAdvance("item_amazing_grace", 0) == 15, "Reading slide auto-advance must return 15");
+    vm.FireSlideLive("item_amazing_grace", 0);
+    AssertTrue(vm.LiveAutoAdvanceSeconds == 15, $"LiveAutoAdvanceSeconds must be 15, got {vm.LiveAutoAdvanceSeconds}");
+    AssertTrue(vm.SetSlideAutoAdvance("item_amazing_grace", 0, 0), "Clearing slide auto-advance must succeed");
+
+    // 5. LAN/Wi-Fi Remote Media REST endpoints + /v1/state media block
+    var (seekStatus, seekBody) = vm.DispatchHttpRequest("POST", "/v1/media/seek?seconds=22.5");
+    AssertTrue(seekStatus == 200 && seekBody.Contains("\"ok\":true"), $"Remote media seek failed: {seekStatus} {seekBody}");
+    var (stateStatus, stateBody) = vm.DispatchHttpRequest("GET", "/v1/state");
+    AssertTrue(stateStatus == 200 && stateBody.Contains("\"media\":"), "GET /v1/state must include media telemetry block");
+
+    // 6. GPU renderer multi-output NDI routing & media transport controls
+    using (var gpuB = new EngineViewModel(":memory:", enableGpuRenderer: true))
+    {
+        if (gpuB.ActiveGpu is not null)
+        {
+            AssertTrue(gpuB.SetNdiSourceScreen("screen_stage") && gpuB.NdiSourceScreenId == "screen_stage",
+                "Setting NDI broadcast feed to screen_stage must succeed");
+            gpuB.MediaSetVolume(0.75f);
+            gpuB.MediaSetMuted(false);
+            gpuB.MediaSetLoop(false);
+            gpuB.MediaSetTrim(3.0, 20.0);
+            gpuB.MediaSetEndAction(PrezentMediaEndAction.NextSlide);
+            var tr = gpuB.MediaTransport;
+            AssertTrue(MathF.Abs(tr.Volume - 0.75f) < 0.01f && !tr.IsMuted && !tr.IsLooping
+                && Math.Abs(tr.TrimInSec - 3.0) < 0.01 && Math.Abs(tr.TrimOutSec - 20.0) < 0.01
+                && tr.EndAction == PrezentMediaEndAction.NextSlide,
+                $"Media transport state round-trip mismatch: vol={tr.Volume} muted={tr.IsMuted} loop={tr.IsLooping} trim={tr.TrimInSec}-{tr.TrimOutSec} end={tr.EndAction}");
+        }
+    }
+
+    Console.WriteLine("[C# Phase B] Multi-Output Screen Routing, Native HDMI Stage Display, Foreground Media Transport & Auto-Advance tests passed");
+}
+
+// Phase C (ABI v15): Live Screen Preview RGBA, Real ATEM Session State, Multi-Bus Audio & Worship Pads, Live PCO OAuth2 PKCE & Service Intervals
+{
+    // 1. Deterministic Live & Preview screen RGBA rendering
+    vm.FireSlideLive("item_amazing_grace", 0);
+    vm.SelectPreview("item_amazing_grace", 1);
+    var liveRgba = vm.RenderScreenPreviewRgba("screen_main", isPreviewDeck: false, 320, 180);
+    var prevRgba = vm.RenderScreenPreviewRgba("screen_main", isPreviewDeck: true, 320, 180);
+    AssertTrue(liveRgba is not null && liveRgba.Length == 320 * 180 * 4 && liveRgba.Any(b => b != 0),
+        "Live screen preview RGBA bitmap must render non-empty pixels");
+    AssertTrue(prevRgba is not null && prevRgba.Length == 320 * 180 * 4 && prevRgba.Any(b => b != 0),
+        "Preview deck RGBA bitmap must render non-empty pixels");
+    AssertTrue(!liveRgba!.SequenceEqual(prevRgba!),
+        "Live and Preview bitmaps for distinct slides must differ");
+
+    // 2. Multi-bus audio routing, 0..500 ms A/V delay & NDI audio embed
+    AssertTrue(vm.AudioBuses.Count > 0, "Audio buses must be populated");
+    var firstBusId = vm.AudioBuses[0].Id;
+    AssertTrue(vm.UpdateAudioBus(firstBusId, channelStart: 3, channelCount: 2, gainDb: -3.5f, muted: true),
+        "Updating audio bus configuration must succeed");
+    var updatedBus = vm.AudioBuses.First(b => b.Id == firstBusId);
+    AssertTrue(updatedBus.ChannelStart == 3 && updatedBus.ChannelCount == 2 && MathF.Abs(updatedBus.GainDb - (-3.5f)) < 0.01f && updatedBus.Muted,
+        "Updated audio bus must round-trip cleanly");
+
+    AssertTrue(vm.SetAudioOutputDelayMs(140) && vm.AudioOutputDelayMs == 140, "A/V audio output delay must persist");
+    AssertTrue(vm.SetAudioNdiEmbed(true) && vm.AudioNdiEmbed, "NDI audio embedding toggle must persist");
+
+    // 3. Ambient Worship Pad synthesizer & REST API endpoints
+    AssertTrue(WorshipPadDto.AllKeys.Count == 12, "All 12 musical keys must be available for Worship Pads");
+    AssertTrue(vm.StartWorshipPad("Eb", volume: 0.70f, crossfadeMs: 120, busId: firstBusId), "Starting Worship Pad must succeed");
+    AssertTrue(vm.WorshipPad.Active && vm.WorshipPad.KeyName == "Eb" && MathF.Abs(vm.WorshipPad.Volume - 0.70f) < 0.01f,
+        "Worship Pad state must reflect active key and volume");
+    var pcm = vm.RenderWorshipPadPcm(4096, 48000);
+    AssertTrue(pcm is not null && pcm.Length == 4096 * 2 && pcm.Max(MathF.Abs) > 0.05f,
+        "Worship Pad PCM synthesizer must produce audible stereo signal");
+
+    var (padStartCode, padStartBody) = vm.DispatchHttpRequest("POST", "/v1/pad/start?key=G&volume=0.6");
+    AssertTrue(padStartCode == 200 && padStartBody.Contains("\"ok\":true"), $"REST /v1/pad/start failed: {padStartCode} {padStartBody}");
+    var (padStateCode, padStateBody) = vm.DispatchHttpRequest("GET", "/v1/state");
+    AssertTrue(padStateCode == 200 && padStateBody.Contains("\"pad\":"), "GET /v1/state must include pad block");
+    var (padStopCode, padStopBody) = vm.DispatchHttpRequest("POST", "/v1/pad/stop");
+    AssertTrue(padStopCode == 200 && padStopBody.Contains("\"ok\":true"), $"REST /v1/pad/stop failed: {padStopCode} {padStopBody}");
+    vm.RefreshWorshipPadState();
+    AssertTrue(!vm.WorshipPad.Active, "Stopping Worship Pad via REST must deactivate pad");
+
+    // 4. PCO PKCE generator, loopback OAuth listener, JSON:API parsers & CCLI deduplication
+    var pkce = vm.GeneratePcoPkce();
+    AssertTrue(pkce is not null && pkce.Verifier.Length >= 43 && pkce.Challenge.Length == 43 && !string.IsNullOrEmpty(pkce.State),
+        "PCO RFC 7636 PKCE generator must produce valid verifier, S256 challenge, and state");
+    AssertTrue(vm.StartPcoOAuthListener(pkce!.State, out ushort boundPort) && boundPort > 0,
+        "PCO loopback OAuth listener must bind an ephemeral port");
+    AssertTrue(!vm.PollPcoOAuthCode(out _), "PCO OAuth poll must return false before callback arrives");
+    vm.StopPcoOAuthListener();
+
+    var serviceTypes = vm.ParsePcoServiceTypesJson(
+        """{"data":[{"id":"st_1","type":"ServiceType","attributes":{"name":"Sunday Morning"}},{"id":"st_2","type":"ServiceType","attributes":{"name":"Youth Night"}}]}""");
+    AssertTrue(serviceTypes.Count == 2 && serviceTypes[0].Name == "Sunday Morning",
+        "PCO service types JSON:API parser must return 2 service types");
+
+    var plans = vm.ParsePcoPlansJson("st_1",
+        """{"data":[{"id":"pl_1","type":"Plan","attributes":{"title":"Palm Sunday","dates":"March 29","sort_date":"2026-03-29T09:00:00Z"}}]}""");
+    AssertTrue(plans.Count == 1 && plans[0].Title == "Palm Sunday" && plans[0].ServiceTypeId == "st_1",
+        "PCO plans JSON:API parser must return 1 plan");
+
+    // Re-importing the same CCLI # song from PCO must deduplicate rather than duplicate library entries
+    var pcoDedupJson = """{"data":[{"type":"Item","id":"9","attributes":{"title":"Gratitude","item_type":"song"},"relationships":{"song":{"data":{"type":"Song","id":"s1"}},"arrangement":{"data":{"type":"Arrangement","id":"a1"}}}}],"included":[{"type":"Song","id":"s1","attributes":{"title":"Gratitude","author":"Brandon Lake","ccli_number":7158417}},{"type":"Arrangement","id":"a1","attributes":{"lyrics":"So I throw up my hands and praise You again"}}]}""";
+    vm.SearchLibrary("Gratitude");
+    int countBefore = vm.LibraryItems.Count(i => i.CcliNumber == "7158417");
+    var dedupRes = vm.ImportPcoPlanJson(pcoDedupJson);
+    vm.SearchLibrary("Gratitude");
+    int countAfter = vm.LibraryItems.Count(i => i.CcliNumber == "7158417");
+    AssertTrue(dedupRes.Ok == 1 && countBefore == 1 && countAfter == 1,
+        $"PCO CCLI deduplication failed: before={countBefore} after={countAfter}");
+
+    // 5. Automated Service Intervals CRUD
+    var savedIntervalId = vm.SaveServiceInterval(new ServiceIntervalDto(
+        "", "Sunday Pre-Service Countdown", 0, 9, 45, true, "timer_start", "timer_countdown"));
+    AssertTrue(!string.IsNullOrEmpty(savedIntervalId) && vm.ServiceIntervals.Count == 1,
+        "Saving automated service interval must succeed");
+    AssertTrue(vm.ServiceIntervals[0].FormattedTime == "09:45" && vm.ServiceIntervals[0].WeekdayLabel == "Sunday",
+        "Service interval formatting must match 09:45 / Sunday");
+    AssertTrue(vm.DeleteServiceInterval(savedIntervalId!) && vm.ServiceIntervals.Count == 0,
+        "Deleting service interval must succeed");
+
+    // 6. ATEM ABI v15 connection state & disconnect safety
+    var atemCfg = vm.GetAtemConfig();
+    AssertTrue(atemCfg.Connected == 0, "ATEM must not claim connected before handshake");
+    AssertTrue(vm.DisconnectAtem(), "Disconnecting ATEM must succeed safely even when disconnected");
+
+    Console.WriteLine("[C# Phase C] Live Preview RGBA, Multi-Bus Audio & Worship Pads, Live PCO OAuth2 PKCE, CCLI Dedup & Service Intervals tests passed");
+}
+
+// Phase D (ABI v16): Bilingual, Watch Folders, Undo/Redo, Stage Layout Editor, Transitions, LAN Sync, Captions, Chords, Booth Lock & Pre-Flight
+{
+    // 1. Bilingual + ChordPro + Transposer + Nashville Number System
+    AssertTrue(vm.UpdateSlideBilingualAndChords(
+        "item_amazing_grace", 0,
+        "Sublime gracia del Señor",
+        "[G]Amazing [C]grace, how [D]sweet the [G]sound"),
+        "Updating slide bilingual & chords must succeed");
+    vm.SelectScheduleItem("item_amazing_grace");
+    AssertTrue(vm.SelectedSlides.Count > 0 && vm.SelectedSlides[0].SecondaryText == "Sublime gracia del Señor" && vm.SelectedSlides[0].ChordsText.Contains("[G]Amazing"),
+        "Reloaded slides must preserve secondary text and ChordPro chords");
+    vm.FireSlideLive("item_amazing_grace", 0);
+    AssertTrue(vm.LiveSecondaryText == "Sublime gracia del Señor", $"LiveSecondaryText mismatch: {vm.LiveSecondaryText}");
+    AssertTrue(vm.TransposeChordPro("[G]Amazing [C]grace", +2) == "[A]Amazing [D]grace", "Transposing G->A must work");
+    AssertTrue(vm.TransposeChordPro("[G]Amazing [C]grace [D]sweet", 0, nashvilleMode: true, songKey: "G") == "[1]Amazing [4]grace [5]sweet",
+        "Nashville Number System conversion must work");
+
+    // 2. Undo / Redo Command Stack
+    AssertTrue(vm.CanUndo, "Undo stack must be non-empty after slide edit");
+    var undone = vm.PerformUndo();
+    AssertTrue(undone is not null && vm.CanRedo, "PerformUndo must succeed and populate redo stack");
+    var redone = vm.PerformRedo();
+    AssertTrue(redone is not null, "PerformRedo must succeed");
+
+    // 3. Watch Folders & Smart Media Library
+    var wfDir = Path.Combine(Path.GetTempPath(), $"prezent_cs_watch_{Guid.NewGuid():N}");
+    Directory.CreateDirectory(wfDir);
+    try
+    {
+        File.WriteAllBytes(Path.Combine(wfDir, "loop_bg.png"), [0x89, 0x50, 0x4E, 0x47]);
+        var wfId = vm.AddWatchFolder(wfDir, "Sanctuary Media", "Motion");
+        AssertTrue(!string.IsNullOrEmpty(wfId), "Adding watch folder must succeed");
+        AssertTrue(vm.MediaAssets.Count == 1 && vm.MediaAssets[0].Tag == "Motion",
+            $"Watch folder scan must index 1 Motion asset, got {vm.MediaAssets.Count}");
+        AssertTrue(vm.SetMediaAssetTag(vm.MediaAssets[0].Id, "Stills"), "Retagging media asset must succeed");
+        vm.RefreshMediaAssets("Stills");
+        AssertTrue(vm.MediaAssets.Count == 1 && vm.MediaAssets[0].Tag == "Stills", "Tag filter must return retitled asset");
+        AssertTrue(vm.RemoveWatchFolder(wfId!), "Removing watch folder must succeed");
+    }
+    finally
+    {
+        try { Directory.Delete(wfDir, recursive: true); } catch { }
+    }
+
+    // 4. Custom Stage Layout Editor + HDMI Stage Bitmap
+    vm.RefreshStageLayout();
+    AssertTrue(vm.StageLayout.Widgets.Count >= 5, "Stage layout must have default widgets");
+    var editedLayout = vm.StageLayout.Clone();
+    editedLayout.Name = "Worship Band Custom";
+    editedLayout.Widgets[0].FontScale = 1.25f;
+    AssertTrue(vm.SaveStageLayout(editedLayout), "Saving custom stage layout must succeed");
+    AssertTrue(vm.StageLayout.Name == "Worship Band Custom" && MathF.Abs(vm.StageLayout.Widgets[0].FontScale - 1.25f) < 0.01f,
+        "Saved custom stage layout must round-trip cleanly");
+    var stageBmp = vm.RenderStageDisplayBitmap(320, 180);
+    AssertTrue(stageBmp is not null && stageBmp.Any(b => b != 0), "Custom stage layout HDMI bitmap must render");
+    AssertTrue(vm.ResetStageLayoutToDefault(), "Resetting stage layout to default must succeed");
+
+    // 5. Global & Per-Slide Transitions
+    AssertTrue(vm.SetTransitionKind(PrezentTransitionKind.PushUp) && vm.TransitionKind == PrezentTransitionKind.PushUp,
+        "Global transition kind must persist");
+    AssertTrue(vm.SetSlideTransition("item_amazing_grace", 0, true, PrezentTransitionKind.SlideLeft, 380),
+        "Per-slide transition override must persist");
+    var snapTr = vm.GetSnapshotForScreen("screen_main");
+    AssertTrue(snapTr.TransitionKind == (byte)PrezentTransitionKind.SlideLeft && snapTr.TransitionDurationMs == 380,
+        $"Snapshot must reflect per-slide transition override, got kind={snapTr.TransitionKind} dur={snapTr.TransitionDurationMs}");
+
+    // 6. Zero-Config LAN Multi-Machine Sync (Leader -> Follower delta + live state)
+    AssertTrue(vm.SaveSyncConfig(new SyncConfigDto(PrezentSyncRole.Leader, true, true, "", "", "Broadcasting")),
+        "Saving Leader sync config must succeed");
+    var stateJson = vm.ExportLeaderSyncStateJson();
+    var deltaJson = vm.ExportSyncDeltaJson("");
+    AssertTrue(stateJson.Contains("\"live_item_id\"") && deltaJson.Contains("\"items\""),
+        "Leader sync exports must produce valid JSON");
+    using (var follower = new EngineViewModel(":memory:", enableGpuRenderer: false))
+    {
+        var mergeRes = follower.ImportSyncDeltaJson(deltaJson);
+        AssertTrue(mergeRes.Ok && mergeRes.ItemsMerged >= 1, $"Follower delta merge failed: {mergeRes.Message}");
+        AssertTrue(follower.ApplyLeaderSyncStateJson(stateJson), "Follower live cue mirroring must succeed");
+    }
+
+    // 7. Live Captions /captions & Musician Chords URL builders + /api/captions/state
+    AssertTrue(vm.BuildCaptionsUrl("192.168.1.10", 48720) == "http://192.168.1.10:48720/captions", "Captions URL builder mismatch");
+    AssertTrue(vm.BuildMusicianChordsUrl("192.168.1.10", 48720) == "http://192.168.1.10:48720/stage?mode=chords", "Chords URL builder mismatch");
+    vm.SetLiveCaptionsEnabled(true);
+    vm.PushLiveCaption("Welcome to Sunday Worship", isFinal: true);
+    var (capHttp, capJson) = vm.DispatchHttpRequest("GET", "/api/captions/state");
+    AssertTrue(capHttp == 200 && capJson.Contains("Welcome to Sunday Worship"), $"GET /api/captions/state failed: {capHttp} {capJson}");
+
+    // 8. Volunteer Booth Lock (SHA-256 salted PIN)
+    AssertTrue(vm.LockBooth("7391") && vm.IsBoothLocked && vm.BoothLockHasPin, "Locking booth with PIN must succeed");
+    AssertTrue(!vm.UnlockBooth("1111") && vm.IsBoothLocked, "Wrong PIN must not unlock booth");
+    AssertTrue(vm.UnlockBooth("7391") && !vm.IsBoothLocked, "Correct PIN must unlock booth");
+
+    // 9. Sunday Pre-Flight Check
+    var checks = vm.RunPreflightCheck();
+    AssertTrue(checks.Count >= 5, $"Pre-flight check must return at least 5 items, got {checks.Count}");
+
+    Console.WriteLine("[C# Phase D] Bilingual, Watch Folders, Undo/Redo, Stage Layout, Transitions, LAN Sync, Captions, Chords, Booth Lock & Pre-Flight tests passed");
+}
+
+Console.WriteLine("All Prezent v1.6 (ABI v16 + Phase D + Phase C + Phase B + Phase A) C# tests passed!");

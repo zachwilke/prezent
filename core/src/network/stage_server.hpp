@@ -61,6 +61,7 @@ public:
     static std::string json_escape(std::string_view s);
     static const char* stage_html();
     static const char* remote_html();
+    static const char* captions_html();
 
 private:
     struct Connection;

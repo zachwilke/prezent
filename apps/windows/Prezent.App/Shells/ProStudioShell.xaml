@@ -94,17 +94,39 @@
         <!-- Vertical Splitter: Left Rail / Show Canvas -->
         <Border x:Name="LeftSplitter" Grid.Row="0" Grid.Column="1" ToolTipService.ToolTip="Drag to resize · Double-click to reset" />
 
-        <!-- Center: Wide 1-Click Direct-Fire Slide Grid -->
+        <!-- Center: Wide 1-Click Direct-Fire Slide Grid + Song Arrangements & Quick Edit Bar -->
         <Grid Grid.Row="0" Grid.Column="2" Background="{StaticResource BoothPanelBrush}" Padding="12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock Text="SHOW CANVAS (1-CLICK LIVE)" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TallyLiveBrush}" Margin="0,0,0,8" />
-            <GridView x:Name="SlideGrid" Grid.Row="1" IsItemClickEnabled="True" ItemClick="OnSlideClicked">
+            <Grid Grid.Row="0" Margin="0,0,0,6">
+                <TextBlock Text="SHOW CANVAS (1-CLICK LIVE)" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TallyLiveBrush}" VerticalAlignment="Center" />
+                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                    <Button Content="Themes…" Padding="8,3" FontSize="11" Click="OnOpenThemesClick" ToolTipService.ToolTip="Visual Theme &amp; Slide Designer (Ctrl+Shift+T)" />
+                    <Button Content="Quick Edit" Padding="8,3" FontSize="11" Click="OnQuickEditCurrentClick" ToolTipService.ToolTip="Quick Edit selected or live slide (Ctrl+E)" />
+                </StackPanel>
+            </Grid>
+            <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6" Margin="0,0,0,8">
+                <TextBlock Text="Arrangement:" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
+                <ComboBox x:Name="ArrangementCombo" Width="175" SelectionChanged="OnArrangementSelectionChanged" />
+                <Button Content="Arrange…" Padding="8,3" FontSize="11" Click="OnEditArrangementClick" ToolTipService.ToolTip="Create or edit non-destructive song section arrangements" />
+            </StackPanel>
+            <GridView x:Name="SlideGrid" Grid.Row="2" IsItemClickEnabled="True" ItemClick="OnSlideClicked">
                 <GridView.ItemTemplate>
                     <DataTemplate>
                         <Border Width="210" Height="118" Background="{StaticResource BoothCanvasBrush}" BorderBrush="{StaticResource BoothBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10">
+                            <Border.ContextFlyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem Text="Fire Slide Live" Click="OnSlideContextFireLive" />
+                                    <MenuFlyoutItem Text="Quick Edit Slide…" Click="OnSlideContextQuickEdit" />
+                                    <MenuFlyoutSeparator />
+                                    <MenuFlyoutItem Text="Insert Blank Slide After" Click="OnSlideContextInsertAfter" />
+                                    <MenuFlyoutItem Text="Duplicate Slide" Click="OnSlideContextDuplicate" />
+                                    <MenuFlyoutItem Text="Delete Slide" Click="OnSlideContextDelete" />
+                                </MenuFlyout>
+                            </Border.ContextFlyout>
                             <StackPanel Spacing="6">
                                 <TextBlock Text="{Binding GroupLabel}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource PrismCyanBrush}" />
                                 <TextBlock Text="{Binding Text}" FontSize="12" TextWrapping="Wrap" MaxLines="4" />
@@ -118,15 +140,19 @@
         <!-- Vertical Splitter: Show Canvas / Right Rail -->
         <Border x:Name="RightSplitter" Grid.Row="0" Grid.Column="3" ToolTipService.ToolTip="Drag to resize · Double-click to reset" />
 
-        <!-- Right Rail: text of the live slide (not a picture of the output: the app embeds no rendered preview) + Clear Layer Strip -->
+        <!-- Right Rail: Live Rendered Program Preview Monitor + Clear Layer Strip -->
         <Grid Grid.Row="0" Grid.Column="4" Background="{StaticResource BoothPanelBrush}" Padding="12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition x:Name="LiveMonitorRow" Height="186" MinHeight="110" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="6" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock Grid.Row="0" Text="LIVE • SLIDE TEXT" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" Margin="0,0,0,8" />
+            <Grid Grid.Row="0" Margin="0,0,0,8">
+                <TextBlock Text="LIVE • PROGRAM OUTPUT" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="AutoAdvanceBadge" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource PrismCyanBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" />
+            </Grid>
             <Border
                 x:Name="LiveMonitorBorder"
                 Grid.Row="1"
@@ -134,15 +160,19 @@
                 BorderBrush="{StaticResource TallyLiveBrush}"
                 BorderThickness="2"
                 CornerRadius="6"
-                Padding="14"
+                Padding="2"
                 AllowDrop="True"
                 DragOver="OnMonitorDragOver"
                 DragLeave="OnMonitorDragLeave"
                 Drop="OnMonitorDrop">
-                <TextBlock x:Name="LiveMonitorText" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" />
+                <Grid>
+                    <Image x:Name="LiveMonitorImage" Stretch="Uniform" Visibility="Collapsed" />
+                    <TextBlock x:Name="LiveMonitorText" Margin="12" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" />
+                </Grid>
             </Border>
-            <Border x:Name="RightMonitorSplitter" Grid.Row="2" Margin="0,2" ToolTipService.ToolTip="Drag to resize monitor · Double-click to reset" />
-            <StackPanel Grid.Row="3" Spacing="8" Margin="0,4,0,0">
+            <ContentPresenter x:Name="MediaTransportHost" Grid.Row="2" Margin="0,6,0,0" />
+            <Border x:Name="RightMonitorSplitter" Grid.Row="3" Margin="0,2" ToolTipService.ToolTip="Drag to resize monitor · Double-click to reset" />
+            <StackPanel Grid.Row="4" Spacing="8" Margin="0,4,0,0">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Content="Prev" Click="OnPrevSlide" />
                     <Button Content="Next" Click="OnNextSlide" Background="{StaticResource PrismCyanBrush}" Foreground="#080A0F" />
@@ -150,7 +180,12 @@
                     <Button Content="Black" Click="OnToggleBlackout" />
                     <Button Content="Logo" Click="OnToggleLogo" />
                 </StackPanel>
-                <TextBlock Text="SHOW MACROS" FontSize="10" FontWeight="Bold" Foreground="#94A3B8" Margin="0,4,0,0" />
+                <TextBlock Text="VIDEO &amp; MEDIA" FontSize="10" FontWeight="Bold" Foreground="#94A3B8" Margin="0,2,0,0" />
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Button Content="Background Loop…" Click="OnPickBackgroundMedia" />
+                    <Button Content="Foreground Video…" Click="OnPickForegroundVideo" Background="{StaticResource PrismCoralBrush}" Foreground="#080A0F" />
+                </StackPanel>
+                <TextBlock Text="SHOW MACROS" FontSize="10" FontWeight="Bold" Foreground="#94A3B8" Margin="0,2,0,0" />
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Content="Worship" Click="OnMacroWorship" />
                     <Button Content="Sermon" Click="OnMacroSermon" />

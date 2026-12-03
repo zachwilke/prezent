@@ -614,6 +614,8 @@ ScheduleFileReport write_prepared_schedule_file(
                  << "\"group_label\": \"" << json_escape(sl.group_label) << "\", "
                  << "\"group_color\": \"" << json_escape(sl.group_color) << "\", "
                  << "\"plain_text\": \"" << json_escape(sl.plain_text) << "\", "
+                 << "\"secondary_text\": \"" << json_escape(sl.secondary_text) << "\", "
+                 << "\"chords_text\": \"" << json_escape(sl.chords_text) << "\", "
                  << "\"notes\": \"" << json_escape(sl.notes) << "\", "
                  << "\"background_media_path\": \"" << json_escape(sl.background_media_path) << "\""
                  << "}";
@@ -735,6 +737,8 @@ ParsedScheduleFile parse_schedule_file(const std::string& src_path) {
                     s.group_color = find_json_field(sl_sv, "group_color");
                     if (s.group_color.empty()) s.group_color = "#4F46E5";
                     s.plain_text = find_json_field(sl_sv, "plain_text");
+                    s.secondary_text = find_json_field(sl_sv, "secondary_text");
+                    s.chords_text = find_json_field(sl_sv, "chords_text");
                     s.notes = find_json_field(sl_sv, "notes");
                     s.background_media_path = find_json_field(sl_sv, "background_media_path");
                     item.slides.push_back(std::move(s));

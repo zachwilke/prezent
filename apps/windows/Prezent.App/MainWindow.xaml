@@ -20,6 +20,11 @@
                         <KeyboardAccelerator Modifiers="Control" Key="N" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="SongSelect, Online Lyrics &amp; Hymnal…" Click="OnOpenSongSelect">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control,Shift" Key="H" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Open Schedule…" Click="OnOpenScheduleFile">
                     <MenuFlyoutItem.KeyboardAccelerators>
@@ -38,10 +43,17 @@
                 </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Import Schedule (Append)…" Click="OnImportScheduleFile" />
                 <MenuFlyoutItem Text="Export Schedule Bundle (.pztpkg)…" Click="OnExportBundle" />
-                <MenuFlyoutItem Text="Clear Active Schedule" Click="OnClearSchedule" />
+                <MenuFlyoutItem x:Name="ClearScheduleMenuItem" Text="Clear Active Schedule" Click="OnClearSchedule" />
                 <MenuFlyoutSeparator />
-                <MenuFlyoutItem Text="Back Up Full Configuration…" Click="OnCreateBackup" />
-                <MenuFlyoutItem Text="Restore Configuration Backup…" Click="OnRestoreBackup" />
+                <MenuFlyoutItem Text="Sunday Pre-Flight Check…" Click="OnOpenPreflightCheck">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control,Shift" Key="K" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Watch Folders &amp; Smart Media Library…" Click="OnOpenWatchFolders" />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem x:Name="CreateBackupMenuItem" Text="Back Up Full Configuration…" Click="OnCreateBackup" />
+                <MenuFlyoutItem x:Name="RestoreBackupMenuItem" Text="Restore Configuration Backup…" Click="OnRestoreBackup" />
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Import PowerPoint (.pptx)…" Click="OnImportPowerPoint">
                     <MenuFlyoutItem.KeyboardAccelerators>
@@ -53,6 +65,23 @@
             </MenuBarItem>
 
             <MenuBarItem Title="Edit">
+                <MenuFlyoutItem x:Name="UndoMenuItem" Text="Undo" Click="OnUndo" IsEnabled="False">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="Z" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="RedoMenuItem" Text="Redo" Click="OnRedo" IsEnabled="False">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="Y" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Quick Search (Library &amp; Scripture)…" Click="OnOpenQuickSearch">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="F" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutSeparator />
                 <!-- Ctrl+, is added in code-behind: the VirtualKey enum has no name for the comma key. -->
                 <MenuFlyoutItem x:Name="SettingsMenuItem" Text="Settings…" Click="OnOpenSettings" />
                 <MenuFlyoutItem Text="Key Mappings…" Click="OnOpenKeyMappings" />
@@ -66,6 +95,22 @@
                         <KeyboardAccelerator Key="PageDown" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Quick Edit Slide…" Click="OnQuickEditCurrentSlide">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="E" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="ThemeDesignerMenuItem" Text="Visual Theme &amp; Slide Designer…" Click="OnOpenThemeDesigner">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control,Shift" Key="T" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="StageLayoutMenuItem" Text="Stage Display Layout Editor…" Click="OnOpenStageLayoutEditor" />
+                <MenuFlyoutItem Text="Live Captions &amp; /captions QR…" Click="OnOpenLiveCaptions" />
+                <MenuFlyoutItem x:Name="BoothLockMenuItem" Text="Volunteer Booth Lock…" Click="OnOpenBoothLock" />
+                <MenuFlyoutItem Text="Play Foreground Video…" Click="OnPlayForegroundVideo" />
+                <MenuFlyoutItem Text="Set Background Loop Media…" Click="OnPlayBackgroundMedia" />
                 <MenuFlyoutItem Text="Alerts (Nursery / Message / Foldback)…" Click="OnOpenAlerts">
                     <MenuFlyoutItem.KeyboardAccelerators>
                         <KeyboardAccelerator Modifiers="Control,Shift" Key="N" />
@@ -116,6 +161,8 @@
                         <KeyboardAccelerator Modifiers="Control" Key="Number1" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Toggle Native Stage Display (HDMI)" Click="OnToggleStageDisplayOutput" />
+                <MenuFlyoutItem Text="Enable All Assigned Screens" Click="OnEnableAllAssignedScreens" />
                 <MenuFlyoutItem Text="Toggle Stage Server" Click="OnToggleStageServer">
                     <MenuFlyoutItem.KeyboardAccelerators>
                         <KeyboardAccelerator Modifiers="Control" Key="Number2" />
@@ -187,10 +234,40 @@
             </StackPanel>
 
             <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                <Button Click="OnOpenUrlLyricEditor" ToolTipService.ToolTip="Reflow / Public URL Lyric Importer &amp; Editor (Ctrl+R)">
+                <Button Click="OnOpenQuickSearch" ToolTipService.ToolTip="Quick Search Library &amp; Scripture (Ctrl+F)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <SymbolIcon Symbol="Find" />
+                        <TextBlock Text="Search" />
+                    </StackPanel>
+                </Button>
+                <Button Click="OnOpenSongSelect" ToolTipService.ToolTip="SongSelect, Online Lyrics &amp; Offline Hymnal (Ctrl+Shift+H)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <SymbolIcon Symbol="MusicInfo" />
+                        <TextBlock Text="Songs" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="ThemesToolbarButton" Click="OnOpenThemeDesigner" ToolTipService.ToolTip="Visual Theme &amp; Slide Designer (Ctrl+Shift+T)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE790;" FontSize="14" />
+                        <TextBlock Text="Themes" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="ReflowToolbarButton" Click="OnOpenUrlLyricEditor" ToolTipService.ToolTip="Reflow / Public URL Lyric Importer &amp; Editor (Ctrl+R)">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <SymbolIcon Symbol="Globe" />
                         <TextBlock Text="Reflow" />
+                    </StackPanel>
+                </Button>
+                <Button Click="OnOpenPreflightCheck" ToolTipService.ToolTip="Sunday Pre-Flight Check (Ctrl+Shift+K)">
+                    <FontIcon Glyph="&#xE930;" FontSize="14" />
+                </Button>
+                <Button Click="OnOpenLiveCaptions" ToolTipService.ToolTip="On-Device Live Captions &amp; Congregational /captions Phone Reader">
+                    <FontIcon Glyph="&#xED1E;" FontSize="14" />
+                </Button>
+                <Button x:Name="BoothLockButton" Click="OnOpenBoothLock" ToolTipService.ToolTip="Volunteer Booth Lock (Safe Operate Mode)">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                        <FontIcon x:Name="BoothLockGlyph" Glyph="&#xE785;" FontSize="14" />
+                        <TextBlock x:Name="BoothLockLabel" Text="Locked" Visibility="Collapsed" />
                     </StackPanel>
                 </Button>
                 <Button Click="OnOpenAlerts" ToolTipService.ToolTip="Alerts (Nursery, Live Message &amp; Foldback Alerts)">
@@ -248,7 +325,7 @@
                         </Flyout>
                     </Button.Flyout>
                 </Button>
-                <Button Click="OnOpenSettings" ToolTipService.ToolTip="Prezent Settings (Ctrl+,)">
+                <Button x:Name="SettingsToolbarButton" Click="OnOpenSettings" ToolTipService.ToolTip="Prezent Settings (Ctrl+,)">
                     <SymbolIcon Symbol="Setting" />
                 </Button>
             </StackPanel>

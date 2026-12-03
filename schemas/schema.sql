@@ -3,7 +3,7 @@
 -- (Database::init_schema); this file exists so the result can be read and diffed.
 -- prezent_test_persistence fails when it is out of date; regenerate it with
 --   PREZENT_UPDATE_SCHEMA_DUMP=1 ./prezent_test_persistence
--- PRAGMA user_version = 3
+-- PRAGMA user_version = 5
 
 CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
@@ -76,6 +76,13 @@ CREATE TABLE ecosystem_settings (
 CREATE INDEX idx_bible_verses_lookup
     ON bible_verses(bible_id, book_num, chapter, verse);
 
+CREATE INDEX idx_media_library_folder ON media_library_items(folder_id);
+
+CREATE INDEX idx_media_library_tag ON media_library_items(tag);
+
+CREATE INDEX idx_song_arrangements_item
+    ON song_arrangements(item_id, sort_order);
+
 CREATE TABLE items (
     id TEXT PRIMARY KEY,
     library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
@@ -140,6 +147,27 @@ CREATE TABLE macros (
     sort_order INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE media_library_items (
+    id TEXT PRIMARY KEY,
+    file_path TEXT NOT NULL UNIQUE,
+    folder_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    media_kind TEXT NOT NULL DEFAULT 'video',
+    tag TEXT NOT NULL DEFAULT 'Motion',
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    mtime_sec INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE media_watch_folders (
+    id TEXT PRIMARY KEY,
+    folder_path TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    default_tag TEXT NOT NULL DEFAULT 'Motion',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE props (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -159,7 +187,7 @@ CREATE TABLE schedule_items (
     display_title TEXT NOT NULL,
     payload_json TEXT NOT NULL DEFAULT '{}',
     sort_order INTEGER NOT NULL
-);
+, arrangement_id TEXT NOT NULL DEFAULT '');
 
 CREATE TABLE schedules (
     id TEXT PRIMARY KEY,
@@ -222,6 +250,15 @@ CREATE TABLE slides (
     disabled INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE song_arrangements (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    group_sequence_json TEXT NOT NULL DEFAULT '[]',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE stage_layouts (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -233,7 +270,7 @@ CREATE TABLE stage_layouts (
     show_stage_message INTEGER NOT NULL DEFAULT 1,
     is_active INTEGER NOT NULL DEFAULT 0,
     source_origin TEXT NOT NULL DEFAULT 'prezent'
-);
+, layout_json TEXT NOT NULL DEFAULT '');
 
 CREATE TABLE themes (
     id TEXT PRIMARY KEY,
@@ -245,7 +282,7 @@ CREATE TABLE themes (
     transparent_bg INTEGER NOT NULL DEFAULT 0,
     draw_shadow INTEGER NOT NULL DEFAULT 1,
     source_origin TEXT NOT NULL DEFAULT 'prezent'
-);
+, font_family TEXT NOT NULL DEFAULT 'System Sans', font_weight INTEGER NOT NULL DEFAULT 700, text_align TEXT NOT NULL DEFAULT 'center', vertical_align TEXT NOT NULL DEFAULT 'middle', line_spacing_ratio REAL NOT NULL DEFAULT 1.28, box_x REAL NOT NULL DEFAULT 0.09, box_y REAL NOT NULL DEFAULT 0.12, box_w REAL NOT NULL DEFAULT 0.82, box_h REAL NOT NULL DEFAULT 0.76, outline_color TEXT NOT NULL DEFAULT '#000000', outline_width REAL NOT NULL DEFAULT 0.0, shadow_color TEXT NOT NULL DEFAULT '#000000B8', shadow_offset_x REAL NOT NULL DEFAULT 3.0, shadow_offset_y REAL NOT NULL DEFAULT 4.0, background_color TEXT NOT NULL DEFAULT '#0B0D12', background_media_path TEXT NOT NULL DEFAULT '', uppercase INTEGER NOT NULL DEFAULT 0, secondary_font_size_ratio REAL NOT NULL DEFAULT 0.044, secondary_text_color TEXT NOT NULL DEFAULT '#67E8F9');
 
 CREATE TABLE timers (
     id TEXT PRIMARY KEY,

@@ -444,7 +444,7 @@ struct LayerUniforms {
     float4 led_crop;      // crop_x, crop_y, crop_w, crop_h
     float blend_gamma;
     float black_lift;
-    float2 pad2;
+    float2 slide_offset;
 };
 
 vertex QuadVertexOut prezent_fullscreen_vs(
@@ -463,7 +463,7 @@ vertex QuadVertexOut prezent_fullscreen_vs(
     float2 ndc = float2(norm_p.x * 2.0 - 1.0, 1.0 - norm_p.y * 2.0);
 
     QuadVertexOut out;
-    out.position = float4(ndc, 0.0, 1.0);
+    out.position = float4(ndc + u.slide_offset, 0.0, 1.0);
     out.uv = float2(u.led_crop.x + t.x * u.led_crop.z, u.led_crop.y + t.y * u.led_crop.w);
     return out;
 }
@@ -555,7 +555,7 @@ struct LayerUniforms {
     float led_crop[4];
     float blend_gamma;
     float black_lift;
-    float pad2[2];
+    float slide_offset[2];
 };
 
 void write_cstr(char* dst, size_t cap, std::string_view src) {
@@ -1391,9 +1391,24 @@ struct MacAudioPlaylistPlayer {
     std::shared_ptr<std::atomic<bool>> ended;  // set by end_observer: a finished track is not resumed
     std::string active_path;  // last requested path, playable or not: one attempt per change, not one per frame
     int32_t active_channel_start = 1;
+    float last_gain_db = 0.0f;
+    bool last_muted = false;
 
-    void sync(const std::string& path, int32_t channel_start) {
+    void apply_bus_gain(float gain_db, bool muted) {
+        last_gain_db = gain_db;
+        last_muted = muted;
+        if (player) {
+            const float lin = std::clamp(std::pow(10.0f, std::clamp(gain_db, -60.0f, 18.0f) / 20.0f), 0.0f, 2.0f);
+            player.volume = std::min(1.0f, lin);
+            player.muted = muted ? YES : NO;
+        }
+    }
+
+    void sync(const std::string& path, int32_t channel_start, float bus_gain_db = 0.0f, bool bus_muted = false) {
         if (path == active_path && channel_start == active_channel_start) {
+            if (std::fabs(bus_gain_db - last_gain_db) > 0.05f || bus_muted != last_muted) {
+                apply_bus_gain(bus_gain_db, bus_muted);
+            }
             // Nothing in the engine pauses this player, but sleep / wake or a lost audio device does:
             // resume, or the track stays silent for the rest of the service.
             if (player && player.rate == 0.0f && player.currentItem.status == AVPlayerItemStatusReadyToPlay &&
@@ -1405,6 +1420,8 @@ struct MacAudioPlaylistPlayer {
         stop();
         active_path = path;
         active_channel_start = channel_start;
+        last_gain_db = bus_gain_db;
+        last_muted = bus_muted;
         if (path.empty()) return;
 
         NSURL* url = prezent_file_url_from_utf8(path);
@@ -1443,8 +1460,9 @@ struct MacAudioPlaylistPlayer {
                     usingBlock:^(__unused NSNotification* note) {
                         ended_flag->store(true, std::memory_order_release);
                     }];
-        [p play];
         player = p;
+        apply_bus_gain(bus_gain_db, bus_muted);
+        [p play];
     }
 
     void stop() {
@@ -1463,20 +1481,219 @@ struct MacAudioPlaylistPlayer {
     ~MacAudioPlaylistPlayer() { stop(); }
 };
 
+// Tier 2.3: Real-Time CoreAudio (AVAudioEngine) Multi-Bus Worship Pad + A/V Delay + Optional NDI Audio Output
+// Boots lazily ONLY when a worship pad is active and shuts down after fade-out completes (~0% idle CPU).
+struct MacWorshipPadAudioEngine {
+    struct SharedRenderState {
+        std::atomic<PrezentEngine*> core{nullptr};
+        std::atomic<int32_t> channel_start{1};
+        std::atomic<int32_t> channel_count{2};
+        std::atomic<float> gain_lin{1.0f};
+        std::atomic<bool> muted{false};
+        std::atomic<int32_t> delay_ms{0};
+        std::atomic<bool> ndi_embed{false};
+        std::atomic<bool> pad_active{false};
+        std::atomic<uint32_t> silent_callbacks{0};
+        // Audio-thread-only delay ring buffer & scratch (zero allocations after init)
+        std::vector<float> delay_buf;
+        size_t delay_write = 0;
+        std::vector<float> stereo_scratch;
+    };
+
+    AVAudioEngine* engine = nil;
+    AVAudioSourceNode* source_node = nil;
+    std::shared_ptr<SharedRenderState> state = std::make_shared<SharedRenderState>();
+    bool running = false;
+
+    void sync(PrezentEngine* core) {
+        if (!core) return;
+        PrezentWorshipPadState pad{};
+        if (prezent_get_worship_pad_state(core, &pad) != PREZENT_OK) return;
+
+        int32_t ch_start = 1, ch_count = 2;
+        float gain_db = 0.0f;
+        bool muted = false;
+        PrezentAudioBusSummary buses[16]{};
+        const int32_t n_buses = prezent_list_audio_buses(core, buses, 16);
+        for (int32_t i = 0; i < n_buses; ++i) {
+            if (std::strcmp(buses[i].id, pad.bus_id) == 0) {
+                ch_start = buses[i].channel_start;
+                ch_count = buses[i].channel_count;
+                gain_db = buses[i].gain_db;
+                muted = buses[i].muted != 0;
+                break;
+            }
+        }
+
+        state->core.store(core, std::memory_order_release);
+        state->channel_start.store(ch_start, std::memory_order_release);
+        state->channel_count.store(ch_count, std::memory_order_release);
+        state->gain_lin.store(std::pow(10.0f, std::clamp(gain_db, -60.0f, 18.0f) / 20.0f), std::memory_order_release);
+        state->muted.store(muted, std::memory_order_release);
+        state->delay_ms.store(prezent_get_audio_output_delay_ms(core), std::memory_order_release);
+        state->ndi_embed.store(prezent_get_audio_ndi_embed(core), std::memory_order_release);
+        state->pad_active.store(pad.active != 0, std::memory_order_release);
+
+        if (pad.active != 0) {
+            state->silent_callbacks.store(0, std::memory_order_release);
+            if (!running) start();
+        } else if (running && state->silent_callbacks.load(std::memory_order_acquire) > 120) {
+            stop();
+        }
+    }
+
+    void start() {
+        if (running) return;
+        @autoreleasepool {
+            AVAudioEngine* eng = [[AVAudioEngine alloc] init];
+            AVAudioFormat* outFmt = [eng.outputNode outputFormatForBus:0];
+            if (!outFmt || outFmt.sampleRate <= 0 || outFmt.channelCount == 0) {
+                return;
+            }
+            const double sr = outFmt.sampleRate;
+            const uint32_t out_ch = static_cast<uint32_t>(outFmt.channelCount);
+            const size_t max_delay_frames = static_cast<size_t>(sr * 0.55) + 64;
+            state->delay_buf.assign(max_delay_frames * 2, 0.0f);
+            state->delay_write = 0;
+            state->stereo_scratch.assign(4096 * 2, 0.0f);
+
+            std::shared_ptr<SharedRenderState> st = state;
+            AVAudioSourceNode* node = [[AVAudioSourceNode alloc]
+                initWithFormat:outFmt
+                   renderBlock:^OSStatus(BOOL* isSilence,
+                                         const AudioTimeStamp* timestamp,
+                                         AVAudioFrameCount frameCount,
+                                         AudioBufferList* outputData) {
+                (void)timestamp;
+                if (!outputData || frameCount == 0) return noErr;
+                PrezentEngine* c = st->core.load(std::memory_order_acquire);
+                const int32_t frames = static_cast<int32_t>(std::min<uint32_t>(frameCount, 4096u));
+                if (!c || frames <= 0) {
+                    if (isSilence) *isSilence = YES;
+                    return noErr;
+                }
+
+                float* stereo = st->stereo_scratch.data();
+                prezent_render_worship_pad_pcm(c, stereo, frames, static_cast<int32_t>(sr));
+
+                const int32_t d_ms = std::clamp(st->delay_ms.load(std::memory_order_acquire), 0, 500);
+                const size_t cap = st->delay_buf.size() / 2;
+                const size_t d_frames = std::min<size_t>(cap > 1 ? cap - 1 : 0, static_cast<size_t>((sr * d_ms) / 1000.0));
+                if (d_frames > 0 && cap > 1) {
+                    for (int32_t i = 0; i < frames; ++i) {
+                        const size_t ridx = (st->delay_write + cap - d_frames) % cap;
+                        const float in_l = stereo[i * 2 + 0];
+                        const float in_r = stereo[i * 2 + 1];
+                        stereo[i * 2 + 0] = st->delay_buf[ridx * 2 + 0];
+                        stereo[i * 2 + 1] = st->delay_buf[ridx * 2 + 1];
+                        st->delay_buf[st->delay_write * 2 + 0] = in_l;
+                        st->delay_buf[st->delay_write * 2 + 1] = in_r;
+                        st->delay_write = (st->delay_write + 1) % cap;
+                    }
+                }
+
+                const bool is_muted = st->muted.load(std::memory_order_acquire);
+                const float gain = is_muted ? 0.0f : st->gain_lin.load(std::memory_order_acquire);
+                float peak = 0.0f;
+                for (int32_t i = 0; i < frames * 2; ++i) {
+                    stereo[i] = std::clamp(stereo[i] * gain, -1.0f, 1.0f);
+                    peak = std::max(peak, std::fabs(stereo[i]));
+                }
+                if (peak < 1e-5f && !st->pad_active.load(std::memory_order_acquire)) {
+                    st->silent_callbacks.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    st->silent_callbacks.store(0, std::memory_order_relaxed);
+                }
+
+                int32_t start0 = std::max(0, st->channel_start.load(std::memory_order_acquire) - 1);
+                if (start0 >= static_cast<int32_t>(out_ch)) start0 = 0;
+                const int32_t bus_cnt = std::max(1, std::min<int32_t>(st->channel_count.load(std::memory_order_acquire), static_cast<int32_t>(out_ch) - start0));
+
+                const bool non_interleaved = (outputData->mNumberBuffers == out_ch);
+                if (non_interleaved) {
+                    for (uint32_t ch = 0; ch < outputData->mNumberBuffers; ++ch) {
+                        float* dst = static_cast<float*>(outputData->mBuffers[ch].mData);
+                        if (!dst) continue;
+                        const int32_t rel = static_cast<int32_t>(ch) - start0;
+                        if (rel >= 0 && rel < bus_cnt) {
+                            const int src_ch = (bus_cnt == 1) ? -1 : (rel % 2);
+                            for (int32_t i = 0; i < frames; ++i) {
+                                dst[i] = (src_ch < 0)
+                                    ? 0.5f * (stereo[i * 2] + stereo[i * 2 + 1])
+                                    : stereo[i * 2 + src_ch];
+                            }
+                            for (uint32_t i = static_cast<uint32_t>(frames); i < frameCount; ++i) dst[i] = 0.0f;
+                        } else {
+                            std::memset(dst, 0, frameCount * sizeof(float));
+                        }
+                    }
+                } else if (outputData->mNumberBuffers >= 1 && outputData->mBuffers[0].mData) {
+                    float* dst = static_cast<float*>(outputData->mBuffers[0].mData);
+                    std::memset(dst, 0, frameCount * out_ch * sizeof(float));
+                    for (int32_t i = 0; i < frames; ++i) {
+                        for (int32_t c = 0; c < bus_cnt; ++c) {
+                            dst[static_cast<size_t>(i) * out_ch + static_cast<size_t>(start0 + c)] =
+                                (bus_cnt == 1) ? 0.5f * (stereo[i * 2] + stereo[i * 2 + 1]) : stereo[i * 2 + (c % 2)];
+                        }
+                    }
+                }
+
+                if (st->ndi_embed.load(std::memory_order_acquire) && peak > 1e-5f) {
+                    prezent_ndi_submit_audio_f32(c, stereo, static_cast<int32_t>(sr), 2, frames);
+                }
+                return noErr;
+            }];
+
+            [eng attachNode:node];
+            [eng connect:node to:eng.mainMixerNode format:outFmt];
+            NSError* err = nil;
+            if ([eng startAndReturnError:&err]) {
+                engine = eng;
+                source_node = node;
+                running = true;
+            }
+        }
+    }
+
+    void stop() {
+        state->core.store(nullptr, std::memory_order_release);
+        if (engine) {
+            [engine stop];
+            if (source_node) {
+                [engine detachNode:source_node];
+                source_node = nil;
+            }
+            engine = nil;
+        }
+        running = false;
+    }
+
+    ~MacWorshipPadAudioEngine() { stop(); }
+};
+
 struct PreparedMacVideo {
     std::string path;
     AVURLAsset* asset = nil;
     double video_fps = 60.0;
+    double duration_sec = 0.0;
     uint32_t video_width = 0;
     uint32_t video_height = 0;
     bool prefers_10bit = false;
+    bool is_foreground = false;
+    uint8_t end_action = PREZENT_MEDIA_END_HOLD;
     bool valid = false;
     const char* error = "";  // why !valid (static string, shown to the operator)
 };
 
-PreparedMacVideo prepare_video_asset_background(const std::string& path, bool enable_10bit) {
+PreparedMacVideo prepare_video_asset_background(
+    const std::string& path,
+    bool enable_10bit,
+    bool is_foreground = false,
+    uint8_t end_action = PREZENT_MEDIA_END_HOLD) {
     PreparedMacVideo out{};
     out.path = path;
+    out.is_foreground = is_foreground;
+    out.end_action = end_action;
     @autoreleasepool {
         NSURL* url = prezent_file_url_from_utf8(path);
         if (!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
@@ -1499,6 +1716,11 @@ PreparedMacVideo prepare_video_asset_background(const std::string& path, bool en
         if (!trk.isDecodable || !asset.isPlayable) {
             out.error = "unsupported format";
             return out;
+        }
+        const CMTime dur = asset.duration;
+        if (CMTIME_IS_NUMERIC(dur)) {
+            const double sec = CMTimeGetSeconds(dur);
+            if (std::isfinite(sec) && sec > 0.0) out.duration_sec = sec;
         }
 #pragma clang diagnostic pop
         out.video_fps = trk.nominalFrameRate > 0.0f ? static_cast<double>(trk.nominalFrameRate) : 60.0;
@@ -1525,9 +1747,10 @@ struct ZeroCopyVideoPlayerMac {
     PrezentFeedbackRef feedback;
     AVQueuePlayer* player = nil;
     AVPlayerItem* item = nil;
-    id loop_observer = nil;  // AVPlayerItemDidPlayToEndTime token (seamless seek-to-zero loop)
+    id loop_observer = nil;  // AVPlayerItemDidPlayToEndTime token
     id fail_observer = nil;  // AVPlayerItemFailedToPlayToEndTime token
     id stall_observer = nil; // AVPlayerItemPlaybackStalled token
+    std::shared_ptr<std::atomic<bool>> eof_reached;   // set by loop_observer on item end
     std::shared_ptr<std::atomic<bool>> play_failed;   // set by fail_observer (which may fire after stop())
     std::shared_ptr<std::atomic<bool>> play_stalled;  // set by stall_observer, consumed by the next frame
     AVPlayerItemVideoOutput* video_output = nil;
@@ -1541,6 +1764,19 @@ struct ZeroCopyVideoPlayerMac {
     uint32_t video_height = 0;
     bool is_10bit_p010 = false;
     bool prefer_10bit = true;
+
+    // Tier 1.4: Foreground vs Background Transport State
+    bool is_foreground = false;
+    bool is_looping = true;
+    bool user_paused = false;
+    bool user_muted = false;
+    float volume = 1.0f;
+    double duration_sec = 0.0;
+    double position_sec = 0.0;
+    double trim_in_sec = 0.0;
+    double trim_out_sec = 0.0;
+    uint8_t end_action = PREZENT_MEDIA_END_HOLD;
+    bool end_action_triggered = false;
 
     // Drops the texture cache too (it belongs to one MTLDevice); it is re-created lazily on the next attach.
     void reset_device() {
@@ -1568,6 +1804,7 @@ struct ZeroCopyVideoPlayerMac {
             [[NSNotificationCenter defaultCenter] removeObserver:stall_observer];
             stall_observer = nil;
         }
+        eof_reached.reset();
         play_failed.reset();
         play_stalled.reset();
         if (player) {
@@ -1592,13 +1829,87 @@ struct ZeroCopyVideoPlayerMac {
         video_width = 0;
         video_height = 0;
         is_10bit_p010 = false;
+        is_foreground = false;
+        is_looping = true;
+        user_paused = false;
+        user_muted = false;
+        duration_sec = 0.0;
+        position_sec = 0.0;
+        trim_in_sec = 0.0;
+        trim_out_sec = 0.0;
+        end_action = PREZENT_MEDIA_END_HOLD;
+        end_action_triggered = false;
+    }
+
+    void apply_audio_state(bool system_mute) {
+        if (player) {
+            if (std::abs(player.volume - volume) > 0.001f) player.volume = volume;
+            const BOOL target = (system_mute || user_muted) ? YES : NO;
+            if (player.muted != target) player.muted = target;
+        }
     }
 
     void set_muted(bool muted) {
-        if (player) {
-            const BOOL target = muted ? YES : NO;
-            if (player.muted != target) player.muted = target;
+        apply_audio_state(muted);
+    }
+
+    void play() {
+        user_paused = false;
+        if (end_action_triggered) {
+            end_action_triggered = false;
+            seek(trim_in_sec);
         }
+        if (player) [player play];
+    }
+
+    void pause() {
+        user_paused = true;
+        if (player) [player pause];
+    }
+
+    void seek(double seconds) {
+        double target = std::max(0.0, seconds);
+        if (duration_sec > 0.0) target = std::min(target, duration_sec);
+        position_sec = target;
+        end_action_triggered = false;
+        if (player) {
+            const CMTime t = CMTimeMakeWithSeconds(target, 600);
+            [player seekToTime:t toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+            if (!user_paused) [player play];
+        }
+    }
+
+    void set_volume(float vol) {
+        volume = std::clamp(vol, 0.0f, 1.0f);
+        if (player) player.volume = volume;
+    }
+
+    void set_user_muted(bool m) {
+        user_muted = m;
+    }
+
+    void set_loop(bool l) {
+        is_looping = l;
+        if (l) end_action_triggered = false;
+    }
+
+    void set_trim(double in_sec, double out_sec) {
+        trim_in_sec = std::max(0.0, in_sec);
+        if (duration_sec > 0.0) trim_in_sec = std::min(trim_in_sec, std::max(0.0, duration_sec - 0.1));
+        if (out_sec > trim_in_sec + 0.1) {
+            trim_out_sec = duration_sec > 0.0 ? std::min(out_sec, duration_sec) : out_sec;
+        } else {
+            trim_out_sec = 0.0;
+        }
+    }
+
+    void set_end_action(uint8_t act) {
+        end_action = std::min<uint8_t>(act, 2);
+    }
+
+    bool is_playing() const {
+        if (!player || user_paused || end_action_triggered) return false;
+        return player.rate > 0.0f || item.status == AVPlayerItemStatusUnknown;
     }
 
     // The video cannot (or can no longer) be played: stop asking for continuous redraws, keep the last good
@@ -1630,6 +1941,16 @@ struct ZeroCopyVideoPlayerMac {
         video_fps = prep.video_fps;
         video_width = prep.video_width;
         video_height = prep.video_height;
+        duration_sec = prep.duration_sec;
+        position_sec = 0.0;
+        trim_in_sec = 0.0;
+        trim_out_sec = 0.0;
+        is_foreground = prep.is_foreground;
+        is_looping = !prep.is_foreground;
+        user_paused = false;
+        user_muted = !prep.is_foreground;  // Foreground videos play with audio; background loops start quietly muted
+        end_action = prep.end_action;
+        end_action_triggered = false;
 
         item = [AVPlayerItem playerItemWithAsset:prep.asset];
         // Bound forward RAM read-ahead to 2 seconds so 50–100 GB 4K/8K videos never hoard Unified Memory!
@@ -1651,23 +1972,20 @@ struct ZeroCopyVideoPlayerMac {
         video_output.suppressesPlayerRendering = YES;
         [item addOutput:video_output];
 
-        // Play the very item that owns the video output and loop it by seeking back to zero.
         player = [AVQueuePlayer queuePlayerWithItems:@[item]];
-        // Unmuted by default so announcement / bumper videos play their audio track; present() mutes
-        // immediately whenever blackout, logo, or Layer 3 clear is active.
-        player.muted = NO;
+        player.volume = volume;
+        player.muted = user_muted ? YES : NO;
         player.automaticallyWaitsToMinimizeStalling = NO;
         player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
-        __weak AVQueuePlayer* weak_player = player;
+
+        std::shared_ptr<std::atomic<bool>> eof_flag = std::make_shared<std::atomic<bool>>(false);
+        eof_reached = eof_flag;
         loop_observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
                         object:item
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification* note) {
-                        AVQueuePlayer* p = weak_player;
-                        if (!p) return;
-                        [p seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-                        [p play];
+                        eof_flag->store(true, std::memory_order_release);
                     }];
         // A file that turns out to be damaged part-way through never reaches DidPlayToEndTime.
         std::shared_ptr<std::atomic<bool>> failed_flag = std::make_shared<std::atomic<bool>>(false);
@@ -1695,12 +2013,13 @@ struct ZeroCopyVideoPlayerMac {
     }
 
     bool load_looping_video(id<MTLDevice> dev, const std::string& path, bool enable_10bit = true) {
-        const PreparedMacVideo prep = prepare_video_asset_background(path, enable_10bit);
+        const PreparedMacVideo prep = prepare_video_asset_background(path, enable_10bit, false, PREZENT_MEDIA_END_HOLD);
         return attach_prepared(dev, prep, enable_10bit);
     }
 
-    MetalVideoFrame acquire_current_frame(bool* out_got_new_frame = nullptr) {
+    MetalVideoFrame acquire_current_frame(bool* out_got_new_frame = nullptr, bool* out_finished_nonlooping = nullptr) {
         if (out_got_new_frame) *out_got_new_frame = false;
+        if (out_finished_nonlooping) *out_finished_nonlooping = false;
         if (!player || !video_output || !texture_cache) return current_frame;
         // A corrupt / unsupported item used to stay "active" forever with no frames and no error.
         if (item.status == AVPlayerItemStatusFailed || player.status == AVPlayerStatusFailed ||
@@ -1714,9 +2033,39 @@ struct ZeroCopyVideoPlayerMac {
         if (play_stalled->exchange(false, std::memory_order_acq_rel) && feedback) {
             feedback->post("Video " + prezent_quoted_file_name(active_path) + " stalled (slow disk or network).");
         }
-        // Nothing in the engine pauses this player. If something else did (sleep / wake, a media services
-        // reset), resume, or the background stays frozen on its last frame for the rest of the service.
-        if (player.rate == 0.0f && item.status == AVPlayerItemStatusReadyToPlay) {
+
+        const CMTime cur_t = player.currentTime;
+        if (CMTIME_IS_NUMERIC(cur_t)) {
+            const double sec = CMTimeGetSeconds(cur_t);
+            if (std::isfinite(sec) && sec >= 0.0) position_sec = sec;
+        }
+        const CMTime item_dur = item.duration;
+        if (CMTIME_IS_NUMERIC(item_dur)) {
+            const double d = CMTimeGetSeconds(item_dur);
+            if (std::isfinite(d) && d > 0.0) duration_sec = d;
+        }
+
+        // Enforce Trim-In / Trim-Out & End-of-Clip Looping vs Play-Once End Action
+        bool reached_end = eof_reached && eof_reached->exchange(false, std::memory_order_acq_rel);
+        if (!reached_end && !user_paused && !end_action_triggered &&
+            trim_out_sec > trim_in_sec + 0.1 && position_sec >= trim_out_sec) {
+            reached_end = true;
+        }
+        if (reached_end) {
+            if (is_looping) {
+                const CMTime target = CMTimeMakeWithSeconds(trim_in_sec, 600);
+                [player seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                if (!user_paused) [player play];
+                position_sec = trim_in_sec;
+            } else if (!end_action_triggered) {
+                end_action_triggered = true;
+                [player pause];
+                if (out_finished_nonlooping) *out_finished_nonlooping = true;
+            }
+        }
+
+        // Resume only if the operator did not explicitly pause and clip has not finished play-once.
+        if (!user_paused && !end_action_triggered && player.rate == 0.0f && item.status == AVPlayerItemStatusReadyToPlay) {
             [player play];
         }
         const CMTime now = [video_output itemTimeForHostTime:CACurrentMediaTime()];
@@ -1761,22 +2110,12 @@ struct PrezentRenderer {
     id<MTLRenderPipelineState> blit_pso = nil;
     id<MTLRenderPipelineState> nv12_pso = nil;
     id<MTLSamplerState> linear_sampler = nil;
-    // Separate per-target pipelining semaphores so a stalled preview drawable can never block audience output.
-    dispatch_semaphore_t audience_in_flight_sem = nil;
+    // Separate per-target pipelining semaphores so a stalled preview drawable can never block live outputs.
     dispatch_semaphore_t preview_in_flight_sem = nil;
 
     __weak CAMetalLayer* preview_layer = nil;
     uint32_t preview_w = 1280;
     uint32_t preview_h = 720;
-
-    NSWindow* audience_window = nil;
-    CAMetalLayer* audience_layer = nil;
-    // Display hot-plug: the output follows one physical display instead of wherever macOS moves the window.
-    uint32_t audience_display_id = 0;                 // CGDirectDisplayID the output targets
-    std::vector<uint32_t> audience_companion_ids;     // the other displays attached while it was last connected
-    bool audience_display_connected = false;
-    std::string audience_display_name;
-    NSMutableArray* screen_observers = nil;
 
     // Cleared by the destructor; captured by main-queue blocks that may still be queued when it runs.
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
@@ -1793,7 +2132,44 @@ struct PrezentRenderer {
             retry_at = CACurrentMediaTime() + 0.25 * static_cast<double>(1u << misses);
         }
     };
-    LayerPacing audience_pacing;
+
+    // Tier 1.3: Per-Screen Physical Output Target (simultaneous Sanctuary, Stage Display, Livestream, Lobby!)
+    struct ScreenOutputTarget {
+        std::string screen_id;
+        std::string role = "audience";
+        NSWindow* window = nil;
+        CAMetalLayer* layer = nil;
+        dispatch_semaphore_t in_flight_sem = nil;
+        LayerPacing pacing;
+        // Display hot-plug: each output tracks its own physical display independently.
+        uint32_t display_id = 0;
+        int32_t display_index = -1;
+        std::vector<uint32_t> companion_ids;
+        bool display_connected = false;
+        std::string display_name;
+        id window_screen_observer = nil;
+        // Independent per-screen overlay / stage cache & GPU crossfade state
+        uint64_t cached_revision = 0;
+        uint64_t cached_stage_hash = 0;
+        bool has_presented_slide = false;
+        bool transition_active = false;
+        id<MTLTexture> prev_slide_tex = nil;
+        id<MTLTexture> cached_slide_tex = nil;
+        std::chrono::steady_clock::time_point transition_start{};
+        float transition_duration_sec = 0.35f;
+        PrezentScreenWarpConfig warp{};
+
+        ScreenOutputTarget() {
+            warp.tr_x = 1.0f; warp.br_x = 1.0f; warp.br_y = 1.0f; warp.bl_y = 1.0f;
+            warp.blend_gamma = 2.2f; warp.led_crop_w = 1.0f; warp.led_crop_h = 1.0f;
+        }
+    };
+
+    std::unordered_map<std::string, std::unique_ptr<ScreenOutputTarget>> screen_outputs;
+    std::vector<std::string> output_order;
+    id app_screen_observer = nil;
+    int64_t last_stage_clock_sec = 0;
+
     LayerPacing preview_pacing;
     uint64_t offscreen_passes = 0;  // off-screen (recorder) composites encoded; read by the tests
 
@@ -1801,17 +2177,21 @@ struct PrezentRenderer {
     PrezentCameraCaptureDelegate* camera_capture = nil;
     bool camera_wanted = false;
     MacAudioPlaylistPlayer audio_player;
+    MacWorshipPadAudioEngine worship_pad_audio;
 
     // Zero-Copy Apple Media Engine Program Recorder & Screen Warp/Edge Blend
     MacProgramRecorder program_recorder;
     PrezentScreenWarpConfig cached_warp{};
 
-    // NDI Livestream alpha buffer
+    // Simultaneous Virtual / Offscreen NDI & DeckLink Output (independent of physical HDMI screens!)
+    std::string ndi_screen_id = "screen_livestream";
     std::vector<uint8_t> ndi_stream_rgba;
     uint64_t ndi_pushed_revision = 0;
+    uint64_t ndi_stage_hash = 0;
     bool ndi_was_active = false;
     bool decklink_was_active = false;
     bool overlay_failure_noticed = false;
+    double last_telemetry_publish_time = 0.0;
 
     ZeroCopyVideoPlayerMac video_player;
     id<MTLTexture> still_bg_tex = nil;
@@ -1963,10 +2343,60 @@ struct PrezentRenderer {
     }
 
     void stop_observing_screens() {
-        for (id token in screen_observers) {
-            [[NSNotificationCenter defaultCenter] removeObserver:token];
+        if (app_screen_observer) {
+            [[NSNotificationCenter defaultCenter] removeObserver:app_screen_observer];
+            app_screen_observer = nil;
         }
-        screen_observers = nil;
+        for (auto& [sid, target] : screen_outputs) {
+            if (target && target->window_screen_observer) {
+                [[NSNotificationCenter defaultCenter] removeObserver:target->window_screen_observer];
+                target->window_screen_observer = nil;
+            }
+        }
+    }
+
+    ScreenOutputTarget* main_output() const {
+        auto it = screen_outputs.find("screen_main");
+        return it != screen_outputs.end() ? it->second.get() : nullptr;
+    }
+
+    static uint64_t stage_snapshot_hash(const PrezentStageSnapshot& s) {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](const char* str, size_t max_len) {
+            for (size_t i = 0; i < max_len && str[i] != '\0'; ++i) {
+                h ^= static_cast<uint8_t>(str[i]);
+                h *= 1099511628211ULL;
+            }
+            h ^= 0xFFu;
+            h *= 1099511628211ULL;
+        };
+        mix(s.layout_name, sizeof(s.layout_name));
+        mix(s.current_slide_text, sizeof(s.current_slide_text));
+        mix(s.current_group_label, sizeof(s.current_group_label));
+        mix(s.next_slide_text, sizeof(s.next_slide_text));
+        mix(s.next_group_label, sizeof(s.next_group_label));
+        mix(s.slide_notes, sizeof(s.slide_notes));
+        mix(s.stage_message, sizeof(s.stage_message));
+        mix(s.system_clock, sizeof(s.system_clock));
+        mix(s.primary_timer_text, sizeof(s.primary_timer_text));
+        h ^= s.timer_is_overrun;
+        h *= 1099511628211ULL;
+        return h;
+    }
+
+    static PrezentScreenWarpConfig identity_warp() {
+        PrezentScreenWarpConfig w{};
+        w.tr_x = 1.0f; w.br_x = 1.0f; w.br_y = 1.0f; w.bl_y = 1.0f;
+        w.blend_gamma = 2.2f; w.led_crop_w = 1.0f; w.led_crop_h = 1.0f;
+        return w;
+    }
+
+    static std::string infer_role(const std::string& screen_id, const char* explicit_role) {
+        if (explicit_role && explicit_role[0] != '\0') return std::string(explicit_role);
+        if (screen_id == "screen_stage") return "stage";
+        if (screen_id == "screen_livestream") return "livestream";
+        if (screen_id == "screen_lobby") return "lobby";
+        return "audience";
     }
 
     PrezentRenderer() {
@@ -1978,12 +2408,13 @@ struct PrezentRenderer {
     ~PrezentRenderer() {
         alive->store(false, std::memory_order_release);
         stop_observing_screens();
+        worship_pad_audio.stop();
         drain_media_loader();
         still_cache_clear();
         release_camera();
     }
 
-    // ---- Audience window placement / display hot-plug (main thread) ----
+    // ---- Multi-Output Window Placement & Display Hot-Plug (main thread) ----
 
     static uint32_t display_id_of(NSScreen* screen) {
         NSNumber* num = screen.deviceDescription[@"NSScreenNumber"];
@@ -1996,91 +2427,222 @@ struct PrezentRenderer {
         return ids;
     }
 
-    void remember_audience_display(NSArray<NSScreen*>* screens, NSUInteger idx) {
+    void remember_target_display(ScreenOutputTarget& target, NSArray<NSScreen*>* screens, NSUInteger idx) {
         NSScreen* screen = screens[idx];
-        audience_display_id = display_id_of(screen);
-        audience_companion_ids.clear();
+        target.display_id = display_id_of(screen);
+        target.display_index = static_cast<int32_t>(idx);
+        target.companion_ids.clear();
         for (NSUInteger i = 0; i < screens.count; ++i) {
-            if (i != idx) audience_companion_ids.push_back(display_id_of(screens[i]));
+            if (i != idx) target.companion_ids.push_back(display_id_of(screens[i]));
         }
-        audience_display_name = screen.localizedName ? std::string([screen.localizedName UTF8String]) : std::string();
-        audience_display_connected = true;
+        target.display_name = screen.localizedName ? std::string([screen.localizedName UTF8String]) : std::string();
+        target.display_connected = true;
     }
 
-    void place_audience_window(NSArray<NSScreen*>* screens, NSUInteger idx) {
-        remember_audience_display(screens, idx);
-        // Mode / scale / arrangement may all have changed: re-frame and resize the drawable to match.
+    void place_target_window(ScreenOutputTarget& target, NSArray<NSScreen*>* screens, NSUInteger idx) {
+        remember_target_display(target, screens, idx);
         NSScreen* screen = screens[idx];
         const NSRect frame = screen.frame;
         const CGFloat scale = screen.backingScaleFactor;
-        audience_pacing = LayerPacing{};
-        [audience_window setFrame:frame display:YES];
-        audience_layer.contentsScale = scale;
-        audience_layer.drawableSize = CGSizeMake(frame.size.width * scale, frame.size.height * scale);
-        [audience_window orderFrontRegardless];
-        display_refresh_hz = detect_macos_display_refresh_hz(audience_window);
+        target.pacing = LayerPacing{};
+        [target.window setFrame:frame display:YES];
+        target.layer.contentsScale = scale;
+        target.layer.drawableSize = CGSizeMake(frame.size.width * scale, frame.size.height * scale);
+        [target.window orderFrontRegardless];
+        if (target.screen_id == "screen_main" || screen_outputs.size() == 1) {
+            display_refresh_hz = detect_macos_display_refresh_hz(target.window);
+        }
     }
 
-    // Displays were attached, removed, mirrored or re-arranged (or macOS moved our window to another screen).
-    void sync_audience_display() {
-        if (!audience_window) return;
+    void sync_all_screen_displays() {
+        if (screen_outputs.empty()) return;
         NSArray<NSScreen*>* screens = [NSScreen screens];
-        const int32_t idx = resolve_audience_display(attached_display_ids(screens), audience_display_id, audience_companion_ids);
-        if (idx < 0) {
-            // Projector gone: stay logically open, but a shielding-level window must never be left on
-            // (or migrated by macOS to) the operator's display. It comes back when the display does.
-            if (audience_display_connected) {
-                std::fprintf(stderr, "[prezent_engine] Audience display \"%s\" disconnected; output hidden until it returns.\n",
-                             audience_display_name.c_str());
-                feedback->post("Audience display \"" + audience_display_name + "\" was disconnected.");
+        const std::vector<uint32_t> ids = attached_display_ids(screens);
+        bool any_changed = false;
+        for (const std::string& sid : output_order) {
+            auto it = screen_outputs.find(sid);
+            if (it == screen_outputs.end() || !it->second || !it->second->window) continue;
+            ScreenOutputTarget& target = *it->second;
+            const int32_t idx = resolve_audience_display(ids, target.display_id, target.companion_ids);
+            if (idx < 0) {
+                if (target.display_connected) {
+                    std::fprintf(stderr, "[prezent_engine] Output \"%s\" display \"%s\" disconnected; hidden until it returns.\n",
+                                 target.screen_id.c_str(), target.display_name.c_str());
+                    feedback->post("Display \"" + target.display_name + "\" (" + target.screen_id + ") was disconnected.");
+                }
+                target.display_connected = false;
+                target.display_index = -1;
+                [target.window orderOut:nil];
+                continue;
             }
-            audience_display_connected = false;
-            [audience_window orderOut:nil];
-            return;
+            const bool was_connected = target.display_connected;
+            NSScreen* screen = screens[static_cast<NSUInteger>(idx)];
+            if (was_connected && display_id_of(screen) == target.display_id &&
+                NSEqualRects(target.window.frame, screen.frame) &&
+                target.layer.contentsScale == screen.backingScaleFactor) {
+                remember_target_display(target, screens, static_cast<NSUInteger>(idx));
+                if (target.screen_id == "screen_main") {
+                    display_refresh_hz = detect_macos_display_refresh_hz(target.window);
+                }
+                continue;
+            }
+            place_target_window(target, screens, static_cast<NSUInteger>(idx));
+            if (!was_connected) {
+                std::fprintf(stderr, "[prezent_engine] Output \"%s\" display \"%s\" connected; restored.\n",
+                             target.screen_id.c_str(), target.display_name.c_str());
+                feedback->post("Display \"" + target.display_name + "\" is connected again.");
+            }
+            any_changed = true;
         }
-        const bool was_connected = audience_display_connected;
-        NSScreen* screen = screens[static_cast<NSUInteger>(idx)];
-        // These notifications also fire for unrelated changes (Dock, another display's mode): leave a
-        // correctly placed window alone.
-        if (was_connected && display_id_of(screen) == audience_display_id &&
-            NSEqualRects(audience_window.frame, screen.frame) &&
-            audience_layer.contentsScale == screen.backingScaleFactor) {
-            remember_audience_display(screens, static_cast<NSUInteger>(idx));
-            display_refresh_hz = detect_macos_display_refresh_hz(audience_window);
-            return;
+        if (any_changed) {
+            rendered_state_revision = UINT64_MAX;
+            prezent_render_present_frame(this);
         }
-        place_audience_window(screens, static_cast<NSUInteger>(idx));
-        if (!was_connected) {
-            std::fprintf(stderr, "[prezent_engine] Audience display \"%s\" connected; output restored.\n", audience_display_name.c_str());
-            feedback->post("Audience display \"" + audience_display_name + "\" is connected again.");
-        }
-        rendered_state_revision = UINT64_MAX;  // the restored / resized output needs a fresh frame
-        prezent_render_present_frame(this);
     }
 
-    void observe_screen_changes() {
-        if (screen_observers) return;
-        screen_observers = [NSMutableArray array];
+    void ensure_app_screen_observer() {
+        if (app_screen_observer) return;
         std::shared_ptr<std::atomic<bool>> token = alive;
         PrezentRenderer* renderer = this;
-        void (^handler)(NSNotification*) = ^(__unused NSNotification* note) {
-            if (!token->load(std::memory_order_acquire)) return;
-            try {
-                renderer->sync_audience_display();
-            } catch (...) {
-                std::fprintf(stderr, "[prezent-engine] screen change handler: caught exception\n");
-            }
-        };
-        [screen_observers addObject:[[NSNotificationCenter defaultCenter]
+        app_screen_observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSApplicationDidChangeScreenParametersNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:handler]];
-        [screen_observers addObject:[[NSNotificationCenter defaultCenter]
-            addObserverForName:NSWindowDidChangeScreenNotification
-                        object:audience_window
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:handler]];
+                    usingBlock:^(__unused NSNotification* note) {
+                        if (!token->load(std::memory_order_acquire)) return;
+                        try {
+                            renderer->sync_all_screen_displays();
+                        } catch (...) {
+                            std::fprintf(stderr, "[prezent-engine] screen change handler: caught exception\n");
+                        }
+                    }];
+    }
+
+    int32_t pick_display_for_screen(const std::vector<uint32_t>& ids, const std::string& screen_id, int32_t requested_index) const {
+        if (requested_index >= 0) {
+            return pick_audience_display(ids, requested_index);
+        }
+        // Auto mode (-1): choose the first external display NOT currently used by another open screen output!
+        for (size_t i = 1; i < ids.size(); ++i) {
+            bool in_use = false;
+            for (const auto& [sid, tgt] : screen_outputs) {
+                if (sid != screen_id && tgt && tgt->display_connected && tgt->display_id == ids[i]) {
+                    in_use = true;
+                    break;
+                }
+            }
+            if (!in_use) return static_cast<int32_t>(i);
+        }
+        return pick_audience_display(ids, -1);
+    }
+
+    PrezentStatus open_screen_output(const std::string& screen_id, int32_t display_index, const std::string& role) {
+        if (screen_id.empty()) return PREZENT_ERR_INVALID_ARG;
+        NSArray<NSScreen*>* screens = [NSScreen screens];
+        const std::vector<uint32_t> ids = attached_display_ids(screens);
+        const int32_t idx = pick_display_for_screen(ids, screen_id, display_index);
+        if (idx < 0) return PREZENT_ERR_NOT_FOUND;
+
+        NSScreen* screen = screens[static_cast<NSUInteger>(idx)];
+        const NSRect frame = screen.frame;
+
+        auto& slot = screen_outputs[screen_id];
+        if (!slot) {
+            slot = std::make_unique<ScreenOutputTarget>();
+            slot->screen_id = screen_id;
+            slot->in_flight_sem = dispatch_semaphore_create(3);
+            if (std::find(output_order.begin(), output_order.end(), screen_id) == output_order.end()) {
+                if (screen_id == "screen_main") {
+                    output_order.insert(output_order.begin(), screen_id);
+                } else {
+                    output_order.push_back(screen_id);
+                }
+            }
+        }
+        slot->role = role;
+        slot->cached_revision = 0;
+        slot->cached_stage_hash = 0;
+
+        if (!slot->window) {
+            NSWindow* win = [[NSWindow alloc] initWithContentRect:frame
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+            win.level = CGShieldingWindowLevel();
+            win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                     NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                     NSWindowCollectionBehaviorStationary;
+            win.backgroundColor = [NSColor blackColor];
+            win.opaque = YES;
+            win.hasShadow = NO;
+            win.canHide = NO;
+            win.hidesOnDeactivate = NO;
+
+            NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+            content.wantsLayer = YES;
+            CAMetalLayer* layer = [CAMetalLayer layer];
+            configure_metal_layer(layer, device, &video_config);
+            layer.frame = content.bounds;
+            content.layer = layer;
+            win.contentView = content;
+
+            slot->window = win;
+            slot->layer = layer;
+
+            std::shared_ptr<std::atomic<bool>> token = alive;
+            PrezentRenderer* renderer = this;
+            slot->window_screen_observer = [[NSNotificationCenter defaultCenter]
+                addObserverForName:NSWindowDidChangeScreenNotification
+                            object:win
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(__unused NSNotification* note) {
+                            if (!token->load(std::memory_order_acquire)) return;
+                            try {
+                                renderer->sync_all_screen_displays();
+                            } catch (...) {}
+                        }];
+        }
+
+        place_target_window(*slot, screens, static_cast<NSUInteger>(idx));
+        ensure_app_screen_observer();
+        rendered_state_revision = UINT64_MAX;
+        return prezent_render_present_frame(this);
+    }
+
+    PrezentStatus close_screen_output(const std::string& screen_id) {
+        auto it = screen_outputs.find(screen_id);
+        if (it == screen_outputs.end()) return PREZENT_OK;
+        if (it->second) {
+            if (it->second->window_screen_observer) {
+                [[NSNotificationCenter defaultCenter] removeObserver:it->second->window_screen_observer];
+                it->second->window_screen_observer = nil;
+            }
+            if (it->second->window) {
+                [it->second->window orderOut:nil];
+                it->second->window = nil;
+                it->second->layer = nil;
+            }
+        }
+        screen_outputs.erase(it);
+        output_order.erase(std::remove(output_order.begin(), output_order.end(), screen_id), output_order.end());
+        if (screen_outputs.empty() && app_screen_observer) {
+            [[NSNotificationCenter defaultCenter] removeObserver:app_screen_observer];
+            app_screen_observer = nil;
+        }
+        return PREZENT_OK;
+    }
+
+    void close_all_screen_outputs() {
+        stop_observing_screens();
+        for (auto& [sid, target] : screen_outputs) {
+            if (target && target->window) {
+                [target->window orderOut:nil];
+                target->window = nil;
+                target->layer = nil;
+            }
+        }
+        screen_outputs.clear();
+        output_order.clear();
     }
 
     // Everything that belongs to one MTLDevice. Built completely before any of it replaces the live state.
@@ -2142,18 +2704,29 @@ struct PrezentRenderer {
         nv12_pso = next.nv12_pso;
         linear_sampler = next.linear_sampler;
         // In-flight command buffers of the old queue keep (and signal) the old semaphores.
-        audience_in_flight_sem = dispatch_semaphore_create(3);
         preview_in_flight_sem = dispatch_semaphore_create(3);
 
         // Lazy-allocate video texture cache & AVCapture camera delegate
         // ONLY when video/camera/recording actually activates -> faster cold launch & leaner RAM!
         program_recorder.init_device(device);
-        audience_pacing = LayerPacing{};
         preview_pacing = LayerPacing{};
 
-        display_refresh_hz = detect_macos_display_refresh_hz(audience_window);
+        for (auto& [sid, target] : screen_outputs) {
+            if (!target) continue;
+            target->prev_slide_tex = nil;
+            target->cached_slide_tex = nil;
+            target->cached_revision = 0;
+            target->cached_stage_hash = 0;
+            target->has_presented_slide = false;
+            target->transition_active = false;
+            target->in_flight_sem = dispatch_semaphore_create(3);
+            target->pacing = LayerPacing{};
+            if (target->layer) configure_metal_layer(target->layer, device, &video_config);
+        }
+
+        ScreenOutputTarget* main_out = main_output();
+        display_refresh_hz = detect_macos_display_refresh_hz(main_out ? main_out->window : nil);
         if (CAMetalLayer* prev = preview_layer) configure_metal_layer(prev, device, &video_config);
-        if (audience_layer) configure_metal_layer(audience_layer, device, &video_config);
         return true;
     }
 
@@ -2434,6 +3007,8 @@ struct PrezentRenderer {
             media->in_flight.store(true, std::memory_order_release);
             const std::string path_copy = path;
             const bool want_10bit = (video_config.high_quality_10bit != 0);
+            const bool is_fg = (snap.media_is_foreground != 0);
+            const uint8_t end_act = snap.media_end_action;
             dispatch_async(media_loader_queue, ^{
                 @autoreleasepool {
                     if (box->gen.load(std::memory_order_acquire) != gen) return;
@@ -2446,7 +3021,7 @@ struct PrezentRenderer {
                     stall_while_injected();
                     PreparedMacVideo prep{};
                     try {
-                        prep = prepare_video_asset_background(path_copy, want_10bit);
+                        prep = prepare_video_asset_background(path_copy, want_10bit, is_fg, end_act);
                     } catch (...) {
                         prep = PreparedMacVideo{};
                         prep.path = path_copy;
@@ -2470,7 +3045,21 @@ struct PrezentRenderer {
         PrezentBroadcastStatus bstatus{};
         if (prezent_get_broadcast_status(core, &bstatus) != PREZENT_OK) return;
 
-        audio_player.sync(bstatus.active_audio_track_path, bstatus.active_audio_channel_start);
+        float track_gain_db = 0.0f;
+        bool track_muted = false;
+        if (bstatus.active_audio_bus_id[0] != '\0') {
+            PrezentAudioBusSummary buses[16]{};
+            const int32_t nb = prezent_list_audio_buses(core, buses, 16);
+            for (int32_t i = 0; i < nb; ++i) {
+                if (std::strcmp(buses[i].id, bstatus.active_audio_bus_id) == 0) {
+                    track_gain_db = buses[i].gain_db;
+                    track_muted = buses[i].muted != 0;
+                    break;
+                }
+            }
+        }
+        audio_player.sync(bstatus.active_audio_track_path, bstatus.active_audio_channel_start, track_gain_db, track_muted);
+        worship_pad_audio.sync(core);
 
         // Non-blocking: the capture object starts, stops, retries (with backoff) and recovers on its own queue.
         const bool want_camera = (bstatus.live_video_input_enabled != 0);
@@ -2492,23 +3081,39 @@ struct PrezentRenderer {
         decklink_was_active = dl_active;
         if (!ndi_active && !dl_active) {
             std::vector<uint8_t>().swap(ndi_stream_rgba);  // both off: give the 8 MB frame buffer back
-        } else if (output_started || ndi_pushed_revision != snap.frame_revision) {
-            PrezentRenderSnapshot stream_snap{};
-            if (prezent_get_screen_render_snapshot(core, "screen_livestream", &stream_snap) == PREZENT_OK &&
-                prezent_has_deterministic_text_engine(core)) {
-                constexpr uint32_t kNdiW = 1920;
-                constexpr uint32_t kNdiH = 1080;
-                ndi_stream_rgba.assign(static_cast<size_t>(kNdiW) * kNdiH * 4, 0);
-                if (prezent_render_styled_overlay_bitmap(
-                        core, &stream_snap, kNdiW, kNdiH,
-                        ndi_stream_rgba.data(), ndi_stream_rgba.size()) == PREZENT_OK) {
-                    if (ndi_active) {
-                        prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+        } else if (prezent_has_deterministic_text_engine(core)) {
+            constexpr uint32_t kNdiW = 1920;
+            constexpr uint32_t kNdiH = 1080;
+            if (ndi_screen_id == "screen_stage") {
+                PrezentStageSnapshot st_snap{};
+                if (prezent_get_stage_snapshot(core, &st_snap) == PREZENT_OK) {
+                    const uint64_t sh = stage_snapshot_hash(st_snap);
+                    if (output_started || ndi_stage_hash != sh) {
+                        ndi_stream_rgba.assign(static_cast<size_t>(kNdiW) * kNdiH * 4, 0);
+                        if (prezent_render_stage_display_bitmap(core, kNdiW, kNdiH, ndi_stream_rgba.data(), ndi_stream_rgba.size()) == PREZENT_OK) {
+                            if (ndi_active) prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                            if (dl_active) prezent_decklink_submit_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                            ndi_stage_hash = sh;
+                            ndi_pushed_revision = snap.frame_revision;
+                        }
                     }
-                    if (dl_active) {
-                        prezent_decklink_submit_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                }
+            } else if (output_started || ndi_pushed_revision != snap.frame_revision) {
+                PrezentRenderSnapshot stream_snap{};
+                const char* target_ndi = ndi_screen_id.empty() ? "screen_livestream" : ndi_screen_id.c_str();
+                if (prezent_get_screen_render_snapshot(core, target_ndi, &stream_snap) == PREZENT_OK) {
+                    ndi_stream_rgba.assign(static_cast<size_t>(kNdiW) * kNdiH * 4, 0);
+                    if (prezent_render_styled_overlay_bitmap(
+                            core, &stream_snap, kNdiW, kNdiH,
+                            ndi_stream_rgba.data(), ndi_stream_rgba.size()) == PREZENT_OK) {
+                        if (ndi_active) {
+                            prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                        }
+                        if (dl_active) {
+                            prezent_decklink_submit_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
+                        }
+                        ndi_pushed_revision = snap.frame_revision;
                     }
-                    ndi_pushed_revision = snap.frame_revision;
                 }
             }
         }
@@ -2523,11 +3128,12 @@ struct PrezentRenderer {
                 program_recorder.stop();
             } else if (program_recorder.requested_path != prod.recording_path) {
                 // One attempt per request (a failed start used to be retried, silently, on every presented frame).
-                if (audience_layer && audience_display_connected &&
-                    audience_layer.drawableSize.width >= 2.0 && audience_layer.drawableSize.height >= 2.0) {
+                ScreenOutputTarget* main_out = main_output();
+                if (main_out && main_out->layer && main_out->display_connected &&
+                    main_out->layer.drawableSize.width >= 2.0 && main_out->layer.drawableSize.height >= 2.0) {
                     program_recorder.set_target_dimensions(
-                        static_cast<uint32_t>(audience_layer.drawableSize.width),
-                        static_cast<uint32_t>(audience_layer.drawableSize.height));
+                        static_cast<uint32_t>(main_out->layer.drawableSize.width),
+                        static_cast<uint32_t>(main_out->layer.drawableSize.height));
                 } else {
                     program_recorder.set_target_dimensions(1920, 1080);
                 }
@@ -2551,9 +3157,12 @@ struct PrezentRenderer {
         id<MTLCommandBuffer> cmd,
         id<MTLTexture> target_tex,
         const PrezentRenderSnapshot& snap,
+        const PrezentScreenWarpConfig& warp,
         const MetalVideoFrame& camera_frame,
         const MetalVideoFrame& media_frame,
         bool media_is_ycocg,
+        id<MTLTexture> cur_overlay_tex,
+        id<MTLTexture> prev_overlay_tex,
         float alpha_t) {
         if (!cmd || !target_tex) return;
 
@@ -2568,7 +3177,7 @@ struct PrezentRenderer {
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
 
         LayerUniforms u{};
-        apply_warp_uniforms(u, cached_warp);
+        apply_warp_uniforms(u, warp);
 
         // Layer 1: Screen Color Backdrop (with GPU Corner-Pin Warp, LED Crop & 4-Edge Gamma Blend)
         if (!snap.transparent_background && (snap.active_layers_mask & PREZENT_LAYER_SCREEN_COLOR) != 0) {
@@ -2616,28 +3225,76 @@ struct PrezentRenderer {
             draw_video_frame(media_frame, media_is_ycocg);
         }
 
-        // Layers 4-8: Deterministic Slide, Announcements, Props, Messages & Mask (smooth GPU crossfade)
+        // Layers 4-8: Deterministic Slide, Announcements, Props, Messages & Mask (6 GPU transition modes)
         if (!snap.is_blackout) {
             u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
             u.color_mode = 0.0f;
-            if (prev_slide_tex && alpha_t < 0.999f) {
-                u.opacity = 1.0f - alpha_t;
+
+            float prev_op = 1.0f - alpha_t;
+            float cur_op = alpha_t;
+            float prev_dx = 0.0f, prev_dy = 0.0f;
+            float cur_dx = 0.0f, cur_dy = 0.0f;
+            if (alpha_t < 0.999f) {
+                switch (snap.transition_kind) {
+                    case PREZENT_TRANSITION_CUT:
+                        prev_op = 0.0f; cur_op = 1.0f;
+                        break;
+                    case PREZENT_TRANSITION_FADE_BLACK:
+                        if (alpha_t < 0.5f) {
+                            prev_op = 1.0f - alpha_t * 2.0f;
+                            cur_op = 0.0f;
+                        } else {
+                            prev_op = 0.0f;
+                            cur_op = (alpha_t - 0.5f) * 2.0f;
+                        }
+                        break;
+                    case PREZENT_TRANSITION_SLIDE_LEFT:
+                        prev_dx = -2.0f * alpha_t;
+                        cur_dx = 2.0f * (1.0f - alpha_t);
+                        prev_op = 1.0f - alpha_t * 0.25f;
+                        cur_op = 1.0f;
+                        break;
+                    case PREZENT_TRANSITION_SLIDE_RIGHT:
+                        prev_dx = 2.0f * alpha_t;
+                        cur_dx = -2.0f * (1.0f - alpha_t);
+                        prev_op = 1.0f - alpha_t * 0.25f;
+                        cur_op = 1.0f;
+                        break;
+                    case PREZENT_TRANSITION_PUSH_UP:
+                        prev_dy = 2.0f * alpha_t;
+                        cur_dy = -2.0f * (1.0f - alpha_t);
+                        prev_op = 1.0f - alpha_t * 0.25f;
+                        cur_op = 1.0f;
+                        break;
+                    default: // PREZENT_TRANSITION_DISSOLVE
+                        break;
+                }
+            }
+
+            if (prev_overlay_tex && alpha_t < 0.999f && prev_op > 0.001f) {
+                u.opacity = prev_op;
+                u.slide_offset[0] = prev_dx;
+                u.slide_offset[1] = prev_dy;
                 [enc setRenderPipelineState:blit_pso];
                 [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-                [enc setFragmentTexture:prev_slide_tex atIndex:0];
+                [enc setFragmentTexture:prev_overlay_tex atIndex:0];
                 [enc setFragmentSamplerState:linear_sampler atIndex:0];
                 [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             }
-            if (cached_slide_tex) {
-                u.opacity = alpha_t;
+            if (cur_overlay_tex && cur_op > 0.001f) {
+                u.opacity = cur_op;
+                u.slide_offset[0] = cur_dx;
+                u.slide_offset[1] = cur_dy;
                 [enc setRenderPipelineState:blit_pso];
                 [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-                [enc setFragmentTexture:cached_slide_tex atIndex:0];
+                [enc setFragmentTexture:cur_overlay_tex atIndex:0];
                 [enc setFragmentSamplerState:linear_sampler atIndex:0];
                 [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             }
+            u.slide_offset[0] = 0.0f;
+            u.slide_offset[1] = 0.0f;
         }
 
         [enc endEncoding];
@@ -2649,9 +3306,12 @@ struct PrezentRenderer {
         dispatch_semaphore_t in_flight_sem,
         LayerPacing& pacing,
         const PrezentRenderSnapshot& snap,
+        const PrezentScreenWarpConfig& warp,
         const MetalVideoFrame& camera_frame,
         const MetalVideoFrame& media_frame,
         bool media_is_ycocg,
+        id<MTLTexture> cur_overlay_tex,
+        id<MTLTexture> prev_overlay_tex,
         float alpha_t) {
         if (!layer || !device || !queue || !in_flight_sem) return true;
         // Minimised / collapsed view: there is nothing to draw into (nextDrawable would fail on every frame).
@@ -2699,17 +3359,25 @@ struct PrezentRenderer {
             dispatch_semaphore_signal(sem);
         }];
 
-        encode_composite_pass(cmd, drawable.texture, snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
+        encode_composite_pass(cmd, drawable.texture, snap, warp, camera_frame, media_frame, media_is_ycocg, cur_overlay_tex, prev_overlay_tex, alpha_t);
         [cmd presentDrawable:drawable];
         [cmd commit];
         return true;
+    }
+
+    bool any_transition_active() const {
+        if (transition_active || prev_slide_tex != nil) return true;
+        for (const auto& [sid, tgt] : screen_outputs) {
+            if (tgt && (tgt->transition_active || tgt->prev_slide_tex != nil)) return true;
+        }
+        return false;
     }
 
     // A crossfade is completed by later presents. If the host presents once after a change and then goes
     // back to idle, the audience would be left on that first frame - blended ~0%, i.e. still the OLD
     // slide. While a transition is in progress, present on the main queue ourselves whenever nobody else did.
     void schedule_transition_pump() {
-        if ((!transition_active && !prev_slide_tex) || transition_pump_scheduled) return;
+        if (!any_transition_active() || transition_pump_scheduled) return;
         transition_pump_scheduled = true;
         std::shared_ptr<std::atomic<bool>> token = alive;
         PrezentRenderer* renderer = this;
@@ -2717,13 +3385,150 @@ struct PrezentRenderer {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 60), dispatch_get_main_queue(), ^{
             if (!token->load(std::memory_order_acquire)) return;
             renderer->transition_pump_scheduled = false;
-            if (!renderer->transition_active && !renderer->prev_slide_tex) return;
+            if (!renderer->any_transition_active()) return;
             if (renderer->total_frames == frames_then) {
                 prezent_render_present_frame(renderer);  // re-arms the pump while the transition lasts
             } else {
                 renderer->schedule_transition_pump();    // the host is presenting: just keep watching
             }
         });
+    }
+
+    void drain_remote_media_commands() {
+        if (!core) return;
+        PrezentMediaCommand cmd{};
+        while (prezent_poll_media_command(core, &cmd) == PREZENT_OK) {
+            switch (cmd.kind) {
+                case PREZENT_MEDIA_CMD_PLAY:
+                    video_player.play();
+                    break;
+                case PREZENT_MEDIA_CMD_PAUSE:
+                    video_player.pause();
+                    break;
+                case PREZENT_MEDIA_CMD_TOGGLE:
+                    if (video_player.is_playing()) video_player.pause();
+                    else video_player.play();
+                    break;
+                case PREZENT_MEDIA_CMD_RESTART:
+                    video_player.seek(video_player.trim_in_sec);
+                    video_player.play();
+                    break;
+                case PREZENT_MEDIA_CMD_SEEK:
+                    video_player.seek(cmd.value);
+                    break;
+                case PREZENT_MEDIA_CMD_SET_MUTED:
+                    video_player.set_user_muted(cmd.flag != 0);
+                    break;
+                case PREZENT_MEDIA_CMD_TOGGLE_MUTE:
+                    video_player.set_user_muted(!video_player.user_muted);
+                    break;
+                case PREZENT_MEDIA_CMD_SET_VOLUME:
+                    video_player.set_volume(static_cast<float>(cmd.value));
+                    break;
+                case PREZENT_MEDIA_CMD_SET_LOOP:
+                    video_player.set_loop(cmd.flag != 0);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    PrezentMediaTransportState build_media_transport_state() const {
+        PrezentMediaTransportState st{};
+        const bool has_video = !video_player.active_path.empty();
+        const bool has_still = (still_bg_tex != nil);
+        st.has_media = (has_video || has_still) ? 1 : 0;
+        st.is_video = has_video ? 1 : 0;
+        st.is_foreground = video_player.is_foreground ? 1 : 0;
+        st.is_looping = video_player.is_looping ? 1 : 0;
+        st.is_muted = video_player.user_muted ? 1 : 0;
+        st.end_action = video_player.end_action;
+        st.trim_in_sec = video_player.trim_in_sec;
+        st.trim_out_sec = video_player.trim_out_sec;
+        st.volume = video_player.volume;
+        if (has_video) {
+            st.is_playing = video_player.is_playing() ? 1 : 0;
+            st.position_sec = video_player.position_sec;
+            st.duration_sec = video_player.duration_sec;
+            write_cstr(st.media_path, sizeof(st.media_path), video_player.active_path);
+        }
+        return st;
+    }
+
+    void publish_core_media_telemetry() {
+        if (!core) return;
+        const double now = CACurrentMediaTime();
+        if (now - last_telemetry_publish_time < 0.20) return;
+        last_telemetry_publish_time = now;
+        const PrezentMediaTransportState st = build_media_transport_state();
+        PrezentCoreMediaTelemetry ct{};
+        ct.has_media = st.has_media;
+        ct.is_video = st.is_video;
+        ct.is_playing = st.is_playing;
+        ct.is_foreground = st.is_foreground;
+        ct.is_looping = st.is_looping;
+        ct.is_muted = st.is_muted;
+        ct.end_action = st.end_action;
+        ct.position_sec = st.position_sec;
+        ct.duration_sec = st.duration_sec;
+        ct.volume = st.volume;
+        write_cstr(ct.media_path, sizeof(ct.media_path), st.media_path);
+        prezent_publish_media_telemetry(core, &ct);
+    }
+
+    bool update_screen_overlay(
+        const PrezentRenderSnapshot& snap,
+        uint64_t& cur_rev,
+        bool& has_presented,
+        bool& trans_active,
+        id<MTLTexture> __strong& prev_tex,
+        id<MTLTexture> __strong& cur_tex,
+        std::chrono::steady_clock::time_point& trans_start,
+        float& trans_dur_sec,
+        float& out_alpha) {
+        bool ok = true;
+        if (snap.frame_revision != cur_rev) {
+            id<MTLTexture> next = nil;
+            ok = rasterize_slide_overlay(core, device, snap, 1920, 1080, &next);
+            if (!ok && !overlay_failure_noticed) {
+                feedback->post("Slide text couldn't be drawn (graphics memory full?).");
+            }
+            overlay_failure_noticed = !ok;
+            if (ok) {
+                id<MTLTexture> previous = cur_tex;
+                cur_tex = next;
+                cur_rev = snap.frame_revision;
+                if (snap.transition_duration_ms == 0 || snap.transition_kind == PREZENT_TRANSITION_CUT || !has_presented || (previous == nil && next == nil)) {
+                    prev_tex = nil;
+                    trans_active = false;
+                    trans_dur_sec = 0.0f;
+                } else {
+                    prev_tex = previous;
+                    trans_active = true;
+                    trans_dur_sec = static_cast<float>(snap.transition_duration_ms) / 1000.0f;
+                    trans_start = std::chrono::steady_clock::now();
+                }
+                has_presented = true;
+            }
+        }
+
+        out_alpha = 1.0f;
+        if (trans_active && trans_dur_sec > 0.001f) {
+            const float elapsed = std::chrono::duration<float>(
+                std::chrono::steady_clock::now() - trans_start).count();
+            const float lin = std::clamp(elapsed / trans_dur_sec, 0.0f, 1.0f);
+            out_alpha = lin * lin * (3.0f - 2.0f * lin);
+            if (lin >= 1.0f) {
+                prev_tex = nil;
+                trans_active = false;
+                out_alpha = 1.0f;
+            }
+        } else {
+            prev_tex = nil;
+            trans_active = false;
+        }
+        return ok;
     }
 
     PrezentStatus present() {
@@ -2735,63 +3540,20 @@ struct PrezentRenderer {
         }
 
         sync_media(snap);
+        drain_remote_media_commands();
         sync_broadcast_and_audio(snap);
 
         const bool mute_video = snap.is_blackout || snap.is_logo_active ||
                                 (snap.active_layers_mask & PREZENT_LAYER_MEDIA) == 0;
-        video_player.set_muted(mute_video);
+        video_player.apply_audio_state(mute_video);
 
-        bool overlay_ok = true;
-        if (snap.frame_revision != cached_revision) {
-            id<MTLTexture> next = nil;
-            overlay_ok = rasterize_slide_overlay(core, device, snap, 1920, 1080, &next);
-            if (!overlay_ok && !overlay_failure_noticed) {
-                feedback->post("Slide text couldn't be drawn (graphics memory full?).");
-            }
-            overlay_failure_noticed = !overlay_ok;
-            // On failure (no VRAM for the texture) keep the current slide and retry on the next frame;
-            // caching the revision here would leave the text missing until the next slide change.
-            if (overlay_ok) {
-                id<MTLTexture> previous = cached_slide_tex;
-                cached_slide_tex = next;
-                cached_revision = snap.frame_revision;
-                // Keep cold-start first slide instant; after that allow smooth crossfade, fade-out, and fade-in from blank.
-                if (snap.transition_duration_ms == 0 || !has_presented_slide || (previous == nil && next == nil)) {
-                    prev_slide_tex = nil;
-                    transition_active = false;
-                    transition_duration_sec = 0.0f;
-                } else {
-                    prev_slide_tex = previous;
-                    transition_active = true;
-                    transition_duration_sec = static_cast<float>(snap.transition_duration_ms) / 1000.0f;
-                    transition_start = std::chrono::steady_clock::now();
-                }
-                has_presented_slide = true;
-            }
-        }
-
-        float alpha_t = 1.0f;
-        if (transition_active && transition_duration_sec > 0.001f) {
-            const float elapsed = std::chrono::duration<float>(
-                std::chrono::steady_clock::now() - transition_start).count();
-            const float lin = std::clamp(elapsed / transition_duration_sec, 0.0f, 1.0f);
-            // Smoothstep S-curve for silky broadcast dissolve
-            alpha_t = lin * lin * (3.0f - 2.0f * lin);
-            if (lin >= 1.0f) {
-                prev_slide_tex = nil;
-                transition_active = false;
-                alpha_t = 1.0f;
-            }
-        } else {
-            prev_slide_tex = nil;
-            transition_active = false;
-        }
-
+        // 1. Decode Camera + Video ONCE per frame (shared across all simultaneous physical outputs + preview + recorder!)
         const MetalVideoFrame camera_frame = (camera_wanted && camera_capture)
             ? [camera_capture currentFrame]
             : MetalVideoFrame{};
         bool video_got_new_frame = false;
-        const MetalVideoFrame video_frame = video_player.acquire_current_frame(&video_got_new_frame);
+        bool video_finished_nonlooping = false;
+        const MetalVideoFrame video_frame = video_player.acquire_current_frame(&video_got_new_frame, &video_finished_nonlooping);
         if (video_got_new_frame && clear_still_on_video_frame) {
             still_bg_tex = nil;
             still_bg_w = 0;
@@ -2800,6 +3562,16 @@ struct PrezentRenderer {
             still_bg_subsampled = false;
             clear_still_on_video_frame = false;
         }
+        if (video_finished_nonlooping && core) {
+            if (video_player.end_action == PREZENT_MEDIA_END_CLEAR) {
+                prezent_clear_layers(core, PREZENT_LAYER_MEDIA);
+            } else if (video_player.end_action == PREZENT_MEDIA_END_NEXT_SLIDE) {
+                prezent_clear_layers(core, PREZENT_LAYER_MEDIA);
+                prezent_next_slide(core);
+            }
+        }
+        publish_core_media_telemetry();
+
         const bool use_still = (still_bg_tex != nil) &&
                                (clear_still_on_video_frame || video_player.active_path.empty());
         const MetalVideoFrame media_frame = use_still
@@ -2807,40 +3579,94 @@ struct PrezentRenderer {
             : video_frame;
         const bool media_is_ycocg = use_still ? still_bg_is_ycocg : false;
 
-        // Audience (projector) output FIRST: a slow or stalled preview drawable must never delay it.
-        // Check each display's own sleep state independently so clamshell mode (laptop lid closed,
-        // projector awake) never freezes the sanctuary display.
+        // 2. Preview screen overlay update
+        float preview_alpha = 1.0f;
+        bool overlay_ok = update_screen_overlay(
+            snap, cached_revision, has_presented_slide, transition_active,
+            prev_slide_tex, cached_slide_tex, transition_start, transition_duration_sec, preview_alpha);
+
+        // 3. Render ALL open physical display outputs FIRST (Sanctuary HDMI + Native Stage HDMI + Lobby/Livestream HDMI!)
         bool outputs_ok = true;
-        CAMetalLayer* prev = preview_layer;
-        if (audience_layer && audience_display_connected) {
-            if (audience_display_id != 0 && CGDisplayIsAsleep(audience_display_id)) {
+        bool has_stage_output = false;
+        const MetalVideoFrame empty_vf{};
+        for (const std::string& sid : output_order) {
+            auto it = screen_outputs.find(sid);
+            if (it == screen_outputs.end() || !it->second) continue;
+            ScreenOutputTarget& target = *it->second;
+            if (!target.layer || !target.display_connected) continue;
+            if (target.display_id != 0 && CGDisplayIsAsleep(target.display_id)) {
                 outputs_ok = false;
+                continue;
+            }
+            if (target.role == "stage") {
+                has_stage_output = true;
+                PrezentStageSnapshot st_snap{};
+                if (prezent_get_stage_snapshot(core, &st_snap) == PREZENT_OK) {
+                    const uint64_t sh = stage_snapshot_hash(st_snap);
+                    if (sh != target.cached_stage_hash || !target.cached_slide_tex) {
+                        constexpr uint32_t kStageW = 1920;
+                        constexpr uint32_t kStageH = 1080;
+                        std::vector<uint8_t> stage_px(static_cast<size_t>(kStageW) * kStageH * 4, 0);
+                        if (prezent_render_stage_display_bitmap(core, kStageW, kStageH, stage_px.data(), stage_px.size()) == PREZENT_OK) {
+                            id<MTLTexture> tex = new_overlay_texture(device, kStageW, kStageH, stage_px.data(), static_cast<size_t>(kStageW) * 4);
+                            if (tex) {
+                                target.cached_slide_tex = tex;
+                                target.cached_stage_hash = sh;
+                            }
+                        }
+                    }
+                    PrezentRenderSnapshot stage_pass_snap{};
+                    stage_pass_snap.active_layers_mask = PREZENT_LAYER_SLIDE;
+                    stage_pass_snap.transparent_background = false;
+                    stage_pass_snap.is_blackout = false;
+                    const bool ok = render_to_layer(
+                        target.layer, target.in_flight_sem, target.pacing,
+                        stage_pass_snap, identity_warp(), empty_vf, empty_vf, false,
+                        target.cached_slide_tex, nil, 1.0f);
+                    outputs_ok = ok && outputs_ok;
+                }
             } else {
-                outputs_ok = render_to_layer(
-                    audience_layer, audience_in_flight_sem, audience_pacing,
-                    snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
+                PrezentRenderSnapshot scr_snap{};
+                if (prezent_get_screen_render_snapshot(core, target.screen_id.c_str(), &scr_snap) != PREZENT_OK) {
+                    scr_snap = snap;
+                }
+                prezent_get_screen_warp(core, target.screen_id.c_str(), &target.warp);
+                float scr_alpha = 1.0f;
+                const bool scr_overlay_ok = update_screen_overlay(
+                    scr_snap, target.cached_revision, target.has_presented_slide, target.transition_active,
+                    target.prev_slide_tex, target.cached_slide_tex, target.transition_start, target.transition_duration_sec, scr_alpha);
+                overlay_ok = overlay_ok && scr_overlay_ok;
+                const bool ok = render_to_layer(
+                    target.layer, target.in_flight_sem, target.pacing,
+                    scr_snap, target.warp, camera_frame, media_frame, media_is_ycocg,
+                    target.cached_slide_tex, target.prev_slide_tex, scr_alpha);
+                outputs_ok = ok && outputs_ok;
             }
         }
-        if (prev) {
+        if (has_stage_output || ndi_screen_id == "screen_stage") {
+            last_stage_clock_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+        }
+
+        // 4. Embedded Live Monitor preview surface
+        if (CAMetalLayer* prev = preview_layer) {
             if (CGDisplayIsAsleep(CGMainDisplayID())) {
                 outputs_ok = false;
             } else {
                 outputs_ok = render_to_layer(
                     prev, preview_in_flight_sem, preview_pacing,
-                    snap, camera_frame, media_frame, media_is_ycocg, alpha_t) && outputs_ok;
+                    snap, cached_warp, camera_frame, media_frame, media_is_ycocg,
+                    cached_slide_tex, prev_slide_tex, preview_alpha) && outputs_ok;
             }
         }
 
-        // Off-screen composite straight into the recorder's pixel buffer, only while a recording is taking
-        // frames. (It used to also fill a "Syphon" IOSurface that nothing published or read - on every
-        // frame for the rest of the show once any recording had been started.) The recorder hands out at
-        // most three targets at a time, which bounds this queue when no layer is attached.
+        // 5. Zero-Copy Program Recorder offscreen pass
         id<MTLTexture> recMtlTex = nil;
         PrezentVideoFrameBacking* recTarget = queue ? program_recorder.acquire_gpu_render_target(&recMtlTex) : nil;
         if (id<MTLCommandBuffer> offCmd = recTarget ? [queue commandBuffer] : nil) {
-            encode_composite_pass(offCmd, recMtlTex, snap, camera_frame, media_frame, media_is_ycocg, alpha_t);
+            encode_composite_pass(offCmd, recMtlTex, snap, cached_warp, camera_frame, media_frame, media_is_ycocg,
+                                  cached_slide_tex, prev_slide_tex, preview_alpha);
             ++offscreen_passes;
-            // Appended from the completion handler: the render thread no longer waits for the GPU.
             program_recorder.append_when_rendered(offCmd, recTarget);
             id camera_backing = camera_frame.backing;
             id media_backing = media_frame.backing;
@@ -2878,14 +3704,9 @@ void prezent_render_destroy(PrezentRenderer* renderer) try {
     if (!renderer) return;
     // Mark dead first so any queued main-thread screen/transition blocks bail out before teardown.
     renderer->alive->store(false, std::memory_order_release);
-    if (renderer->audience_window || renderer->screen_observers) {
+    if (!renderer->screen_outputs.empty() || renderer->app_screen_observer) {
         auto teardown_ui = ^{
-            renderer->stop_observing_screens();
-            if (renderer->audience_window) {
-                [renderer->audience_window orderOut:nil];
-                renderer->audience_window = nil;
-                renderer->audience_layer = nil;
-            }
+            renderer->close_all_screen_outputs();
         };
         if ([NSThread isMainThread]) {
             teardown_ui();
@@ -2969,61 +3790,11 @@ PrezentStatus prezent_render_attach_preview_surface(
 PrezentStatus prezent_render_open_audience_output(
     PrezentRenderer* renderer,
     int32_t display_index) try {
-    if (!renderer) return PREZENT_ERR_INVALID_ARG;
-
-    NSArray<NSScreen*>* screens = [NSScreen screens];
-    // -1 (auto) with a single display: refuse rather than cover the operator's only screen.
-    const int32_t idx = pick_audience_display(PrezentRenderer::attached_display_ids(screens), display_index);
-    if (idx < 0) return PREZENT_ERR_NOT_FOUND;
-
-    NSScreen* screen = screens[static_cast<NSUInteger>(idx)];
-    NSRect frame = screen.frame;
-
-    if (!renderer->audience_window) {
-        NSWindow* win = [[NSWindow alloc] initWithContentRect:frame
-                                                    styleMask:NSWindowStyleMaskBorderless
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
-        win.level = CGShieldingWindowLevel();
-        win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                 NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                 NSWindowCollectionBehaviorStationary;
-        win.backgroundColor = [NSColor blackColor];
-        win.opaque = YES;
-        win.hasShadow = NO;
-        win.canHide = NO;  // Cmd-H / "Hide Others" must never take the projector output down
-        win.hidesOnDeactivate = NO;
-
-        NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
-        content.wantsLayer = YES;
-        CAMetalLayer* layer = [CAMetalLayer layer];
-        configure_metal_layer(layer, renderer->device, &renderer->video_config);
-        layer.frame = content.bounds;
-        content.layer = layer;
-        win.contentView = content;
-
-        renderer->audience_window = win;
-        renderer->audience_layer = layer;
-    }
-
-    renderer->place_audience_window(screens, static_cast<NSUInteger>(idx));
-    renderer->observe_screen_changes();
-    return prezent_render_present_frame(renderer);
+    return prezent_render_open_screen_output(renderer, "screen_main", display_index, "audience");
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
 
 PrezentStatus prezent_render_close_audience_output(PrezentRenderer* renderer) try {
-    if (!renderer) return PREZENT_ERR_INVALID_ARG;
-    renderer->stop_observing_screens();
-    if (renderer->audience_window) {
-        [renderer->audience_window orderOut:nil];
-        renderer->audience_window = nil;
-        renderer->audience_layer = nil;
-    }
-    renderer->audience_display_id = 0;
-    renderer->audience_companion_ids.clear();
-    renderer->audience_display_connected = false;
-    renderer->audience_display_name.clear();
-    return PREZENT_OK;
+    return prezent_render_close_screen_output(renderer, "screen_main");
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
 
 PrezentStatus prezent_render_set_video_config(
@@ -3035,12 +3806,15 @@ PrezentStatus prezent_render_set_video_config(
         clean.target_refresh_hz = std::clamp<uint32_t>(clean.target_refresh_hz, 24, 240);
     }
     renderer->video_config = clean;
-    renderer->display_refresh_hz = detect_macos_display_refresh_hz(renderer->audience_window);
+    PrezentRenderer::ScreenOutputTarget* main_out = renderer->main_output();
+    renderer->display_refresh_hz = detect_macos_display_refresh_hz(main_out ? main_out->window : nil);
     if (CAMetalLayer* prev = renderer->preview_layer) {
         configure_metal_layer(prev, renderer->device, &renderer->video_config);
     }
-    if (renderer->audience_layer) {
-        configure_metal_layer(renderer->audience_layer, renderer->device, &renderer->video_config);
+    for (auto& [sid, target] : renderer->screen_outputs) {
+        if (target && target->layer) {
+            configure_metal_layer(target->layer, renderer->device, &renderer->video_config);
+        }
     }
     return PREZENT_OK;
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
@@ -3093,12 +3867,24 @@ PrezentStatus prezent_render_get_playback_telemetry(
 bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) try {
     if (!renderer) return false;
     if (renderer->media->in_flight.load(std::memory_order_acquire)) return true;
-    if (!renderer->video_player.active_path.empty()) return true;
+    if (!renderer->video_player.active_path.empty() && renderer->video_player.is_playing()) return true;
     // Also while the camera is still starting, interrupted or being retried: its frames arrive from another
     // queue, so only a running loop shows them the moment it (re)appears. A lost camera costs a plain present.
     if (renderer->camera_wanted) return true;
-    if (renderer->transition_active || renderer->prev_slide_tex != nil) return true;
+    if (renderer->any_transition_active()) return true;
     if (renderer->program_recorder.is_active()) return true;
+    // Refresh native Stage Display / Stage NDI once per second as wall-clock & timers advance.
+    bool stage_active = (renderer->ndi_was_active && renderer->ndi_screen_id == "screen_stage");
+    if (!stage_active) {
+        for (const auto& [sid, tgt] : renderer->screen_outputs) {
+            if (tgt && tgt->role == "stage" && tgt->display_connected) { stage_active = true; break; }
+        }
+    }
+    if (stage_active) {
+        const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (now_sec != renderer->last_stage_clock_sec) return true;
+    }
     if (!renderer->core) return false;
     // Self-consistent with core: whatever changed the output since the last rendered frame (LAN remote,
     // MIDI, timers, a failed overlay upload) still needs a present, whoever caused it.
@@ -3133,14 +3919,162 @@ PrezentStatus prezent_render_get_output_status(const PrezentRenderer* renderer, 
     PrezentRenderOutputStatus st{};
     const std::vector<uint32_t> ids = PrezentRenderer::attached_display_ids([NSScreen screens]);
     st.display_count = static_cast<int32_t>(ids.size());
-    if (renderer->audience_window) {
+    if (const PrezentRenderer::ScreenOutputTarget* main_out = renderer->main_output(); main_out && main_out->window) {
         st.is_open = 1;
-        st.display_connected = renderer->audience_display_connected ? 1 : 0;
-        st.is_on_primary = (st.display_connected && !ids.empty() && ids[0] == renderer->audience_display_id) ? 1 : 0;
-        st.display_id = renderer->audience_display_id;
-        write_cstr(st.display_name, sizeof(st.display_name), renderer->audience_display_name);
+        st.display_connected = main_out->display_connected ? 1 : 0;
+        st.is_on_primary = (st.display_connected && !ids.empty() && ids[0] == main_out->display_id) ? 1 : 0;
+        st.display_id = main_out->display_id;
+        write_cstr(st.display_name, sizeof(st.display_name), main_out->display_name);
     }
     *out_status = st;
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+/* ---- Tier 1.3: Multi-Output Physical & Virtual Screen API ---- */
+
+PrezentStatus prezent_render_open_screen_output(
+    PrezentRenderer* renderer,
+    const char* screen_id,
+    int32_t display_index,
+    const char* role) try {
+    if (!renderer || !screen_id || screen_id[0] == '\0') return PREZENT_ERR_INVALID_ARG;
+    const std::string sid(screen_id);
+    const std::string resolved_role = PrezentRenderer::infer_role(sid, role);
+    return renderer->open_screen_output(sid, display_index, resolved_role);
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_close_screen_output(
+    PrezentRenderer* renderer,
+    const char* screen_id) try {
+    if (!renderer || !screen_id || screen_id[0] == '\0') return PREZENT_ERR_INVALID_ARG;
+    return renderer->close_screen_output(screen_id);
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_close_all_screen_outputs(PrezentRenderer* renderer) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    renderer->close_all_screen_outputs();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_render_list_active_outputs(
+    const PrezentRenderer* renderer,
+    PrezentScreenOutputInfo* out_outputs,
+    int32_t max_outputs) try {
+    if (!renderer || !out_outputs || max_outputs <= 0) return 0;
+    const std::vector<uint32_t> ids = PrezentRenderer::attached_display_ids([NSScreen screens]);
+    int32_t count = 0;
+    for (const std::string& sid : renderer->output_order) {
+        if (count >= max_outputs) break;
+        auto it = renderer->screen_outputs.find(sid);
+        if (it == renderer->screen_outputs.end() || !it->second || !it->second->window) continue;
+        const auto& tgt = *it->second;
+        PrezentScreenOutputInfo info{};
+        write_cstr(info.screen_id, sizeof(info.screen_id), tgt.screen_id);
+        write_cstr(info.role, sizeof(info.role), tgt.role);
+        info.display_index = tgt.display_index;
+        info.display_id = tgt.display_id;
+        if (tgt.layer) {
+            info.width = static_cast<int32_t>(tgt.layer.drawableSize.width);
+            info.height = static_cast<int32_t>(tgt.layer.drawableSize.height);
+        }
+        info.is_open = 1;
+        info.display_connected = tgt.display_connected ? 1 : 0;
+        info.is_on_primary = (tgt.display_connected && !ids.empty() && ids[0] == tgt.display_id) ? 1 : 0;
+        write_cstr(info.display_name, sizeof(info.display_name), tgt.display_name);
+        out_outputs[count++] = info;
+    }
+    return count;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return 0; }
+
+PrezentStatus prezent_render_set_ndi_screen_id(
+    PrezentRenderer* renderer,
+    const char* screen_id) try {
+    if (!renderer || !screen_id || screen_id[0] == '\0') return PREZENT_ERR_INVALID_ARG;
+    renderer->ndi_screen_id = screen_id;
+    renderer->ndi_pushed_revision = 0;
+    renderer->ndi_stage_hash = 0;
+    renderer->rendered_state_revision = UINT64_MAX;
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_get_ndi_screen_id(
+    const PrezentRenderer* renderer,
+    char* out_screen_id,
+    size_t cap) try {
+    if (!renderer || !out_screen_id || cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_screen_id, cap, renderer->ndi_screen_id);
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+/* ---- Tier 1.4: Media Playback Transport API ---- */
+
+PrezentStatus prezent_render_media_play(PrezentRenderer* renderer) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.play();
+    renderer->last_telemetry_publish_time = 0.0;
+    renderer->publish_core_media_telemetry();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_media_pause(PrezentRenderer* renderer) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.pause();
+    renderer->last_telemetry_publish_time = 0.0;
+    renderer->publish_core_media_telemetry();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_media_seek(PrezentRenderer* renderer, double seconds) try {
+    if (!renderer || !std::isfinite(seconds)) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.seek(seconds);
+    renderer->rendered_state_revision = UINT64_MAX;
+    renderer->last_telemetry_publish_time = 0.0;
+    renderer->publish_core_media_telemetry();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_media_set_volume(PrezentRenderer* renderer, float volume_0_to_1) try {
+    if (!renderer || !std::isfinite(volume_0_to_1)) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.set_volume(volume_0_to_1);
+    renderer->last_telemetry_publish_time = 0.0;
+    renderer->publish_core_media_telemetry();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_media_set_muted(PrezentRenderer* renderer, bool muted) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.set_user_muted(muted);
+    renderer->video_player.apply_audio_state(false);
+    renderer->last_telemetry_publish_time = 0.0;
+    renderer->publish_core_media_telemetry();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_media_set_loop(PrezentRenderer* renderer, bool loop_enabled) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.set_loop(loop_enabled);
+    renderer->last_telemetry_publish_time = 0.0;
+    renderer->publish_core_media_telemetry();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_media_set_trim(PrezentRenderer* renderer, double in_sec, double out_sec) try {
+    if (!renderer || !std::isfinite(in_sec) || !std::isfinite(out_sec)) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.set_trim(in_sec, out_sec);
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_media_set_end_action(PrezentRenderer* renderer, uint8_t end_action) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    renderer->video_player.set_end_action(end_action);
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_get_media_transport_state(
+    const PrezentRenderer* renderer,
+    PrezentMediaTransportState* out_state) try {
+    if (!renderer || !out_state) return PREZENT_ERR_INVALID_ARG;
+    *out_state = renderer->build_media_transport_state();
     return PREZENT_OK;
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
 

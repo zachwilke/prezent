@@ -545,6 +545,10 @@ public struct SlideDeckPanel: View {
 
             Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
+            if !slides.isEmpty && !store.selectedItemId.isEmpty && (directFireLive || headerTitle.lowercased().contains("preview")) {
+                SongArrangementBar(store: store)
+            }
+
             ScrollView {
                 switch store.slideViewMode {
                 case .grid:
@@ -588,6 +592,7 @@ public struct SlideDeckPanel: View {
                             )
                             .onTapGesture { triggerSlideTap(slide) }
                             .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
+                            .contextMenu { slideContextMenu(slide) }
                         }
                     }
                     .padding(12)
@@ -624,6 +629,7 @@ public struct SlideDeckPanel: View {
                                     .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2.5 : 1)
                             )
                             .onTapGesture { triggerSlideTap(slide) }
+                            .contextMenu { slideContextMenu(slide) }
                         }
                     }
                     .padding(12)
@@ -631,6 +637,50 @@ public struct SlideDeckPanel: View {
             }
         }
         .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
+    }
+
+    @ViewBuilder
+    private func slideContextMenu(_ slide: SlideModel) -> some View {
+        Button("Fire Slide Live") { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
+        Button("Quick Edit Slide…") { store.quickEditSlide = slide }
+        Divider()
+        Button("Insert Blank Slide After") {
+            store.insertSlide(
+                itemId: slide.itemId,
+                atMasterIndex: slide.masterIndex + 1,
+                groupLabel: slide.groupLabel,
+                groupColorHex: slide.groupColorHex,
+                text: "",
+                notes: ""
+            )
+        }
+        Button("Duplicate Slide") {
+            store.insertSlide(
+                itemId: slide.itemId,
+                atMasterIndex: slide.masterIndex + 1,
+                groupLabel: slide.groupLabel,
+                groupColorHex: slide.groupColorHex,
+                text: slide.text,
+                notes: slide.notes
+            )
+        }
+        Button("Delete Slide", role: .destructive) {
+            store.deleteSlide(itemId: slide.itemId, masterSlideIndex: slide.masterIndex)
+        }
+        if !store.macros.isEmpty {
+            Divider()
+            Menu("Add Action (Attach Macro)") {
+                ForEach(store.macros) { macro in
+                    Button(macro.name) {
+                        store.attachMacroToSlide(itemId: slide.itemId, slideIndex: slide.masterIndex, macroId: macro.id)
+                    }
+                }
+            }
+        }
+        Divider()
+        Button("Edit Full Song in Reflow / Lyric Editor") {
+            store.openExistingSongInLyricEditor(itemId: slide.itemId)
+        }
     }
 
     private func triggerSlideTap(_ slide: SlideModel) {
@@ -704,22 +754,7 @@ public struct SlideDeckPanel: View {
                 )
         )
         .onTapGesture { triggerSlideTap(slide) }
-        .contextMenu {
-            Button("Fire Slide Live") { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
-            if !store.macros.isEmpty {
-                Menu("Add Action (Attach Macro)") {
-                    ForEach(store.macros) { macro in
-                        Button(macro.name) {
-                            store.attachMacroToSlide(itemId: slide.itemId, slideIndex: slide.index, macroId: macro.id)
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button("Edit in Reflow / Lyric Editor") {
-                store.openExistingSongInLyricEditor(itemId: slide.itemId)
-            }
-        }
+        .contextMenu { slideContextMenu(slide) }
     }
 }
 
@@ -1444,11 +1479,11 @@ public struct MediaResourcePanel: View {
     @ObservedObject private var dragCoordinator = PrezentDragCoordinator.shared
 
     public var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             BoothIconButton(
                 systemImage: "film",
-                label: "Choose Media…",
-                tooltip: "Choose 4K/8K Motion Loop, ProRes, HAP, RAW or High-Res Image (or drop files from Finder)",
+                label: "Background Loop…",
+                tooltip: "Choose 4K/8K Motion Loop, ProRes, HAP, RAW or High-Res Image (muted loop behind lyrics)",
                 tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
                 isProminent: true
             ) {
@@ -1456,10 +1491,33 @@ public struct MediaResourcePanel: View {
                 var types: [UTType] = [.movie, .mpeg4Movie, .quickTimeMovie, .image, .png, .jpeg, .tiff, .heic, .rawImage]
                 if let hap = UTType(filenameExtension: "hap") { types.append(hap) }
                 panel.allowedContentTypes = types
-                panel.prompt = "Set Live Background"
+                panel.prompt = "Set Background Loop"
                 if panel.runModal() == .OK, let url = panel.url {
-                    store.setActiveMediaBackground(url.path)
+                    store.setActiveMedia(url.path, foreground: false, endAction: 1)
                 }
+            }
+
+            BoothIconButton(
+                systemImage: "play.rectangle.fill",
+                label: "Play Foreground Video…",
+                tooltip: "Play an announcement or bumper video once with audio and full transport controls",
+                tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor
+            ) {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+                panel.prompt = "Play Foreground Video"
+                if panel.runModal() == .OK, let url = panel.url {
+                    store.setActiveMedia(url.path, foreground: true, endAction: 0)
+                }
+            }
+
+            BoothIconButton(
+                systemImage: "folder.badge.gearshape",
+                label: "Smart Library (\(store.mediaAssets.count))",
+                tooltip: "Open Watch Folders & Smart Media Library (auto-scanned Motion, Stills, Announcements, Videos)",
+                tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor
+            ) {
+                store.showWatchFoldersSheet = true
             }
 
             if store.isMediaBusy {

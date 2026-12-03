@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <random>
 #include <string>
@@ -215,20 +216,55 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
         if (post) return method_not_allowed(kReadOnly);
         return HttpResponse{200, "text/html; charset=utf-8", StageServer::remote_html()};
     }
+    if (path == "/captions") {
+        if (post) return method_not_allowed(kReadOnly);
+        return HttpResponse{200, "text/html; charset=utf-8", StageServer::captions_html()};
+    }
+    if (path == "/api/captions/state") {
+        if (post) return method_not_allowed(kReadOnly);
+        const PrezentProductionStatus ps = production_status();
+        const auto lines = caption_transcript_lines();
+        std::string json = "{";
+        json += "\"enabled\":" + std::string(ps.live_captions_enabled ? "true" : "false") + ",";
+        json += "\"locale\":\"" + StageServer::json_escape(ps.active_locale) + "\",";
+        json += "\"text\":\"" + StageServer::json_escape(ps.active_caption_text) + "\",";
+        json += "\"history\":[";
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i > 0) json += ",";
+            json += "\"" + StageServer::json_escape(lines[i]) + "\"";
+        }
+        json += "]}";
+        return HttpResponse{200, "application/json; charset=utf-8", json};
+    }
     if (path == "/api/stage/state" || path == "/v1/stage/state") {
         if (post) return method_not_allowed(kReadOnly);
         const PrezentStageSnapshot s = stage_snapshot();
+        const PrezentStageLayoutConfig layout = active_stage_layout();
         std::string json = "{";
         json += "\"layout\":\"" + StageServer::json_escape(s.layout_name) + "\",";
         json += "\"current_slide\":\"" + StageServer::json_escape(s.current_slide_text) + "\",";
+        json += "\"current_secondary\":\"" + StageServer::json_escape(s.current_secondary_text) + "\",";
+        json += "\"current_chords\":\"" + StageServer::json_escape(s.current_chords_text) + "\",";
         json += "\"current_group\":\"" + StageServer::json_escape(s.current_group_label) + "\",";
         json += "\"next_slide\":\"" + StageServer::json_escape(s.next_slide_text) + "\",";
+        json += "\"next_chords\":\"" + StageServer::json_escape(s.next_chords_text) + "\",";
         json += "\"next_group\":\"" + StageServer::json_escape(s.next_group_label) + "\",";
+        json += "\"song_key\":\"" + StageServer::json_escape(s.song_key) + "\",";
+        json += "\"slide_progress\":" + std::to_string(s.slide_progress_0_to_1) + ",";
         json += "\"notes\":\"" + StageServer::json_escape(s.slide_notes) + "\",";
         json += "\"stage_message\":\"" + StageServer::json_escape(s.stage_message) + "\",";
         json += "\"clock\":\"" + StageServer::json_escape(s.system_clock) + "\",";
         json += "\"timer\":\"" + StageServer::json_escape(s.primary_timer_text) + "\",";
-        json += "\"timer_overrun\":" + std::string(s.timer_is_overrun ? "true" : "false") + "}";
+        json += "\"timer_overrun\":" + std::string(s.timer_is_overrun ? "true" : "false") + ",";
+        json += "\"layout_widgets\":[";
+        const int32_t wn = std::clamp<int32_t>(layout.widget_count, 0, 8);
+        for (int32_t i = 0; i < wn; ++i) {
+            if (i > 0) json += ",";
+            const auto& w = layout.widgets[i];
+            json += "{\"id\":\"" + StageServer::json_escape(w.widget_id) + "\",\"visible\":" +
+                    std::string(w.visible ? "true" : "false") + "}";
+        }
+        json += "]}";
         return HttpResponse{200, "application/json; charset=utf-8", json};
     }
 
@@ -287,7 +323,7 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
             if (sched_json.size() > 1) sched_json += ",";
             if (active_item_id.empty()) active_item_id = entry->item_id;
             if (entry->item_id == snap.live_item_id) live_item_title = entry->display_title;
-            const int32_t sc = item_slide_count(entry->item_id);
+            const int32_t sc = static_cast<int32_t>(list_effective_slides(entry->item_id).size());
             sched_json += "{\"index\":" + std::to_string(i)
                 + ",\"item_id\":\"" + StageServer::json_escape(entry->item_id)
                 + "\",\"title\":\"" + StageServer::json_escape(entry->display_title)
@@ -297,19 +333,20 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
         sched_json += "]";
 
         std::string slides_json = "[";
-        const int32_t deck_count = active_item_id.empty() ? 0 : item_slide_count(active_item_id);
-        for (int32_t i = 0; i < deck_count; ++i) {
-            auto sl = item_slide_at(active_item_id, i);
-            if (!sl.has_value()) continue;
+        const auto eff_deck = active_item_id.empty() ? std::vector<PrezentEffectiveSlideInfo>{} : list_effective_slides(active_item_id);
+        for (size_t i = 0; i < eff_deck.size(); ++i) {
+            const auto& sl = eff_deck[i];
             if (slides_json.size() > 1) slides_json += ",";
-            slides_json += "{\"index\":" + std::to_string(i)
-                + ",\"group_label\":\"" + StageServer::json_escape(sl->group_label)
-                + "\",\"group_color\":\"" + StageServer::json_escape(sl->group_color)
-                + "\",\"text\":\"" + StageServer::json_escape(sl->plain_text) + "\"}";
+            slides_json += "{\"index\":" + std::to_string(sl.effective_index)
+                + ",\"master_index\":" + std::to_string(sl.master_slide_index)
+                + ",\"group_label\":\"" + StageServer::json_escape(sl.group_label)
+                + "\",\"group_color\":\"" + StageServer::json_escape(sl.group_color)
+                + "\",\"text\":\"" + StageServer::json_escape(sl.text) + "\"}";
         }
         slides_json += "]";
 
-        const int32_t live_slide_count = snap.live_item_id[0] != '\0' ? item_slide_count(snap.live_item_id) : 0;
+        const int32_t live_slide_count = snap.live_item_id[0] != '\0'
+            ? static_cast<int32_t>(list_effective_slides(snap.live_item_id).size()) : 0;
 
         const auto looks = list_looks();
         std::string looks_json = "[";
@@ -354,6 +391,19 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
         }
         props_json += "]";
 
+        const PrezentCoreMediaTelemetry mt = media_telemetry();
+        std::string media_json = "{";
+        media_json += "\"has_media\":" + std::string(mt.has_media ? "true" : "false") + ",";
+        media_json += "\"is_video\":" + std::string(mt.is_video ? "true" : "false") + ",";
+        media_json += "\"is_playing\":" + std::string(mt.is_playing ? "true" : "false") + ",";
+        media_json += "\"is_foreground\":" + std::string(mt.is_foreground ? "true" : "false") + ",";
+        media_json += "\"is_looping\":" + std::string(mt.is_looping ? "true" : "false") + ",";
+        media_json += "\"is_muted\":" + std::string(mt.is_muted ? "true" : "false") + ",";
+        media_json += "\"position_sec\":" + std::to_string(mt.position_sec) + ",";
+        media_json += "\"duration_sec\":" + std::to_string(mt.duration_sec) + ",";
+        media_json += "\"volume\":" + std::to_string(mt.volume) + ",";
+        media_json += "\"media_path\":\"" + StageServer::json_escape(mt.media_path) + "\"}";
+
         std::string json = "{";
         json += "\"version\":\"" + std::string(kCoreVersion) + "\",";
         json += "\"revision\":" + std::to_string(state_revision()) + ",";
@@ -375,6 +425,14 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
         json += "\"is_logo\":" + std::string(snap.is_logo_active ? "true" : "false") + ",";
         json += "\"stage_only\":" + std::string(stage_only_mode() ? "true" : "false") + ",";
         json += "\"active_layers_mask\":" + std::to_string(snap.active_layers_mask) + "},";
+        const auto pad = worship_pad_status();
+        std::string pad_json = "{";
+        pad_json += "\"active\":" + std::string(pad.active ? "true" : "false") + ",";
+        pad_json += "\"key\":\"" + StageServer::json_escape(pad.key_name) + "\",";
+        pad_json += "\"volume\":" + std::to_string(pad.volume) + "}";
+
+        json += "\"media\":" + media_json + ",";
+        json += "\"pad\":" + pad_json + ",";
         json += "\"stage_message\":\"" + StageServer::json_escape(stage.stage_message) + "\",";
         json += "\"clock\":\"" + StageServer::json_escape(stage.system_clock) + "\",";
         json += "\"primary_timer\":\"" + StageServer::json_escape(stage.primary_timer_text) + "\",";
@@ -403,7 +461,7 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
                 + ",\"item_id\":\"" + StageServer::json_escape(entry->item_id)
                 + "\",\"title\":\"" + StageServer::json_escape(entry->display_title)
                 + "\",\"kind\":\"" + StageServer::json_escape(entry->entry_kind)
-                + "\",\"slide_count\":" + std::to_string(item_slide_count(entry->item_id)) + "}";
+                + "\",\"slide_count\":" + std::to_string(list_effective_slides(entry->item_id).size()) + "}";
         }
         json += "]}";
         return HttpResponse{200, "application/json; charset=utf-8", json};
@@ -415,18 +473,15 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
         if (!percent_decode_path_segment(path.substr(9, path.size() - 9 - 7), item_id)) {
             return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"invalid item id\"}"};
         }
-        const int32_t n = item_slide_count(item_id);
+        const auto eff = list_effective_slides(item_id);
         std::string json = "{\"item_id\":\"" + StageServer::json_escape(item_id) + "\",\"slides\":[";
-        bool first = true;
-        for (int32_t i = 0; i < n; ++i) {
-            auto sl = item_slide_at(item_id, i);
-            if (!sl.has_value()) continue;
-            if (!first) json += ",";
-            first = false;
-            json += "{\"index\":" + std::to_string(i)
-                + ",\"group_label\":\"" + StageServer::json_escape(sl->group_label)
-                + "\",\"group_color\":\"" + StageServer::json_escape(sl->group_color)
-                + "\",\"text\":\"" + StageServer::json_escape(sl->plain_text) + "\"}";
+        for (size_t i = 0; i < eff.size(); ++i) {
+            if (i > 0) json += ",";
+            json += "{\"index\":" + std::to_string(eff[i].effective_index)
+                + ",\"master_index\":" + std::to_string(eff[i].master_slide_index)
+                + ",\"group_label\":\"" + StageServer::json_escape(eff[i].group_label)
+                + "\",\"group_color\":\"" + StageServer::json_escape(eff[i].group_color)
+                + "\",\"text\":\"" + StageServer::json_escape(eff[i].text) + "\"}";
         }
         json += "]}";
         return HttpResponse{200, "application/json; charset=utf-8", json};
@@ -509,6 +564,47 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
     if (path == "/v1/logo/toggle") return action([&] { set_logo(!render_snapshot().is_logo_active); });
     if (path == "/v1/stage_only/toggle") return action([&] { set_stage_only_mode(!stage_only_mode()); });
 
+    // Tier 1.4: Video & Media Transport Controls over LAN / Wi-Fi Phone Remote
+    if (path == "/v1/media/play") return action([&] { enqueue_media_command(PREZENT_MEDIA_CMD_PLAY, 0.0, false); });
+    if (path == "/v1/media/pause") return action([&] { enqueue_media_command(PREZENT_MEDIA_CMD_PAUSE, 0.0, false); });
+    if (path == "/v1/media/toggle") return action([&] { enqueue_media_command(PREZENT_MEDIA_CMD_TOGGLE, 0.0, false); });
+    if (path == "/v1/media/restart") return action([&] { enqueue_media_command(PREZENT_MEDIA_CMD_RESTART, 0.0, false); });
+    if (path == "/v1/media/mute") return action([&] { enqueue_media_command(PREZENT_MEDIA_CMD_SET_MUTED, 0.0, true); });
+    if (path == "/v1/media/unmute") return action([&] { enqueue_media_command(PREZENT_MEDIA_CMD_SET_MUTED, 0.0, false); });
+    if (path == "/v1/media/mute/toggle") return action([&] { enqueue_media_command(PREZENT_MEDIA_CMD_TOGGLE_MUTE, 0.0, false); });
+    if (path == "/v1/media/seek") {
+        if (!post) return method_not_allowed("POST");
+        double target_sec = 0.0;
+        bool has_param = false;
+        if (auto raw_sec = extract_query_param(request.query, "seconds")) {
+            std::string dec;
+            if (percent_decode_query_value(*raw_sec, dec, 32) && !dec.empty()) {
+                char* end = nullptr;
+                const double parsed = std::strtod(dec.c_str(), &end);
+                if (end && end != dec.c_str() && std::isfinite(parsed)) {
+                    target_sec = std::max(0.0, parsed);
+                    has_param = true;
+                }
+            }
+        }
+        if (auto raw_delta = extract_query_param(request.query, "delta")) {
+            std::string dec;
+            if (percent_decode_query_value(*raw_delta, dec, 32) && !dec.empty()) {
+                char* end = nullptr;
+                const double parsed = std::strtod(dec.c_str(), &end);
+                if (end && end != dec.c_str() && std::isfinite(parsed)) {
+                    target_sec = std::max(0.0, media_telemetry().position_sec + parsed);
+                    has_param = true;
+                }
+            }
+        }
+        if (!has_param) {
+            return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"seconds or delta parameter required\"}"};
+        }
+        enqueue_media_command(PREZENT_MEDIA_CMD_SEEK, target_sec, false);
+        return HttpResponse{200, "application/json; charset=utf-8", "{\"ok\":true}"};
+    }
+
     if (path == "/v1/message/clear") return action([&] { clear_message(); });
     if (path == "/v1/message/fire") {
         if (!post) return method_not_allowed("POST");
@@ -523,6 +619,29 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
             if (parse_nonneg_int32(*raw_sec, parsed)) seconds = std::min<int32_t>(parsed, 3600);
         }
         fire_message(text, seconds);
+        return HttpResponse{200, "application/json; charset=utf-8", "{\"ok\":true}"};
+    }
+
+    if (path == "/v1/pad/start") {
+        if (!post) return method_not_allowed("POST");
+        std::string key = "G";
+        float vol = 0.55f;
+        if (auto k = extract_query_param(request.query, "key")) {
+            percent_decode_query_value(*k, key, 16);
+        }
+        if (auto v = extract_query_param(request.query, "volume")) {
+            std::string vs;
+            if (percent_decode_query_value(*v, vs, 32) && !vs.empty()) {
+                vol = static_cast<float>(std::atof(vs.c_str()));
+            }
+        }
+        const PrezentStatus rc = start_worship_pad(key, vol, 2000, "bus_foh");
+        return HttpResponse{rc == PREZENT_OK ? 200 : 400, "application/json; charset=utf-8",
+                            rc == PREZENT_OK ? "{\"ok\":true}" : "{\"error\":\"invalid pad key\"}"};
+    }
+    if (path == "/v1/pad/stop") {
+        if (!post) return method_not_allowed("POST");
+        stop_worship_pad(2000);
         return HttpResponse{200, "application/json; charset=utf-8", "{\"ok\":true}"};
     }
 
@@ -614,6 +733,19 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
             if (rc != PREZENT_OK) return HttpResponse{404, "application/json; charset=utf-8", "{\"error\":\"timer not found\"}"};
             return HttpResponse{200, "application/json; charset=utf-8", "{\"ok\":true}"};
         }
+    }
+
+    if (path == "/v1/sync/state") {
+        if (post) return method_not_allowed(kReadOnly);
+        return HttpResponse{200, "application/json; charset=utf-8", sync_export_leader_state_json()};
+    }
+    if (path == "/v1/sync/delta") {
+        if (post) return method_not_allowed(kReadOnly);
+        std::string since;
+        if (auto raw = extract_query_param(request.query, "since")) {
+            (void)percent_decode_query_value(*raw, since, 64);
+        }
+        return HttpResponse{200, "application/json; charset=utf-8", sync_export_delta_json(since)};
     }
 
     return HttpResponse{404, "application/json; charset=utf-8", "{\"error\":\"not found\"}"};

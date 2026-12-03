@@ -4,6 +4,7 @@ import CPrezentCore
 import CPrezentEngine
 import Foundation
 import QuartzCore
+import Security
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -50,21 +51,48 @@ public struct SlideModel: Identifiable, Hashable {
     public let id: String
     public let itemId: String
     public let index: Int
+    public let masterIndex: Int
     public let groupLabel: String
     public let groupColorHex: String
     public let text: String
     public let mediaPath: String
     public let notes: String
+    public let secondaryText: String
+    public let chordsText: String
+    public let transitionKind: Int
+    public let hasTransitionOverride: Bool
+    public let transitionDurationMs: Int
 
-    public init(id: String, itemId: String, index: Int, groupLabel: String, groupColorHex: String, text: String, mediaPath: String = "", notes: String = "") {
+    public init(
+        id: String,
+        itemId: String,
+        index: Int,
+        masterIndex: Int? = nil,
+        groupLabel: String,
+        groupColorHex: String,
+        text: String,
+        mediaPath: String = "",
+        notes: String = "",
+        secondaryText: String = "",
+        chordsText: String = "",
+        transitionKind: Int = 1,
+        hasTransitionOverride: Bool = false,
+        transitionDurationMs: Int = 220
+    ) {
         self.id = id
         self.itemId = itemId
         self.index = index
+        self.masterIndex = masterIndex ?? index
         self.groupLabel = groupLabel
         self.groupColorHex = groupColorHex
         self.text = text
         self.mediaPath = mediaPath
         self.notes = notes
+        self.secondaryText = secondaryText
+        self.chordsText = chordsText
+        self.transitionKind = transitionKind
+        self.hasTransitionOverride = hasTransitionOverride
+        self.transitionDurationMs = transitionDurationMs
     }
 }
 
@@ -167,6 +195,59 @@ public struct AtemConfigModel: Equatable {
     public var dsk2OnAir: Bool = false
     public var commandsSent: UInt64 = 0
     public var lastStatus: String = "Idle"
+    public var connected: Bool = false
+    public var sessionId: UInt16 = 0
+}
+
+public struct WorshipPadModel: Equatable {
+    public var active: Bool = false
+    public var keyName: String = "G"
+    public var volume: Float = 0.55
+    public var crossfadeMs: Int = 2000
+    public var busId: String = "bus_foh"
+
+    public static let allKeys: [String] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+}
+
+public struct PcoServiceTypeModel: Identifiable, Equatable, Hashable {
+    public let id: String
+    public let name: String
+}
+
+public struct PcoPlanSummaryModel: Identifiable, Equatable, Hashable {
+    public let id: String
+    public let serviceTypeId: String
+    public let title: String
+    public let dates: String
+    public let sortDate: String
+}
+
+public struct CoreServiceIntervalModel: Identifiable, Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var weekday: Int        // -1 = Every day, 0 = Sunday .. 6 = Saturday
+    public var hour24: Int
+    public var minute: Int
+    public var enabled: Bool
+    public var actionKind: String  // "timer_start", "timer_reset", "macro", "worship_pad"
+    public var targetId: String
+
+    public var formattedTime: String {
+        String(format: "%02d:%02d", hour24, minute)
+    }
+
+    public var weekdayLabel: String {
+        switch weekday {
+        case 0: return "Sunday"
+        case 1: return "Monday"
+        case 2: return "Tuesday"
+        case 3: return "Wednesday"
+        case 4: return "Thursday"
+        case 5: return "Friday"
+        case 6: return "Saturday"
+        default: return "Every Day"
+        }
+    }
 }
 
 public struct ScriptureSearchHitModel: Identifiable, Hashable {
@@ -306,6 +387,206 @@ public struct CcliUsageModel: Identifiable, Hashable {
     public let ccliNumber: String
     public let serviceDate: String
     public let displayCount: Int
+}
+
+public struct ThemeConfigModel: Identifiable, Equatable, Hashable {
+    public var id: String = ""
+    public var name: String = "Untitled Theme"
+    public var layoutStyle: Int = 0         // 0 = Fullscreen, 1 = Lower-Third, 2 = Scripture
+    public var textAlign: Int = 1           // 0 = Left, 1 = Center, 2 = Right
+    public var verticalAlign: Int = 1       // 0 = Top, 1 = Middle, 2 = Bottom
+    public var fontWeight: Int = 700        // 400 = Regular, 600 = SemiBold, 700 = Bold
+    public var fontSizeRatio: Float = 0.062
+    public var lineSpacingRatio: Float = 1.28
+    public var boxX: Float = 0.09
+    public var boxY: Float = 0.12
+    public var boxW: Float = 0.82
+    public var boxH: Float = 0.76
+    public var outlineWidth: Float = 0.0
+    public var shadowOffsetX: Float = 3.0
+    public var shadowOffsetY: Float = 4.0
+    public var transparentBg: Bool = false
+    public var drawShadow: Bool = true
+    public var uppercase: Bool = false
+    public var fontFamily: String = "System Sans"
+    public var textColor: String = "#F8FAFC"
+    public var outlineColor: String = "#000000"
+    public var shadowColor: String = "#000000B8"
+    public var scrimColor: String = "#00000000"
+    public var backgroundColor: String = "#0B0D12"
+    public var backgroundMediaPath: String = ""
+    public var secondaryFontSizeRatio: Float = 0.044
+    public var secondaryTextColor: String = "#67E8F9"
+
+    public var isSystemTheme: Bool {
+        id == "theme_fullscreen" || id == "theme_lower_third" || id == "theme_scripture"
+    }
+
+    public init() {}
+}
+
+public enum TransitionKindOption: Int, CaseIterable, Identifiable, Hashable {
+    case cut = 0
+    case dissolve = 1
+    case fadeBlack = 2
+    case slideLeft = 3
+    case slideRight = 4
+    case pushUp = 5
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .cut: return "Cut (Instant)"
+        case .dissolve: return "Dissolve"
+        case .fadeBlack: return "Fade Through Black"
+        case .slideLeft: return "Slide Left"
+        case .slideRight: return "Slide Right"
+        case .pushUp: return "Push Up"
+        }
+    }
+
+    public var cValue: PrezentTransitionKind {
+        PrezentTransitionKind(rawValue: UInt32(rawValue))
+    }
+}
+
+public struct WatchFolderModel: Identifiable, Equatable, Hashable {
+    public let id: String
+    public let folderPath: String
+    public let label: String
+    public let defaultTag: String
+    public let enabled: Bool
+    public let itemCount: Int
+}
+
+public struct MediaAssetModel: Identifiable, Equatable, Hashable {
+    public let id: String
+    public let filePath: String
+    public let folderId: String
+    public let title: String
+    public let mediaKind: String
+    public let tag: String
+    public let fileSizeBytes: Int64
+    public let mtimeSec: Int64
+}
+
+public struct StageWidgetRectModel: Identifiable, Equatable, Hashable {
+    public var id: String { widgetId }
+    public var widgetId: String
+    public var visible: Bool
+    public var x: Float
+    public var y: Float
+    public var w: Float
+    public var h: Float
+    public var fontScale: Float
+    public var colorHex: String
+
+    public var displayTitle: String {
+        switch widgetId {
+        case "current_slide": return "Current Slide"
+        case "next_slide": return "Next Slide"
+        case "clock": return "Wall Clock"
+        case "timer": return "Countdown Timer"
+        case "notes": return "Speaker / Band Notes"
+        case "stage_message": return "Stage Alert Banner"
+        case "progress_bar": return "Slide Progress Bar"
+        default: return widgetId
+        }
+    }
+}
+
+public struct StageLayoutConfigModel: Equatable {
+    public var id: String = "stage_default"
+    public var name: String = "Default Stage Layout"
+    public var isActive: Bool = true
+    public var widgets: [StageWidgetRectModel] = []
+
+    public init() {}
+}
+
+public enum SyncRoleOption: Int, CaseIterable, Identifiable {
+    case off = 0
+    case leader = 1
+    case follower = 2
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .off: return "Off (Standalone)"
+        case .leader: return "Leader (Broadcast Cues & Library)"
+        case .follower: return "Follower (Mirror Leader)"
+        }
+    }
+}
+
+public struct SyncConfigModel: Equatable {
+    public var role: SyncRoleOption
+    public var mirrorLiveCues: Bool
+    public var syncLibraryDeltas: Bool
+    public var leaderUrl: String
+    public var accessToken: String
+    public var lastStatus: String
+
+    public init(
+        role: SyncRoleOption = .off,
+        mirrorLiveCues: Bool = true,
+        syncLibraryDeltas: Bool = true,
+        leaderUrl: String = "",
+        accessToken: String = "",
+        lastStatus: String = "Idle"
+    ) {
+        self.role = role
+        self.mirrorLiveCues = mirrorLiveCues
+        self.syncLibraryDeltas = syncLibraryDeltas
+        self.leaderUrl = leaderUrl
+        self.accessToken = accessToken
+        self.lastStatus = lastStatus
+    }
+}
+
+public enum PreflightStatusLevel: Int, Equatable {
+    case pass = 0
+    case warn = 1
+    case fail = 2
+}
+
+public struct PreflightCheckModel: Identifiable, Equatable, Hashable {
+    public let id: String
+    public let category: String
+    public let title: String
+    public let detail: String
+    public let status: PreflightStatusLevel
+    public let actionHint: String
+}
+
+public struct CopyrightConfigModel: Equatable {
+    public var mode: Int = 1                // 0=Off, 1=First, 2=Last, 3=First+Last, 4=All
+    public var fontSizeRatio: Float = 0.022
+    public var showTitle: Bool = true
+    public var showAuthor: Bool = true
+    public var showCopyright: Bool = true
+    public var showCcli: Bool = true
+    public var ccliLicenseNumber: String = ""
+
+    public init() {}
+}
+
+public struct SongArrangementModel: Identifiable, Equatable, Hashable {
+    public let id: String
+    public let itemId: String
+    public let name: String
+    public let groups: [String]
+    public let isDefault: Bool
+    public let effectiveSlideCount: Int
+}
+
+public struct MasterSectionGroup: Identifiable, Hashable {
+    public var id: String { label.lowercased() }
+    public let label: String
+    public let colorHex: String
+    public let slideCount: Int
 }
 
 public struct PluginSummaryModel: Identifiable, Hashable {
@@ -689,18 +970,131 @@ public final class EngineStore: ObservableObject {
     @Published public var serviceIntervals: [ServiceIntervalModel] = ServiceIntervalModel.defaults
     @Published public var liveJumpFeedback: String = ""
 
+    // Phase A (ABI v13): Visual Theme Designer, Legal Copyright Overlay, Song Arrangements & Quick Inline Edit
+    @Published public var themeConfigs: [ThemeConfigModel] = []
+    @Published public var availableFonts: [String] = ["System Sans"]
+    @Published public var selectedItemThemeId: String = ""
+    @Published public var copyrightConfig: CopyrightConfigModel = CopyrightConfigModel()
+    @Published public var selectedItemArrangements: [SongArrangementModel] = []
+    @Published public var selectedItemMasterGroups: [MasterSectionGroup] = []
+    @Published public var activeArrangementId: String = ""
+    @Published public var showThemeDesigner: Bool = false
+    @Published public var quickEditSlide: SlideModel? = nil
+    private var syncingCopyrightFromCore: Bool = false
+
+    // Phase B (ABI v14): True Multi-Output Screens (Physical HDMI + Stage HDMI + NDI Alpha) & Foreground Media Transport
+    public struct ActiveScreenOutputModel: Identifiable, Equatable {
+        public let screenId: String
+        public let role: String
+        public let displayIndex: Int
+        public let displayID: UInt32
+        public let width: Int
+        public let height: Int
+        public let isOpen: Bool
+        public let displayConnected: Bool
+        public let isOnPrimary: Bool
+        public let displayName: String
+        public var id: String { screenId }
+    }
+
+    public struct MediaTransportModel: Equatable {
+        public var hasMedia: Bool = false
+        public var isVideo: Bool = false
+        public var isPlaying: Bool = false
+        public var isForeground: Bool = false
+        public var isLooping: Bool = true
+        public var isMuted: Bool = true
+        public var endAction: Int = 1   // 0 = Clear, 1 = Hold Last Frame, 2 = Next Slide
+        public var positionSec: Double = 0.0
+        public var durationSec: Double = 0.0
+        public var trimInSec: Double = 0.0
+        public var trimOutSec: Double = 0.0
+        public var volume: Float = 1.0
+        public var mediaPath: String = ""
+    }
+
+    public struct LogicalOutputDefinition: Identifiable, Equatable {
+        public let id: String
+        public let name: String
+        public let role: String
+        public let subtitle: String
+        public let icon: String
+    }
+
+    public static let logicalOutputDefinitions: [LogicalOutputDefinition] = [
+        LogicalOutputDefinition(id: "screen_main", name: "Main Sanctuary", role: "audience", subtitle: "Full Lyrics & Media", icon: "tv"),
+        LogicalOutputDefinition(id: "screen_stage", name: "Native Stage Display", role: "stage", subtitle: "HDMI Confidence Monitor", icon: "rectangle.split.2x1"),
+        LogicalOutputDefinition(id: "screen_livestream", name: "Livestream Lower-Third", role: "livestream", subtitle: "Transparent / Keyed", icon: "dot.radiowaves.left.and.right"),
+        LogicalOutputDefinition(id: "screen_lobby", name: "Lobby Announcements", role: "lobby", subtitle: "Announcements & Signage", icon: "megaphone"),
+    ]
+
+    @Published public var activeScreenOutputs: [ActiveScreenOutputModel] = []
+    @Published public var screenDisplayAssignments: [String: Int] = [:]
+    @Published public var ndiSourceScreenId: String = "screen_livestream"
+    @Published public private(set) var mediaTransport = MediaTransportModel()
+    @Published public private(set) var liveAutoAdvanceSeconds: Int = 0
+
+    // Phase C (ABI v15): Multi-Bus Audio & Worship Pads, Live PCO OAuth + Keychain & Automated Service Intervals
+    @Published public var worshipPad = WorshipPadModel()
+    @Published public var coreAudioDelayMs: Int = 0
+    @Published public var coreAudioNdiEmbed: Bool = false
+    @Published public var coreServiceIntervals: [CoreServiceIntervalModel] = []
+    @Published public var pcoConnected: Bool = false
+    @Published public var pcoConnecting: Bool = false
+    @Published public var pcoServiceTypes: [PcoServiceTypeModel] = []
+    @Published public var pcoSelectedServiceTypeId: String = ""
+    @Published public var pcoUpcomingPlans: [PcoPlanSummaryModel] = []
+    private var pcoOAuthTask: Task<Void, Never>?
+
+    // Phase D (ABI v16): Bilingual, Watch Folders, Undo/Redo, Stage Layout Editor, Transitions, LAN Sync, Captions, Booth Lock & Pre-Flight
+    @Published public var transitionKind: TransitionKindOption = .dissolve
+    @Published public var liveSecondaryText: String = ""
+    @Published public var watchFolders: [WatchFolderModel] = []
+    @Published public var mediaAssets: [MediaAssetModel] = []
+    @Published public var mediaAssetTagFilter: String = ""
+    @Published public var mediaAssetSearchQuery: String = ""
+    @Published public var canUndo: Bool = false
+    @Published public var canRedo: Bool = false
+    @Published public var undoLabel: String = ""
+    @Published public var redoLabel: String = ""
+    @Published public var stageLayout = StageLayoutConfigModel()
+    @Published public var syncConfig = SyncConfigModel()
+    @Published public var isSyncingNow: Bool = false
+    @Published public var isBoothLocked: Bool = false
+    @Published public var boothLockHasPin: Bool = false
+    @Published public var preflightChecks: [PreflightCheckModel] = []
+    @Published public var showPreflightCheck: Bool = false
+    @Published public var showStageLayoutEditor: Bool = false
+    @Published public var showWatchFoldersSheet: Bool = false
+    @Published public var showBoothLockSheet: Bool = false
+    @Published public var showLiveCaptionsSheet: Bool = false
+    public let liveCaptionsEngine = LiveCaptionsEngine()
+    private var lanSyncTask: Task<Void, Never>?
+    private var watchFolderSources: [DispatchSourceFileSystemObject] = []
+    private var watchFolderFds: [Int32] = []
+    private var lastSyncDeltaIso: String = ""
+
     // ProPresenter Documentation Parity Settings (persisted locally via UserDefaults)
     @Published public var showHouseOfWorshipIntegrations: Bool = UserDefaults.standard.object(forKey: "prezent.general.how") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showHouseOfWorshipIntegrations, forKey: "prezent.general.how") }
     }
     @Published public var enableCopyrightDisplay: Bool = UserDefaults.standard.object(forKey: "prezent.general.copyright") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(enableCopyrightDisplay, forKey: "prezent.general.copyright") }
+        didSet {
+            UserDefaults.standard.set(enableCopyrightDisplay, forKey: "prezent.general.copyright")
+            if !syncingCopyrightFromCore { syncLegacyCopyrightPrefsToCore() }
+        }
     }
     @Published public var ccliLicenseNumber: String = UserDefaults.standard.string(forKey: "prezent.general.ccliLicense") ?? "" {
-        didSet { UserDefaults.standard.set(ccliLicenseNumber, forKey: "prezent.general.ccliLicense") }
+        didSet {
+            UserDefaults.standard.set(ccliLicenseNumber, forKey: "prezent.general.ccliLicense")
+            if !syncingCopyrightFromCore { syncLegacyCopyrightPrefsToCore() }
+        }
     }
     @Published public var copyrightSlideTarget: String = UserDefaults.standard.string(forKey: "prezent.general.copyrightTarget") ?? "first" {
-        didSet { UserDefaults.standard.set(copyrightSlideTarget, forKey: "prezent.general.copyrightTarget") }
+        didSet {
+            UserDefaults.standard.set(copyrightSlideTarget, forKey: "prezent.general.copyrightTarget")
+            if !syncingCopyrightFromCore { syncLegacyCopyrightPrefsToCore() }
+        }
     }
     @Published public var supportFilesScope: String = UserDefaults.standard.string(forKey: "prezent.general.supportScope") ?? "this_user" {
         didSet { UserDefaults.standard.set(supportFilesScope, forKey: "prezent.general.supportScope") }
@@ -1211,6 +1605,12 @@ public final class EngineStore: ObservableObject {
     public func shutDownForTermination() {
         guard !didShutDown else { return }
         didShutDown = true   // from here on no new detached core job is started (runCoreJob)
+        lanSyncTask?.cancel()
+        lanSyncTask = nil
+        pcoOAuthTask?.cancel()
+        pcoOAuthTask = nil
+        liveCaptionsEngine.stop()
+        stopWatchFolderMonitors()
         rendererRetryTask?.cancel()
         rendererRetryTask = nil
         dismissIdentifyPanels(animated: false)
@@ -1281,6 +1681,9 @@ public final class EngineStore: ObservableObject {
         if let obs = screenParamsObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        lanSyncTask?.cancel()
+        pcoOAuthTask?.cancel()
+        for src in watchFolderSources { src.cancel() }
         identifyDismissTask?.cancel()
         rendererRetryTask?.cancel()
         caDisplayLink?.invalidate()
@@ -1309,6 +1712,7 @@ public final class EngineStore: ObservableObject {
                 }
                 self.refreshPersistenceStatus()
                 self.refreshAudienceOutputStatus()
+                self.refreshMediaTransportState()
                 self.pollRendererNotice()
                 self.uiTickCounter &+= 1
                 if self.uiTickCounter % 3 == 0 {
@@ -1579,7 +1983,18 @@ public final class EngineStore: ObservableObject {
 
     public func selectScheduleItem(_ itemId: String) {
         selectedItemId = itemId
-        selectedSlides = fetchSlides(for: itemId)
+        selectedSlides = fetchEffectiveSlides(for: itemId)
+        refreshArrangementsForSelectedItem()
+        if let core, !itemId.isEmpty {
+            var buf = [CChar](repeating: 0, count: 64)
+            if prezent_get_item_theme_id(core, itemId, &buf, buf.count) == PREZENT_OK {
+                selectedItemThemeId = String(cString: buf)
+            } else {
+                selectedItemThemeId = ""
+            }
+        } else {
+            selectedItemThemeId = ""
+        }
         if workspaceMode == .classic, let core, !selectedSlides.isEmpty {
             _ = prezent_select_preview(core, itemId, 0)
             syncSnapshot()
@@ -2200,6 +2615,7 @@ public final class EngineStore: ObservableObject {
         if status.isOpen { startupAudienceOpenFailed = false }
         let warning = OperatorSafety.audienceOutputWarning(status: status, startupOpenFailed: startupAudienceOpenFailed)
         if warning != audienceOutputWarning { audienceOutputWarning = warning }
+        refreshActiveScreenOutputs()
     }
 
     // ProPresenter F1–F7 Clear Group & Screen Actions
@@ -2527,6 +2943,15 @@ public final class EngineStore: ObservableObject {
 
     public var stageDisplayURL: String {
         OperatorSafety.stageDisplayURL(host: stageServerHost.isEmpty ? "localhost" : stageServerHost, port: stageServerPort)
+    }
+
+    public var musicianChordsURL: String {
+        "\(stageDisplayURL)?mode=chords"
+    }
+
+    public var liveCaptionsURL: String {
+        let host = stageServerHost.isEmpty ? "localhost" : stageServerHost
+        return "http://\(host):\(stageServerPort)/captions"
     }
 
     /// Full phone-remote link including the access code; empty until the server is running and the code is known.
@@ -4520,9 +4945,13 @@ public final class EngineStore: ObservableObject {
         refreshPhase3Controls()
         refreshCcliUsage()
         refreshPhase5Production()
+        refreshThemesAndCopyright()
         syncSnapshot()
         if selectedItemId.isEmpty, let first = scheduleItems.first {
             selectScheduleItem(first.itemId)
+        } else if !selectedItemId.isEmpty {
+            selectedSlides = fetchEffectiveSlides(for: selectedItemId)
+            refreshArrangementsForSelectedItem()
         }
     }
 
@@ -4552,6 +4981,39 @@ public final class EngineStore: ObservableObject {
             }
         }
         scheduleItems = list
+    }
+
+    private func fetchEffectiveSlides(for itemId: String) -> [SlideModel] {
+        guard let core, !itemId.isEmpty else { return [] }
+        var buf = [PrezentEffectiveSlideInfo](repeating: PrezentEffectiveSlideInfo(), count: 256)
+        let n = Int(prezent_list_effective_slides(core, itemId, &buf, Int32(buf.count)))
+        if n <= 0 {
+            return fetchSlides(for: itemId)
+        }
+        var slides: [SlideModel] = []
+        slides.reserveCapacity(n)
+        for i in 0..<n {
+            let s = buf[i]
+            let effIdx = Int(s.effective_index)
+            let masterIdx = Int(s.master_slide_index)
+            slides.append(SlideModel(
+                id: "\(itemId)_e\(effIdx)_m\(masterIdx)",
+                itemId: itemId,
+                index: effIdx,
+                masterIndex: masterIdx,
+                groupLabel: cTupleToString(s.group_label, capacity: 64),
+                groupColorHex: cTupleToString(s.group_color, capacity: 16),
+                text: cTupleToString(s.text, capacity: 2048),
+                mediaPath: cTupleToString(s.background_media_path, capacity: 512),
+                notes: cTupleToString(s.notes, capacity: 512),
+                secondaryText: cTupleToString(s.secondary_text, capacity: 2048),
+                chordsText: cTupleToString(s.chords_text, capacity: 2048),
+                transitionKind: Int(s.transition_kind),
+                hasTransitionOverride: s.has_transition_override != 0,
+                transitionDurationMs: Int(s.transition_duration_ms)
+            ))
+        }
+        return slides
     }
 
     private func fetchSlides(for itemId: String) -> [SlideModel] {
@@ -4651,10 +5113,15 @@ public final class EngineStore: ObservableObject {
             if snap.is_blackout != isBlackout { isBlackout = snap.is_blackout }
             if snap.is_logo_active != isLogoActive { isLogoActive = snap.is_logo_active }
             if snap.mask_enabled != isMaskEnabled { isMaskEnabled = snap.mask_enabled }
+            let advSec = Int(snap.live_auto_advance_seconds)
+            if advSec != liveAutoAdvanceSeconds { liveAutoAdvanceSeconds = advSec }
+            let newSecText = cTupleToString(snap.live_secondary_text, capacity: 2048)
+            if newSecText != liveSecondaryText { liveSecondaryText = newSecText }
             if liveItemChanged || liveSlides.isEmpty {
-                let slides = fetchSlides(for: liveItemId)
+                let slides = fetchEffectiveSlides(for: liveItemId)
                 if slides != liveSlides { liveSlides = slides }
             }
+            refreshUndoRedoState()
         }
     }
 
@@ -4903,7 +5370,9 @@ public final class EngineStore: ObservableObject {
                 dsk1OnAir: at.dsk1_on_air != 0,
                 dsk2OnAir: at.dsk2_on_air != 0,
                 commandsSent: at.commands_sent,
-                lastStatus: cTupleToString(at.last_status, capacity: 128)
+                lastStatus: cTupleToString(at.last_status, capacity: 128),
+                connected: at.connected != 0,
+                sessionId: at.session_id
             )
         }
     }
@@ -4950,6 +5419,1602 @@ public final class EngineStore: ObservableObject {
         guard let core else { return }
         _ = prezent_atem_send_command(core, kind, Int32(param))
         refreshBlackmagic()
+    }
+
+    public func connectAtem() {
+        guard let core else { return }
+        let rc = prezent_atem_connect(core)
+        refreshBlackmagic()
+        if rc == PREZENT_OK {
+            statusBanner = "Connected to ATEM Switcher (\(atemConfig.lastStatus))"
+        } else {
+            operatorNotice = atemConfig.lastStatus
+        }
+    }
+
+    public func disconnectAtem() {
+        guard let core else { return }
+        _ = prezent_atem_disconnect(core)
+        refreshBlackmagic()
+    }
+
+    // MARK: - Phase A (ABI v13): Visual Theme Designer, Legal Copyright Overlay, Song Arrangements & Quick Slide Edit
+
+    public func refreshThemesAndCopyright() {
+        guard let core else { return }
+        var buf = [PrezentThemeConfig](repeating: PrezentThemeConfig(), count: 64)
+        let n = Int(prezent_list_theme_configs(core, &buf, Int32(buf.count)))
+        var loaded: [ThemeConfigModel] = []
+        loaded.reserveCapacity(max(0, n))
+        for i in 0..<max(0, n) {
+            loaded.append(themeModel(from: buf[i]))
+        }
+        themeConfigs = loaded
+
+        var fontBuf = [CChar](repeating: 0, count: 4096)
+        if prezent_list_available_fonts(core, &fontBuf, fontBuf.count) == PREZENT_OK {
+            let names = String(cString: fontBuf)
+                .split(separator: "\n")
+                .map { String($0) }
+                .filter { !$0.isEmpty }
+            if !names.isEmpty { availableFonts = names }
+        }
+
+        var cc = PrezentCopyrightConfig()
+        if prezent_get_copyright_config(core, &cc) == PREZENT_OK {
+            var model = CopyrightConfigModel()
+            model.mode = Int(cc.mode.rawValue)
+            model.fontSizeRatio = cc.font_size_ratio
+            model.showTitle = cc.show_title != 0
+            model.showAuthor = cc.show_author != 0
+            model.showCopyright = cc.show_copyright != 0
+            model.showCcli = cc.show_ccli != 0
+            model.ccliLicenseNumber = cTupleToString(cc.ccli_license_number, capacity: 32)
+            copyrightConfig = model
+
+            syncingCopyrightFromCore = true
+            enableCopyrightDisplay = model.mode != 0
+            if !model.ccliLicenseNumber.isEmpty || ccliLicenseNumber.isEmpty {
+                ccliLicenseNumber = model.ccliLicenseNumber
+            }
+            switch model.mode {
+            case 2: copyrightSlideTarget = "last"
+            case 3: copyrightSlideTarget = "first_and_last"
+            case 4: copyrightSlideTarget = "all"
+            default: copyrightSlideTarget = "first"
+            }
+            syncingCopyrightFromCore = false
+        }
+        loadScreenDisplayAssignments()
+        loadPhaseCState()
+    }
+
+    private func syncLegacyCopyrightPrefsToCore() {
+        var cfg = copyrightConfig
+        if !enableCopyrightDisplay {
+            cfg.mode = 0
+        } else {
+            switch copyrightSlideTarget {
+            case "last": cfg.mode = 2
+            case "first_and_last": cfg.mode = 3
+            case "all": cfg.mode = 4
+            default: cfg.mode = 1
+            }
+        }
+        cfg.ccliLicenseNumber = ccliLicenseNumber
+        updateCopyrightConfig(cfg)
+    }
+
+    public func updateCopyrightConfig(_ cfg: CopyrightConfigModel) {
+        copyrightConfig = cfg
+        syncingCopyrightFromCore = true
+        enableCopyrightDisplay = cfg.mode != 0
+        ccliLicenseNumber = cfg.ccliLicenseNumber
+        switch cfg.mode {
+        case 2: copyrightSlideTarget = "last"
+        case 3: copyrightSlideTarget = "first_and_last"
+        case 4: copyrightSlideTarget = "all"
+        default: copyrightSlideTarget = "first"
+        }
+        syncingCopyrightFromCore = false
+
+        guard let core else { return }
+        var c = PrezentCopyrightConfig()
+        c.mode = PrezentCopyrightDisplayMode(rawValue: UInt32(max(0, min(4, cfg.mode))))
+        c.font_size_ratio = cfg.fontSizeRatio
+        c.show_title = cfg.showTitle ? 1 : 0
+        c.show_author = cfg.showAuthor ? 1 : 0
+        c.show_copyright = cfg.showCopyright ? 1 : 0
+        c.show_ccli = cfg.showCcli ? 1 : 0
+        writeString(cfg.ccliLicenseNumber, toTuple: &c.ccli_license_number, capacity: 32)
+        _ = prezent_set_copyright_config(core, &c)
+        syncSnapshot()
+    }
+
+    @discardableResult
+    public func saveThemeConfig(_ theme: ThemeConfigModel) -> String? {
+        guard let core else { return nil }
+        var c = cThemeConfig(from: theme)
+        var outId = [CChar](repeating: 0, count: 64)
+        if prezent_save_theme_config(core, &c, &outId, outId.count) == PREZENT_OK {
+            let savedId = String(cString: outId)
+            refreshThemesAndCopyright()
+            syncSnapshot()
+            statusBanner = "Saved theme “\(theme.name)”"
+            return savedId
+        }
+        return nil
+    }
+
+    public func deleteThemeConfig(_ themeId: String) {
+        guard let core, !themeId.isEmpty else { return }
+        if prezent_delete_theme(core, themeId) == PREZENT_OK {
+            if selectedItemThemeId == themeId { selectedItemThemeId = "" }
+            refreshThemesAndCopyright()
+            syncSnapshot()
+            statusBanner = "Deleted theme"
+        }
+    }
+
+    public func applyThemeToCurrentItem(_ themeId: String) {
+        guard let core, !selectedItemId.isEmpty else { return }
+        if prezent_apply_theme_to_item(core, selectedItemId, themeId) == PREZENT_OK {
+            selectedItemThemeId = themeId
+            syncSnapshot()
+            let themeName = themeConfigs.first(where: { $0.id == themeId })?.name ?? "Default Theme"
+            statusBanner = "Applied “\(themeName)” to current song"
+        }
+    }
+
+    public func applyThemeToSchedule(_ themeId: String) {
+        guard let core else { return }
+        if prezent_apply_theme_to_schedule(core, themeId) == PREZENT_OK {
+            selectedItemThemeId = themeId
+            syncSnapshot()
+            let themeName = themeConfigs.first(where: { $0.id == themeId })?.name ?? "Default Theme"
+            statusBanner = "Applied “\(themeName)” to entire schedule"
+        }
+    }
+
+    public func renderThemePreviewImage(
+        theme: ThemeConfigModel,
+        sampleText: String,
+        copyrightText: String,
+        width: Int = 640,
+        height: Int = 360
+    ) -> NSImage? {
+        guard let core, width > 0, height > 0 else { return nil }
+        var c = cThemeConfig(from: theme)
+        let byteCount = width * height * 4
+        var rgba = [UInt8](repeating: 0, count: byteCount)
+        let status = prezent_render_theme_preview_rgba(
+            core, &c, sampleText, copyrightText, UInt32(width), UInt32(height), &rgba, byteCount
+        )
+        guard status == PREZENT_OK else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let provider = CGDataProvider(data: Data(rgba) as CFData),
+              let cgImage = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+    }
+
+    public func refreshArrangementsForSelectedItem() {
+        guard let core, !selectedItemId.isEmpty else {
+            selectedItemArrangements = []
+            selectedItemMasterGroups = []
+            activeArrangementId = ""
+            return
+        }
+        let masters = fetchSlides(for: selectedItemId)
+        var groups: [MasterSectionGroup] = []
+        var seen: [String: Int] = [:]
+        for sl in masters {
+            let lbl = sl.groupLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !lbl.isEmpty else { continue }
+            let key = lbl.lowercased()
+            if let idx = seen[key] {
+                let old = groups[idx]
+                groups[idx] = MasterSectionGroup(label: old.label, colorHex: old.colorHex, slideCount: old.slideCount + 1)
+            } else {
+                seen[key] = groups.count
+                groups.append(MasterSectionGroup(label: lbl, colorHex: sl.groupColorHex, slideCount: 1))
+            }
+        }
+        selectedItemMasterGroups = groups
+
+        var arrBuf = [PrezentArrangementInfo](repeating: PrezentArrangementInfo(), count: 32)
+        let n = Int(prezent_list_item_arrangements(core, selectedItemId, &arrBuf, Int32(arrBuf.count)))
+        var loaded: [SongArrangementModel] = []
+        for i in 0..<max(0, n) {
+            let a = arrBuf[i]
+            let csv = cTupleToString(a.group_sequence_csv, capacity: 1024)
+            let seq = csv.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            loaded.append(SongArrangementModel(
+                id: cTupleToString(a.id, capacity: 64),
+                itemId: cTupleToString(a.item_id, capacity: 64),
+                name: cTupleToString(a.name, capacity: 128),
+                groups: seq,
+                isDefault: a.is_default != 0,
+                effectiveSlideCount: Int(a.effective_slide_count)
+            ))
+        }
+        selectedItemArrangements = loaded
+
+        var activeBuf = [CChar](repeating: 0, count: 64)
+        if prezent_get_active_item_arrangement(core, selectedItemId, &activeBuf, activeBuf.count) == PREZENT_OK {
+            activeArrangementId = String(cString: activeBuf)
+        } else {
+            activeArrangementId = ""
+        }
+    }
+
+    public func saveArrangement(id: String, name: String, groups: [String], setAsDefault: Bool = true) {
+        guard let core, !selectedItemId.isEmpty else { return }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return }
+        let csv = groups.joined(separator: ",")
+        var outId = [CChar](repeating: 0, count: 64)
+        if prezent_save_item_arrangement(core, selectedItemId, id, cleanName, csv, setAsDefault, &outId, outId.count) == PREZENT_OK {
+            selectedSlides = fetchEffectiveSlides(for: selectedItemId)
+            if liveItemId == selectedItemId { liveSlides = selectedSlides }
+            refreshArrangementsForSelectedItem()
+            syncSnapshot()
+            statusBanner = "Saved arrangement “\(cleanName)”"
+        }
+    }
+
+    public func deleteArrangement(_ arrangementId: String) {
+        guard let core, !arrangementId.isEmpty else { return }
+        if prezent_delete_item_arrangement(core, arrangementId) == PREZENT_OK {
+            selectedSlides = fetchEffectiveSlides(for: selectedItemId)
+            if liveItemId == selectedItemId { liveSlides = selectedSlides }
+            refreshArrangementsForSelectedItem()
+            syncSnapshot()
+            statusBanner = "Deleted arrangement"
+        }
+    }
+
+    public func setActiveArrangement(_ arrangementId: String) {
+        guard let core, !selectedItemId.isEmpty else { return }
+        if prezent_set_active_item_arrangement(core, selectedItemId, arrangementId) == PREZENT_OK {
+            activeArrangementId = arrangementId
+            selectedSlides = fetchEffectiveSlides(for: selectedItemId)
+            if liveItemId == selectedItemId { liveSlides = selectedSlides }
+            refreshArrangementsForSelectedItem()
+            syncSnapshot()
+        }
+    }
+
+    public func updateSlideDetails(
+        itemId: String,
+        masterSlideIndex: Int,
+        text: String,
+        groupLabel: String,
+        groupColorHex: String,
+        notes: String
+    ) {
+        guard let core, !itemId.isEmpty else { return }
+        if prezent_update_slide_details(core, itemId, Int32(masterSlideIndex), text, groupLabel, groupColorHex, notes) == PREZENT_OK {
+            if selectedItemId == itemId {
+                selectedSlides = fetchEffectiveSlides(for: itemId)
+                refreshArrangementsForSelectedItem()
+            }
+            if liveItemId == itemId {
+                liveSlides = fetchEffectiveSlides(for: itemId)
+            }
+            syncSnapshot()
+            statusBanner = "Updated slide live"
+        }
+    }
+
+    public func insertSlide(
+        itemId: String,
+        atMasterIndex: Int,
+        groupLabel: String,
+        groupColorHex: String,
+        text: String,
+        notes: String = ""
+    ) {
+        guard let core, !itemId.isEmpty else { return }
+        if prezent_insert_slide(core, itemId, Int32(atMasterIndex), groupLabel, groupColorHex, text, notes) == PREZENT_OK {
+            if selectedItemId == itemId {
+                selectedSlides = fetchEffectiveSlides(for: itemId)
+                refreshArrangementsForSelectedItem()
+            }
+            if liveItemId == itemId {
+                liveSlides = fetchEffectiveSlides(for: itemId)
+            }
+            syncSnapshot()
+            statusBanner = "Inserted slide"
+        }
+    }
+
+    public func deleteSlide(itemId: String, masterSlideIndex: Int) {
+        guard let core, !itemId.isEmpty else { return }
+        if prezent_delete_slide(core, itemId, Int32(masterSlideIndex)) == PREZENT_OK {
+            if selectedItemId == itemId {
+                selectedSlides = fetchEffectiveSlides(for: itemId)
+                refreshArrangementsForSelectedItem()
+            }
+            if liveItemId == itemId {
+                liveSlides = fetchEffectiveSlides(for: itemId)
+            }
+            syncSnapshot()
+            statusBanner = "Removed slide"
+        } else {
+            operatorNotice = "Songs must keep at least 1 slide."
+        }
+    }
+
+    public func openQuickEditForCurrentSlide() {
+        if liveItemId == selectedItemId, liveSlideIndex >= 0, liveSlideIndex < selectedSlides.count {
+            quickEditSlide = selectedSlides[liveSlideIndex]
+        } else if previewItemId == selectedItemId, previewSlideIndex >= 0, previewSlideIndex < selectedSlides.count {
+            quickEditSlide = selectedSlides[previewSlideIndex]
+        } else if let first = selectedSlides.first {
+            quickEditSlide = first
+        }
+    }
+
+    private func themeModel(from c: PrezentThemeConfig) -> ThemeConfigModel {
+        var m = ThemeConfigModel()
+        m.id = cTupleToString(c.id, capacity: 64)
+        m.name = cTupleToString(c.name, capacity: 128)
+        m.layoutStyle = Int(c.layout_style.rawValue)
+        m.textAlign = Int(c.text_align.rawValue)
+        m.verticalAlign = Int(c.vertical_align.rawValue)
+        m.fontWeight = Int(c.font_weight)
+        m.fontSizeRatio = c.font_size_ratio
+        m.lineSpacingRatio = c.line_spacing_ratio
+        m.boxX = c.box_x
+        m.boxY = c.box_y
+        m.boxW = c.box_w
+        m.boxH = c.box_h
+        m.outlineWidth = c.outline_width
+        m.shadowOffsetX = c.shadow_offset_x
+        m.shadowOffsetY = c.shadow_offset_y
+        m.transparentBg = c.transparent_bg != 0
+        m.drawShadow = c.draw_shadow != 0
+        m.uppercase = c.uppercase != 0
+        m.fontFamily = cTupleToString(c.font_family, capacity: 64)
+        m.textColor = cTupleToString(c.text_color, capacity: 16)
+        m.outlineColor = cTupleToString(c.outline_color, capacity: 16)
+        m.shadowColor = cTupleToString(c.shadow_color, capacity: 16)
+        m.scrimColor = cTupleToString(c.scrim_color, capacity: 16)
+        m.backgroundColor = cTupleToString(c.background_color, capacity: 16)
+        m.backgroundMediaPath = cTupleToString(c.background_media_path, capacity: 512)
+        m.secondaryFontSizeRatio = c.secondary_font_size_ratio > 0.005 ? c.secondary_font_size_ratio : 0.044
+        let secColor = cTupleToString(c.secondary_text_color, capacity: 16)
+        m.secondaryTextColor = secColor.isEmpty ? "#67E8F9" : secColor
+        return m
+    }
+
+    private func cThemeConfig(from m: ThemeConfigModel) -> PrezentThemeConfig {
+        var c = PrezentThemeConfig()
+        writeString(m.id, toTuple: &c.id, capacity: 64)
+        writeString(m.name, toTuple: &c.name, capacity: 128)
+        c.layout_style = PrezentThemeLayoutStyle(rawValue: UInt32(max(0, min(2, m.layoutStyle))))
+        c.text_align = PrezentTextAlign(rawValue: UInt32(max(0, min(2, m.textAlign))))
+        c.vertical_align = PrezentVerticalAlign(rawValue: UInt32(max(0, min(2, m.verticalAlign))))
+        c.font_weight = Int32(m.fontWeight)
+        c.font_size_ratio = m.fontSizeRatio
+        c.line_spacing_ratio = m.lineSpacingRatio
+        c.box_x = m.boxX
+        c.box_y = m.boxY
+        c.box_w = m.boxW
+        c.box_h = m.boxH
+        c.outline_width = m.outlineWidth
+        c.shadow_offset_x = m.shadowOffsetX
+        c.shadow_offset_y = m.shadowOffsetY
+        c.transparent_bg = m.transparentBg ? 1 : 0
+        c.draw_shadow = m.drawShadow ? 1 : 0
+        c.uppercase = m.uppercase ? 1 : 0
+        writeString(m.fontFamily, toTuple: &c.font_family, capacity: 64)
+        writeString(m.textColor, toTuple: &c.text_color, capacity: 16)
+        writeString(m.outlineColor, toTuple: &c.outline_color, capacity: 16)
+        writeString(m.shadowColor, toTuple: &c.shadow_color, capacity: 16)
+        writeString(m.scrimColor, toTuple: &c.scrim_color, capacity: 16)
+        writeString(m.backgroundColor, toTuple: &c.background_color, capacity: 16)
+        writeString(m.backgroundMediaPath, toTuple: &c.background_media_path, capacity: 512)
+        c.secondary_font_size_ratio = m.secondaryFontSizeRatio
+        writeString(m.secondaryTextColor, toTuple: &c.secondary_text_color, capacity: 16)
+        return c
+    }
+
+    // MARK: - Phase B (ABI v14): Simultaneous Multi-Output Screens & Foreground Media Transport
+
+    public func loadScreenDisplayAssignments() {
+        guard let core else { return }
+        var map: [String: Int] = [:]
+        for def in Self.logicalOutputDefinitions {
+            var idx: Int32 = -1
+            if prezent_get_screen_display_assignment(core, def.id, &idx) == PREZENT_OK {
+                map[def.id] = Int(idx)
+            } else {
+                map[def.id] = -1
+            }
+        }
+        screenDisplayAssignments = map
+        if let renderer {
+            var buf = [CChar](repeating: 0, count: 64)
+            if prezent_render_get_ndi_screen_id(renderer, &buf, buf.count) == PREZENT_OK {
+                let s = String(cString: buf)
+                if !s.isEmpty { ndiSourceScreenId = s }
+            }
+        }
+        refreshActiveScreenOutputs()
+        refreshMediaTransportState()
+    }
+
+    public func refreshActiveScreenOutputs() {
+        guard let renderer else {
+            if !activeScreenOutputs.isEmpty { activeScreenOutputs = [] }
+            return
+        }
+        var buf = [PrezentScreenOutputInfo](repeating: PrezentScreenOutputInfo(), count: 16)
+        let n = Int(prezent_render_list_active_outputs(renderer, &buf, Int32(buf.count)))
+        var list: [ActiveScreenOutputModel] = []
+        list.reserveCapacity(max(0, n))
+        for i in 0..<max(0, n) {
+            let info = buf[i]
+            list.append(ActiveScreenOutputModel(
+                screenId: cTupleToString(info.screen_id, capacity: 64),
+                role: cTupleToString(info.role, capacity: 32),
+                displayIndex: Int(info.display_index),
+                displayID: info.display_id,
+                width: Int(info.width),
+                height: Int(info.height),
+                isOpen: info.is_open != 0,
+                displayConnected: info.display_connected != 0,
+                isOnPrimary: info.is_on_primary != 0,
+                displayName: cTupleToString(info.display_name, capacity: 128)
+            ))
+        }
+        if list != activeScreenOutputs { activeScreenOutputs = list }
+    }
+
+    public func assignScreen(_ screenId: String, toDisplayIndex displayIndex: Int, reopenIfLive: Bool = true) {
+        screenDisplayAssignments[screenId] = displayIndex
+        if let core {
+            _ = prezent_set_screen_display_assignment(core, screenId, Int32(displayIndex))
+        }
+        if reopenIfLive && activeScreenOutputs.contains(where: { $0.screenId == screenId && $0.isOpen }) {
+            if displayIndex < -1 {
+                closeScreenOutput(screenId: screenId)
+            } else {
+                openScreenOutput(screenId: screenId, displayIndex: displayIndex)
+            }
+        }
+    }
+
+    public func openScreenOutput(screenId: String, displayIndex: Int? = nil, role: String? = nil) {
+        guard let renderer else {
+            operatorNotice = "The graphics engine has not started yet."
+            return
+        }
+        let targetIdx = displayIndex ?? (screenDisplayAssignments[screenId] ?? -1)
+        let resolvedRole = role ?? Self.logicalOutputDefinitions.first(where: { $0.id == screenId })?.role ?? "audience"
+        if targetIdx == 0 {
+            let mainName = attachedDisplays().first?.name ?? "Main Display"
+            guard confirmOutputOnMainDisplay(mainName) else { return }
+        }
+        let rc = prezent_render_open_screen_output(renderer, screenId, Int32(targetIdx), resolvedRole)
+        if rc == PREZENT_OK {
+            presentGPUFrame()
+            let label = Self.logicalOutputDefinitions.first(where: { $0.id == screenId })?.name ?? screenId
+            statusBanner = "Opened \(label) output"
+        } else if rc == PREZENT_ERR_NOT_FOUND {
+            operatorNotice = "Could not open \(screenId): connect an external display or pick a monitor in Settings → Screens."
+        } else {
+            operatorNotice = "Could not open \(screenId) output (error \(rc.rawValue))."
+        }
+        refreshAudienceOutputStatus()
+    }
+
+    public func closeScreenOutput(screenId: String) {
+        guard let renderer else { return }
+        _ = prezent_render_close_screen_output(renderer, screenId)
+        refreshAudienceOutputStatus()
+    }
+
+    public func toggleScreenOutput(screenId: String) {
+        if activeScreenOutputs.contains(where: { $0.screenId == screenId && $0.isOpen }) {
+            closeScreenOutput(screenId: screenId)
+        } else {
+            openScreenOutput(screenId: screenId)
+        }
+    }
+
+    public func closeAllScreenOutputs() {
+        guard let renderer else { return }
+        _ = prezent_render_close_all_screen_outputs(renderer)
+        refreshAudienceOutputStatus()
+        statusBanner = "Closed all physical screen outputs"
+    }
+
+    public func openAllAssignedScreenOutputs() {
+        guard renderer != nil else { return }
+        let displays = attachedDisplays()
+        var opened = 0
+        for def in Self.logicalOutputDefinitions {
+            let assigned = screenDisplayAssignments[def.id] ?? -1
+            if assigned > 0 && assigned < displays.count {
+                openScreenOutput(screenId: def.id, displayIndex: assigned, role: def.role)
+                opened += 1
+            } else if def.id == "screen_main" && assigned == -1 && displays.count > 1 {
+                openScreenOutput(screenId: def.id, displayIndex: -1, role: def.role)
+                opened += 1
+            }
+        }
+        if opened == 0 && displays.count <= 1 {
+            operatorNotice = "Connect one or more external HDMI/USB-C displays to enable multi-screen outputs."
+        } else if opened > 0 {
+            statusBanner = "Enabled \(opened) physical screen output\(opened == 1 ? "" : "s")"
+        }
+    }
+
+    public func setNdiSourceScreen(_ screenId: String) {
+        guard !screenId.isEmpty else { return }
+        ndiSourceScreenId = screenId
+        if let renderer {
+            _ = prezent_render_set_ndi_screen_id(renderer, screenId)
+            presentGPUFrame()
+        }
+        let name = Self.logicalOutputDefinitions.first(where: { $0.id == screenId })?.name ?? screenId
+        statusBanner = "NDI / DeckLink broadcast source set to \(name)"
+    }
+
+    public func setActiveMedia(_ path: String, foreground: Bool, endAction: Int = 1) {
+        guard let core else { return }
+        let action = PrezentMediaEndAction(rawValue: UInt32(max(0, min(2, endAction))))
+        _ = prezent_set_active_media_ex(core, path, foreground, action)
+        syncSnapshot()
+        presentGPUFrame()
+        refreshMediaTransportState()
+    }
+
+    public func refreshMediaTransportState() {
+        guard let renderer else { return }
+        var st = PrezentMediaTransportState()
+        guard prezent_render_get_media_transport_state(renderer, &st) == PREZENT_OK else { return }
+        let model = MediaTransportModel(
+            hasMedia: st.has_media != 0,
+            isVideo: st.is_video != 0,
+            isPlaying: st.is_playing != 0,
+            isForeground: st.is_foreground != 0,
+            isLooping: st.is_looping != 0,
+            isMuted: st.is_muted != 0,
+            endAction: Int(st.end_action),
+            positionSec: st.position_sec,
+            durationSec: st.duration_sec,
+            trimInSec: st.trim_in_sec,
+            trimOutSec: st.trim_out_sec,
+            volume: st.volume,
+            mediaPath: cTupleToString(st.media_path, capacity: 512)
+        )
+        if model != mediaTransport { mediaTransport = model }
+    }
+
+    public func mediaPlay() {
+        guard let renderer else { return }
+        _ = prezent_render_media_play(renderer)
+        presentGPUFrame()
+        refreshMediaTransportState()
+    }
+
+    public func mediaPause() {
+        guard let renderer else { return }
+        _ = prezent_render_media_pause(renderer)
+        refreshMediaTransportState()
+    }
+
+    public func mediaTogglePlayPause() {
+        if mediaTransport.isPlaying { mediaPause() } else { mediaPlay() }
+    }
+
+    public func mediaRestart() {
+        mediaSeek(to: mediaTransport.trimInSec)
+        mediaPlay()
+    }
+
+    public func mediaSeek(to seconds: Double) {
+        guard let renderer else { return }
+        _ = prezent_render_media_seek(renderer, max(0.0, seconds))
+        presentGPUFrame()
+        refreshMediaTransportState()
+    }
+
+    public func mediaStep(by deltaSeconds: Double) {
+        mediaSeek(to: max(0.0, mediaTransport.positionSec + deltaSeconds))
+    }
+
+    public func mediaSetVolume(_ volume: Float) {
+        guard let renderer else { return }
+        _ = prezent_render_media_set_volume(renderer, min(1.0, max(0.0, volume)))
+        refreshMediaTransportState()
+    }
+
+    public func mediaSetMuted(_ muted: Bool) {
+        guard let renderer else { return }
+        _ = prezent_render_media_set_muted(renderer, muted)
+        refreshMediaTransportState()
+    }
+
+    public func mediaSetLoop(_ loop: Bool) {
+        guard let renderer else { return }
+        _ = prezent_render_media_set_loop(renderer, loop)
+        refreshMediaTransportState()
+    }
+
+    public func mediaSetTrim(inSec: Double, outSec: Double) {
+        guard let renderer else { return }
+        _ = prezent_render_media_set_trim(renderer, inSec, outSec)
+        refreshMediaTransportState()
+    }
+
+    public func mediaSetEndAction(_ action: Int) {
+        guard let renderer else { return }
+        _ = prezent_render_media_set_end_action(renderer, UInt8(max(0, min(2, action))))
+        refreshMediaTransportState()
+    }
+
+    public func setSlideAutoAdvance(itemId: String, masterSlideIndex: Int, seconds: Int) {
+        guard let core, !itemId.isEmpty else { return }
+        _ = prezent_set_slide_auto_advance(core, itemId, Int32(masterSlideIndex), Int32(max(0, min(3600, seconds))))
+        syncSnapshot()
+    }
+
+    public func getSlideAutoAdvance(itemId: String, masterSlideIndex: Int) -> Int {
+        guard let core, !itemId.isEmpty else { return 0 }
+        var sec: Int32 = 0
+        if prezent_get_slide_auto_advance(core, itemId, Int32(masterSlideIndex), &sec) == PREZENT_OK {
+            return Int(sec)
+        }
+        return 0
+    }
+
+    // MARK: - Phase C (ABI v15): Multi-Bus Audio & Worship Pads, Live PCO OAuth + Keychain & Automated Service Intervals
+
+    public func loadPhaseCState() {
+        guard let core else { return }
+        coreAudioDelayMs = Int(prezent_get_audio_output_delay_ms(core))
+        coreAudioNdiEmbed = prezent_get_audio_ndi_embed(core)
+        audioMainOutputDelayMs = coreAudioDelayMs
+        audioSdiNdiEnabled = coreAudioNdiEmbed
+        refreshWorshipPadState()
+        refreshCoreServiceIntervals()
+        pcoConnected = !(loadKeychainSecret(account: "pco_access_token") ?? "").isEmpty
+        loadPhaseDState()
+    }
+
+    public func updateAudioBus(id: String, channelStart: Int, channelCount: Int, gainDb: Float, muted: Bool) {
+        guard let core else { return }
+        if prezent_update_audio_bus(core, id, Int32(channelStart), Int32(channelCount), gainDb, muted) == PREZENT_OK {
+            refreshPhase3Controls()
+            presentGPUFrame()
+        }
+    }
+
+    public func setCoreAudioDelayMs(_ ms: Int) {
+        let clamped = max(0, min(500, ms))
+        coreAudioDelayMs = clamped
+        audioMainOutputDelayMs = clamped
+        guard let core else { return }
+        _ = prezent_set_audio_output_delay_ms(core, Int32(clamped))
+        presentGPUFrame()
+    }
+
+    public func setCoreAudioNdiEmbed(_ enabled: Bool) {
+        coreAudioNdiEmbed = enabled
+        audioSdiNdiEnabled = enabled
+        guard let core else { return }
+        _ = prezent_set_audio_ndi_embed(core, enabled)
+        presentGPUFrame()
+    }
+
+    public func refreshWorshipPadState() {
+        guard let core else { return }
+        var st = PrezentWorshipPadState()
+        if prezent_get_worship_pad_state(core, &st) == PREZENT_OK {
+            let k = cTupleToString(st.key_name, capacity: 8)
+            let b = cTupleToString(st.bus_id, capacity: 64)
+            worshipPad = WorshipPadModel(
+                active: st.active != 0,
+                keyName: k.isEmpty ? worshipPad.keyName : k,
+                volume: st.volume,
+                crossfadeMs: Int(st.crossfade_ms),
+                busId: b.isEmpty ? "bus_foh" : b
+            )
+        }
+    }
+
+    public func startWorshipPad(key: String, volume: Float? = nil, crossfadeMs: Int = 2000, busId: String? = nil) {
+        guard let core else { return }
+        let vol = volume ?? worshipPad.volume
+        let bus = busId ?? worshipPad.busId
+        if prezent_start_worship_pad(core, key, vol, Int32(crossfadeMs), bus) == PREZENT_OK {
+            refreshWorshipPadState()
+            presentGPUFrame()
+            statusBanner = "Worship Pad playing in Key of \(worshipPad.keyName)"
+        }
+    }
+
+    public func stopWorshipPad(fadeMs: Int = 2000) {
+        guard let core else { return }
+        _ = prezent_stop_worship_pad(core, Int32(fadeMs))
+        refreshWorshipPadState()
+        presentGPUFrame()
+        statusBanner = "Fading out Worship Pad"
+    }
+
+    public func setWorshipPadVolume(_ volume: Float) {
+        let clamped = min(1.0, max(0.0, volume))
+        worshipPad.volume = clamped
+        if worshipPad.active {
+            startWorshipPad(key: worshipPad.keyName, volume: clamped, crossfadeMs: 200, busId: worshipPad.busId)
+        }
+    }
+
+    public func refreshCoreServiceIntervals() {
+        guard let core else { return }
+        var buf = [PrezentServiceInterval](repeating: PrezentServiceInterval(), count: 64)
+        let n = Int(prezent_list_service_intervals(core, &buf, Int32(buf.count)))
+        coreServiceIntervals = (0..<max(0, n)).map { i in
+            CoreServiceIntervalModel(
+                id: cTupleToString(buf[i].id, capacity: 64),
+                name: cTupleToString(buf[i].name, capacity: 128),
+                weekday: Int(buf[i].weekday),
+                hour24: Int(buf[i].hour_24),
+                minute: Int(buf[i].minute),
+                enabled: buf[i].enabled != 0,
+                actionKind: cTupleToString(buf[i].action_kind, capacity: 32),
+                targetId: cTupleToString(buf[i].target_id, capacity: 64)
+            )
+        }
+    }
+
+    public func saveCoreServiceInterval(_ model: CoreServiceIntervalModel) {
+        guard let core else { return }
+        var iv = PrezentServiceInterval()
+        writeString(model.id, toTuple: &iv.id, capacity: 64)
+        writeString(model.name, toTuple: &iv.name, capacity: 128)
+        iv.weekday = Int32(model.weekday)
+        iv.hour_24 = Int32(max(0, min(23, model.hour24)))
+        iv.minute = Int32(max(0, min(59, model.minute)))
+        iv.enabled = model.enabled ? 1 : 0
+        writeString(model.actionKind, toTuple: &iv.action_kind, capacity: 32)
+        writeString(model.targetId, toTuple: &iv.target_id, capacity: 64)
+        var outId = [CChar](repeating: 0, count: 64)
+        if prezent_save_service_interval(core, &iv, &outId, outId.count) == PREZENT_OK {
+            refreshCoreServiceIntervals()
+            statusBanner = "Saved scheduled service interval “\(model.name)” (\(model.formattedTime))"
+        }
+    }
+
+    public func deleteCoreServiceInterval(id: String) {
+        guard let core else { return }
+        if prezent_delete_service_interval(core, id) == PREZENT_OK {
+            refreshCoreServiceIntervals()
+        }
+    }
+
+    // MARK: - Live Planning Center Online (PCO) Loopback OAuth2 PKCE + macOS Keychain
+
+    private static let pcoKeychainService = "com.prezent.pco.oauth"
+
+    private func saveKeychainSecret(_ value: String, account: String) {
+        let data = Data(value.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.pcoKeychainService,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = data
+        SecItemAdd(item as CFDictionary, nil)
+    }
+
+    private func loadKeychainSecret(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.pcoKeychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var ref: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &ref)
+        guard status == errSecSuccess, let data = ref as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func deleteKeychainSecret(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.pcoKeychainService,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    public func startPcoOAuthFlow() {
+        guard let core else { return }
+        let clientId = pcoClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clientId.isEmpty else {
+            pcoStatusMessage = "Enter your Planning Center OAuth Client ID first."
+            return
+        }
+
+        pcoOAuthTask?.cancel()
+        var verBuf = [CChar](repeating: 0, count: 128)
+        var chalBuf = [CChar](repeating: 0, count: 128)
+        var stateBuf = [CChar](repeating: 0, count: 128)
+        guard prezent_pco_generate_pkce(&verBuf, verBuf.count, &chalBuf, chalBuf.count, &stateBuf, stateBuf.count) == PREZENT_OK else {
+            pcoStatusMessage = "Failed to generate PKCE credentials."
+            return
+        }
+        let verifier = String(cString: verBuf)
+        let challenge = String(cString: chalBuf)
+        let state = String(cString: stateBuf)
+
+        var port: UInt16 = 0
+        guard prezent_pco_start_oauth_listener(core, state, &port) == PREZENT_OK, port > 0 else {
+            pcoStatusMessage = "Could not open local OAuth callback listener."
+            return
+        }
+
+        let redirectUri = "http://127.0.0.1:\(port)/pco/callback"
+        var urlBuf = [CChar](repeating: 0, count: 1024)
+        guard prezent_build_pco_oauth_url(clientId, redirectUri, challenge, state, &urlBuf, urlBuf.count) == PREZENT_OK else {
+            _ = prezent_pco_stop_oauth_listener(core)
+            pcoStatusMessage = "Could not build Planning Center authorization URL."
+            return
+        }
+        let authUrlStr = String(cString: urlBuf)
+        guard let authUrl = URL(string: authUrlStr) else { return }
+
+        pcoConnecting = true
+        pcoStatusMessage = "Waiting for Planning Center sign-in in browser (127.0.0.1:\(port))…"
+        NSWorkspace.shared.open(authUrl)
+
+        pcoOAuthTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if let c = self.core { _ = prezent_pco_stop_oauth_listener(c) }
+                self.pcoConnecting = false
+            }
+            for _ in 0..<240 {
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let c = self.core else { return }
+                var codeBuf = [CChar](repeating: 0, count: 512)
+                var ready: UInt8 = 0
+                if prezent_pco_poll_oauth_code(c, &codeBuf, codeBuf.count, &ready) == PREZENT_OK && ready != 0 {
+                    let code = String(cString: codeBuf)
+                    await self.exchangePcoAuthorizationCode(clientId: clientId, code: code, verifier: verifier, redirectUri: redirectUri)
+                    return
+                }
+            }
+            self.pcoStatusMessage = "Planning Center sign-in timed out."
+        }
+    }
+
+    private func exchangePcoAuthorizationCode(clientId: String, code: String, verifier: String, redirectUri: String) async {
+        guard let url = URL(string: "https://api.planningcenteronline.com/oauth/token") else { return }
+        pcoStatusMessage = "Exchanging OAuth token…"
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let bodyDict: [String: String] = [
+            "grant_type": "authorization_code",
+            "client_id": clientId,
+            "code": code,
+            "redirect_uri": redirectUri,
+            "code_verifier": verifier
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: bodyDict)
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let http = resp as? HTTPURLResponse
+            guard http?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let accessToken = obj["access_token"] as? String, !accessToken.isEmpty else {
+                pcoStatusMessage = "Planning Center token exchange failed (HTTP \(http?.statusCode ?? 0))."
+                return
+            }
+            saveKeychainSecret(accessToken, account: "pco_access_token")
+            if let refresh = obj["refresh_token"] as? String, !refresh.isEmpty {
+                saveKeychainSecret(refresh, account: "pco_refresh_token")
+            }
+            pcoConnected = true
+            pcoStatusMessage = "Connected to Planning Center (token saved in Keychain)."
+            await fetchPcoServiceTypes()
+        } catch {
+            pcoStatusMessage = "Planning Center token exchange error: \(error.localizedDescription)"
+        }
+    }
+
+    public func disconnectPco() {
+        pcoOAuthTask?.cancel()
+        if let core { _ = prezent_pco_stop_oauth_listener(core) }
+        deleteKeychainSecret(account: "pco_access_token")
+        deleteKeychainSecret(account: "pco_refresh_token")
+        pcoConnected = false
+        pcoConnecting = false
+        pcoServiceTypes = []
+        pcoUpcomingPlans = []
+        pcoStatusMessage = "Disconnected from Planning Center."
+    }
+
+    public func fetchPcoServiceTypes() async {
+        guard let token = loadKeychainSecret(account: "pco_access_token"), !token.isEmpty else {
+            pcoConnected = false
+            pcoStatusMessage = "Connect Planning Center first."
+            return
+        }
+        guard let url = URL(string: "https://api.planningcenteronline.com/services/v2/service_types?per_page=50") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                pcoStatusMessage = "Could not load PCO service types (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))."
+                return
+            }
+            var buf = [PrezentPcoServiceType](repeating: PrezentPcoServiceType(), count: 64)
+            let count: Int = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return 0 }
+                return Int(prezent_pco_parse_service_types_json(base, raw.count, &buf, Int32(buf.count)))
+            }
+            pcoServiceTypes = (0..<max(0, count)).map { i in
+                PcoServiceTypeModel(
+                    id: cTupleToString(buf[i].id, capacity: 64),
+                    name: cTupleToString(buf[i].name, capacity: 128)
+                )
+            }
+            if let first = pcoServiceTypes.first {
+                if pcoSelectedServiceTypeId.isEmpty { pcoSelectedServiceTypeId = first.id }
+                await fetchPcoPlans(serviceTypeId: pcoSelectedServiceTypeId)
+            }
+            pcoStatusMessage = "Loaded \(pcoServiceTypes.count) Planning Center service type(s)."
+        } catch {
+            pcoStatusMessage = "PCO fetch error: \(error.localizedDescription)"
+        }
+    }
+
+    public func fetchPcoPlans(serviceTypeId: String) async {
+        guard !serviceTypeId.isEmpty, let token = loadKeychainSecret(account: "pco_access_token"), !token.isEmpty else { return }
+        pcoSelectedServiceTypeId = serviceTypeId
+        guard let url = URL(string: "https://api.planningcenteronline.com/services/v2/service_types/\(serviceTypeId)/plans?filter=future&per_page=15") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            var buf = [PrezentPcoPlanSummary](repeating: PrezentPcoPlanSummary(), count: 32)
+            let count: Int = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return 0 }
+                return Int(prezent_pco_parse_plans_json(serviceTypeId, base, raw.count, &buf, Int32(buf.count)))
+            }
+            pcoUpcomingPlans = (0..<max(0, count)).map { i in
+                PcoPlanSummaryModel(
+                    id: cTupleToString(buf[i].id, capacity: 64),
+                    serviceTypeId: cTupleToString(buf[i].service_type_id, capacity: 64),
+                    title: cTupleToString(buf[i].title, capacity: 128),
+                    dates: cTupleToString(buf[i].dates, capacity: 64),
+                    sortDate: cTupleToString(buf[i].sort_date, capacity: 32)
+                )
+            }
+        } catch {
+            pcoStatusMessage = "Could not fetch PCO plans: \(error.localizedDescription)"
+        }
+    }
+
+    public func importPcoPlan(serviceTypeId: String, planId: String) async {
+        guard let core, let token = loadKeychainSecret(account: "pco_access_token"), !token.isEmpty else { return }
+        guard let url = URL(string: "https://api.planningcenteronline.com/services/v2/service_types/\(serviceTypeId)/plans/\(planId)/items?include=song,arrangement&per_page=100") else { return }
+        pcoStatusMessage = "Importing Planning Center plan…"
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                pcoStatusMessage = "Failed to download PCO plan items (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))."
+                return
+            }
+            var res = PrezentPcoSyncResult()
+            let st: PrezentStatus = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return PREZENT_ERR_INVALID_ARG }
+                return prezent_import_pco_plan_json(core, base, raw.count, &res)
+            }
+            let msg = cTupleToString(res.message, capacity: 256)
+            pcoStatusMessage = msg.isEmpty ? (st == PREZENT_OK ? "Imported PCO plan." : "Plan import failed.") : msg
+            if res.ok != 0 {
+                refreshSchedule()
+                refreshLibrary()
+                statusBanner = pcoStatusMessage
+            }
+        } catch {
+            pcoStatusMessage = "PCO import error: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Phase D (ABI v16): Bilingual, Watch Folders, Undo/Redo, Stage Layout Editor, Transitions, LAN Sync, Captions, Booth Lock & Pre-Flight
+
+    public func loadPhaseDState() {
+        guard let core else { return }
+        let tk = Int(prezent_get_transition_kind(core).rawValue)
+        transitionKind = TransitionKindOption(rawValue: tk) ?? .dissolve
+        refreshUndoRedoState()
+        refreshStageLayout()
+        refreshWatchFolders(setupMonitors: true)
+        refreshMediaAssets()
+        refreshSyncConfig()
+        refreshBoothLockStatus()
+    }
+
+    // Tier 3.1 & 4.3: Bilingual Secondary Text + ChordPro Musician Chords & Transposer
+    public func updateSlideBilingualAndChords(
+        itemId: String,
+        masterSlideIndex: Int,
+        secondaryText: String,
+        chordsText: String
+    ) {
+        guard let core, !itemId.isEmpty else { return }
+        if prezent_update_slide_bilingual_and_chords(core, itemId, Int32(masterSlideIndex), secondaryText, chordsText) == PREZENT_OK {
+            if selectedItemId == itemId {
+                selectedSlides = fetchEffectiveSlides(for: itemId)
+            }
+            if liveItemId == itemId {
+                liveSlides = fetchEffectiveSlides(for: itemId)
+            }
+            syncSnapshot()
+            presentGPUFrame()
+            statusBanner = "Updated slide bilingual / chord data"
+        }
+    }
+
+    public func transposeChordPro(_ chordpro: String, semitones: Int, nashvilleMode: Bool = false, songKey: String = "") -> String {
+        var outBuf = [CChar](repeating: 0, count: 4096)
+        let rc = prezent_transpose_chordpro(chordpro, Int32(semitones), nashvilleMode, songKey, &outBuf, outBuf.count)
+        return rc == PREZENT_OK ? String(cString: outBuf) : chordpro
+    }
+
+    // Tier 3.2: Watch Folders & Smart Media Library
+    public func refreshWatchFolders(setupMonitors: Bool = false) {
+        guard let core else { return }
+        var buf = [PrezentWatchFolderInfo](repeating: PrezentWatchFolderInfo(), count: 64)
+        let n = Int(prezent_list_watch_folders(core, &buf, Int32(buf.count)))
+        watchFolders = (0..<max(0, n)).map { i in
+            WatchFolderModel(
+                id: cTupleToString(buf[i].id, capacity: 64),
+                folderPath: cTupleToString(buf[i].folder_path, capacity: 512),
+                label: cTupleToString(buf[i].label, capacity: 128),
+                defaultTag: cTupleToString(buf[i].default_tag, capacity: 32),
+                enabled: buf[i].enabled != 0,
+                itemCount: Int(buf[i].item_count)
+            )
+        }
+        if setupMonitors {
+            rebuildWatchFolderMonitors()
+        }
+    }
+
+    public func addWatchFolder(path: String, label: String = "", defaultTag: String = "Motion") {
+        guard let core, !path.isEmpty else { return }
+        var outId = [CChar](repeating: 0, count: 64)
+        if prezent_add_watch_folder(core, path, label, defaultTag, &outId, outId.count) == PREZENT_OK {
+            scanWatchFolders()
+            rebuildWatchFolderMonitors()
+            statusBanner = "Added watch folder “\(label.isEmpty ? URL(fileURLWithPath: path).lastPathComponent : label)”"
+        }
+    }
+
+    public func removeWatchFolder(id: String) {
+        guard let core, !id.isEmpty else { return }
+        if prezent_remove_watch_folder(core, id) == PREZENT_OK {
+            refreshWatchFolders(setupMonitors: true)
+            refreshMediaAssets()
+            statusBanner = "Removed watch folder"
+        }
+    }
+
+    public func scanWatchFolders() {
+        guard core != nil else { return }
+        Task { @MainActor [weak self] in
+            let total = await self?.runCoreJob { ptr -> Int32 in
+                var count: Int32 = 0
+                _ = prezent_scan_watch_folders(ptr, &count)
+                return count
+            }
+            guard let self else { return }
+            self.refreshWatchFolders()
+            self.refreshMediaAssets()
+            if let total {
+                self.statusBanner = "Media library indexed: \(total) asset\(total == 1 ? "" : "s")"
+            }
+        }
+    }
+
+    public func scanWatchFoldersSync() -> Int {
+        guard let core else { return 0 }
+        var count: Int32 = 0
+        _ = prezent_scan_watch_folders(core, &count)
+        refreshWatchFolders()
+        refreshMediaAssets()
+        return Int(count)
+    }
+
+    public func refreshMediaAssets(tagFilter: String? = nil, query: String? = nil) {
+        guard let core else { return }
+        let tag = tagFilter ?? mediaAssetTagFilter
+        let q = query ?? mediaAssetSearchQuery
+        var buf = [PrezentMediaAssetInfo](repeating: PrezentMediaAssetInfo(), count: 256)
+        let n = Int(prezent_list_media_assets(core, tag, q, &buf, Int32(buf.count)))
+        mediaAssets = (0..<max(0, n)).map { i in
+            MediaAssetModel(
+                id: cTupleToString(buf[i].id, capacity: 64),
+                filePath: cTupleToString(buf[i].file_path, capacity: 512),
+                folderId: cTupleToString(buf[i].folder_id, capacity: 64),
+                title: cTupleToString(buf[i].title, capacity: 128),
+                mediaKind: cTupleToString(buf[i].media_kind, capacity: 16),
+                tag: cTupleToString(buf[i].tag, capacity: 32),
+                fileSizeBytes: buf[i].file_size_bytes,
+                mtimeSec: buf[i].mtime_sec
+            )
+        }
+    }
+
+    public func setMediaAssetTag(assetId: String, tag: String) {
+        guard let core, !assetId.isEmpty else { return }
+        if prezent_set_media_asset_tag(core, assetId, tag) == PREZENT_OK {
+            refreshMediaAssets()
+        }
+    }
+
+    private func stopWatchFolderMonitors() {
+        for src in watchFolderSources { src.cancel() }
+        watchFolderSources.removeAll()
+        watchFolderFds.removeAll()
+    }
+
+    private func rebuildWatchFolderMonitors() {
+        stopWatchFolderMonitors()
+        for folder in watchFolders where folder.enabled {
+            let fd = open(folder.folderPath, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete],
+                queue: DispatchQueue.main
+            )
+            src.setEventHandler { [weak self] in
+                self?.scanWatchFolders()
+            }
+            src.setCancelHandler {
+                close(fd)
+            }
+            src.resume()
+            watchFolderSources.append(src)
+            watchFolderFds.append(fd)
+        }
+    }
+
+    // Tier 3.3: Bounded 50-Step Undo / Redo Command Stack
+    public func refreshUndoRedoState() {
+        guard let core else { return }
+        let u = prezent_can_undo(core)
+        let r = prezent_can_redo(core)
+        if u != canUndo { canUndo = u }
+        if r != canRedo { canRedo = r }
+        var uBuf = [CChar](repeating: 0, count: 128)
+        var rBuf = [CChar](repeating: 0, count: 128)
+        let uLbl = u && prezent_get_undo_label(core, &uBuf, uBuf.count) == PREZENT_OK ? String(cString: uBuf) : ""
+        let rLbl = r && prezent_get_redo_label(core, &rBuf, rBuf.count) == PREZENT_OK ? String(cString: rBuf) : ""
+        if uLbl != undoLabel { undoLabel = uLbl }
+        if rLbl != redoLabel { redoLabel = rLbl }
+    }
+
+    public func performUndo() {
+        guard let core, canUndo else { return }
+        var lbl = [CChar](repeating: 0, count: 128)
+        if prezent_undo(core, &lbl, lbl.count) == PREZENT_OK {
+            let text = String(cString: lbl)
+            refreshSchedule()
+            refreshThemesAndCopyright()
+            if !selectedItemId.isEmpty {
+                selectedSlides = fetchEffectiveSlides(for: selectedItemId)
+                refreshArrangementsForSelectedItem()
+            }
+            if !liveItemId.isEmpty {
+                liveSlides = fetchEffectiveSlides(for: liveItemId)
+            }
+            syncSnapshot()
+            presentGPUFrame()
+            statusBanner = text.isEmpty ? "Undid last edit" : "Undo: \(text)"
+        }
+    }
+
+    public func performRedo() {
+        guard let core, canRedo else { return }
+        var lbl = [CChar](repeating: 0, count: 128)
+        if prezent_redo(core, &lbl, lbl.count) == PREZENT_OK {
+            let text = String(cString: lbl)
+            refreshSchedule()
+            refreshThemesAndCopyright()
+            if !selectedItemId.isEmpty {
+                selectedSlides = fetchEffectiveSlides(for: selectedItemId)
+                refreshArrangementsForSelectedItem()
+            }
+            if !liveItemId.isEmpty {
+                liveSlides = fetchEffectiveSlides(for: liveItemId)
+            }
+            syncSnapshot()
+            presentGPUFrame()
+            statusBanner = text.isEmpty ? "Redid edit" : "Redo: \(text)"
+        }
+    }
+
+    // Tier 3.4: Custom Stage Display Layout Editor
+    public func refreshStageLayout() {
+        guard let core else { return }
+        var cfg = PrezentStageLayoutConfig()
+        guard prezent_get_active_stage_layout(core, &cfg) == PREZENT_OK else { return }
+        var model = StageLayoutConfigModel()
+        model.id = cTupleToString(cfg.id, capacity: 64)
+        model.name = cTupleToString(cfg.name, capacity: 128)
+        model.isActive = cfg.is_active != 0
+        let count = max(0, min(8, Int(cfg.widget_count)))
+        var list: [StageWidgetRectModel] = []
+        withUnsafePointer(to: &cfg.widgets) { ptr in
+            ptr.withMemoryRebound(to: PrezentStageWidgetRect.self, capacity: 8) { arr in
+                for i in 0..<count {
+                    let w = arr[i]
+                    let col = cTupleToString(w.color, capacity: 16)
+                    list.append(StageWidgetRectModel(
+                        widgetId: cTupleToString(w.widget_id, capacity: 32),
+                        visible: w.visible != 0,
+                        x: w.x,
+                        y: w.y,
+                        w: w.w,
+                        h: w.h,
+                        fontScale: w.font_scale > 0.1 ? w.font_scale : 1.0,
+                        colorHex: col.isEmpty ? "#F8FAFC" : col
+                    ))
+                }
+            }
+        }
+        model.widgets = list
+        stageLayout = model
+    }
+
+    public func saveStageLayout(_ model: StageLayoutConfigModel) {
+        guard let core else { return }
+        var cfg = PrezentStageLayoutConfig()
+        writeString(model.id.isEmpty ? "stage_default" : model.id, toTuple: &cfg.id, capacity: 64)
+        writeString(model.name.isEmpty ? "Custom Stage Layout" : model.name, toTuple: &cfg.name, capacity: 128)
+        cfg.is_active = 1
+        let count = min(8, model.widgets.count)
+        cfg.widget_count = Int32(count)
+        withUnsafeMutablePointer(to: &cfg.widgets) { ptr in
+            ptr.withMemoryRebound(to: PrezentStageWidgetRect.self, capacity: 8) { arr in
+                for i in 0..<count {
+                    let m = model.widgets[i]
+                    var w = PrezentStageWidgetRect()
+                    writeString(m.widgetId, toTuple: &w.widget_id, capacity: 32)
+                    w.visible = m.visible ? 1 : 0
+                    w.x = max(0.0, min(0.95, m.x))
+                    w.y = max(0.0, min(0.95, m.y))
+                    w.w = max(0.05, min(1.0, m.w))
+                    w.h = max(0.01, min(1.0, m.h))
+                    w.font_scale = max(0.5, min(2.5, m.fontScale))
+                    writeString(m.colorHex, toTuple: &w.color, capacity: 16)
+                    arr[i] = w
+                }
+            }
+        }
+        if prezent_save_stage_layout(core, &cfg) == PREZENT_OK {
+            refreshStageLayout()
+            presentGPUFrame()
+            statusBanner = "Saved Stage Display layout (updated HDMI & /stage)"
+        }
+    }
+
+    public func resetStageLayoutToDefault() {
+        guard let core else { return }
+        if prezent_reset_stage_layout_default(core) == PREZENT_OK {
+            refreshStageLayout()
+            presentGPUFrame()
+            statusBanner = "Reset Stage Display layout to default"
+        }
+    }
+
+    // Tier 3.5: Global & Per-Slide Transitions
+    public func setTransitionKind(_ kind: TransitionKindOption) {
+        transitionKind = kind
+        guard let core else { return }
+        _ = prezent_set_transition_kind(core, kind.cValue)
+        syncSnapshot()
+        presentGPUFrame()
+    }
+
+    public func setSlideTransition(
+        itemId: String,
+        masterSlideIndex: Int,
+        hasOverride: Bool,
+        kind: TransitionKindOption,
+        durationMs: Int
+    ) {
+        guard let core, !itemId.isEmpty else { return }
+        if prezent_set_slide_transition(core, itemId, Int32(masterSlideIndex), hasOverride, kind.cValue, UInt32(max(0, min(5000, durationMs)))) == PREZENT_OK {
+            if selectedItemId == itemId { selectedSlides = fetchEffectiveSlides(for: itemId) }
+            if liveItemId == itemId { liveSlides = fetchEffectiveSlides(for: itemId) }
+            syncSnapshot()
+        }
+    }
+
+    // Tier 4.1: Zero-Config LAN Multi-Machine Sync ("Network Link")
+    public func refreshSyncConfig() {
+        guard let core else { return }
+        var cfg = PrezentSyncConfig()
+        guard prezent_sync_get_config(core, &cfg) == PREZENT_OK else { return }
+        syncConfig = SyncConfigModel(
+            role: SyncRoleOption(rawValue: Int(cfg.role)) ?? .off,
+            mirrorLiveCues: cfg.mirror_live_cues != 0,
+            syncLibraryDeltas: cfg.sync_library_deltas != 0,
+            leaderUrl: cTupleToString(cfg.leader_url, capacity: 256),
+            accessToken: cTupleToString(cfg.access_token, capacity: 128),
+            lastStatus: cTupleToString(cfg.last_status, capacity: 256)
+        )
+        configureLanSyncPolling()
+    }
+
+    public func saveSyncConfig(_ cfgModel: SyncConfigModel) {
+        guard let core else { return }
+        var cfg = PrezentSyncConfig()
+        cfg.role = Int32(cfgModel.role.rawValue)
+        cfg.mirror_live_cues = cfgModel.mirrorLiveCues ? 1 : 0
+        cfg.sync_library_deltas = cfgModel.syncLibraryDeltas ? 1 : 0
+        writeString(cfgModel.leaderUrl.trimmingCharacters(in: .whitespacesAndNewlines), toTuple: &cfg.leader_url, capacity: 256)
+        writeString(cfgModel.accessToken.trimmingCharacters(in: .whitespacesAndNewlines), toTuple: &cfg.access_token, capacity: 128)
+        writeString(cfgModel.lastStatus, toTuple: &cfg.last_status, capacity: 256)
+        if prezent_sync_set_config(core, &cfg) == PREZENT_OK {
+            refreshSyncConfig()
+            if cfgModel.role == .leader && !stageServerRunning {
+                toggleStageServer()
+            }
+            statusBanner = "Network Link role set to \(cfgModel.role.title)"
+        }
+    }
+
+    private func configureLanSyncPolling() {
+        lanSyncTask?.cancel()
+        lanSyncTask = nil
+        guard syncConfig.role == .follower,
+              !syncConfig.leaderUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        lanSyncTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                await self?.pollLeaderStateOnce()
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+        }
+    }
+
+    public func pollLeaderStateOnce() async {
+        guard let core, syncConfig.role == .follower, syncConfig.mirrorLiveCues else { return }
+        let base = syncConfig.leaderUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !base.isEmpty, let url = URL(string: "\(base)/v1/sync/state") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.0
+        if !syncConfig.accessToken.isEmpty {
+            req.setValue("Bearer \(syncConfig.accessToken)", forHTTPHeaderField: "Authorization")
+        }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let rc: PrezentStatus = data.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return PREZENT_ERR_INVALID_ARG }
+                return prezent_sync_apply_leader_state_json(core, ptr, raw.count)
+            }
+            if rc == PREZENT_OK {
+                syncSnapshot()
+                presentGPUFrame()
+            }
+        } catch {
+            // Transient network miss — next tick retries silently without blocking the booth.
+        }
+    }
+
+    public func syncLibraryDeltaFromLeaderNow() async {
+        guard let core, syncConfig.role == .follower else { return }
+        let base = syncConfig.leaderUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !base.isEmpty else { return }
+        isSyncingNow = true
+        defer { isSyncingNow = false }
+        let query = lastSyncDeltaIso.isEmpty ? "" : "?since=\(lastSyncDeltaIso)"
+        guard let url = URL(string: "\(base)/v1/sync/delta\(query)") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        if !syncConfig.accessToken.isEmpty {
+            req.setValue("Bearer \(syncConfig.accessToken)", forHTTPHeaderField: "Authorization")
+        }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                syncConfig.lastStatus = "Sync failed (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))"
+                return
+            }
+            var result = PrezentSyncDeltaResult()
+            let rc: PrezentStatus = data.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return PREZENT_ERR_INVALID_ARG }
+                return prezent_sync_import_delta_json(core, ptr, raw.count, &result)
+            }
+            let msg = cTupleToString(result.message, capacity: 256)
+            syncConfig.lastStatus = msg.isEmpty ? (rc == PREZENT_OK ? "Synced" : "Sync failed") : msg
+            if result.ok != 0 {
+                refreshLibrary()
+                refreshSchedule()
+                syncSnapshot()
+                statusBanner = syncConfig.lastStatus
+            }
+        } catch {
+            syncConfig.lastStatus = "Sync error: \(error.localizedDescription)"
+        }
+    }
+
+    // Tier 4.2: Live Captions Microphone Bridge
+    public func startLiveMicCaptions() {
+        setLiveCaptionsEnabled(true)
+        liveCaptionsEngine.start { [weak self] text, isFinal in
+            self?.pushLiveCaption(text, isFinal: isFinal)
+        }
+    }
+
+    public func stopLiveMicCaptions() {
+        liveCaptionsEngine.stop()
+    }
+
+    // Tier 4.4: Volunteer Booth Lock / Safe Operate Mode
+    public func refreshBoothLockStatus() {
+        guard let core else { return }
+        var locked: UInt8 = 0
+        var hasPin: UInt8 = 0
+        if prezent_get_booth_lock_status(core, &locked, &hasPin) == PREZENT_OK {
+            isBoothLocked = locked != 0
+            boothLockHasPin = hasPin != 0
+        }
+    }
+
+    public func lockBooth(pin: String = "") {
+        guard let core else { return }
+        if prezent_set_booth_lock(core, true, pin) == PREZENT_OK {
+            refreshBoothLockStatus()
+            statusBanner = boothLockHasPin
+                ? "Booth Lock active (PIN protected — destructive edits hidden)"
+                : "Booth Lock active (Safe Operate Mode)"
+        }
+    }
+
+    @discardableResult
+    public func unlockBooth(pin: String = "") -> Bool {
+        guard let core else { return false }
+        let rc = prezent_unlock_booth(core, pin)
+        refreshBoothLockStatus()
+        if rc == PREZENT_OK {
+            statusBanner = "Booth Unlocked — full editing enabled"
+            return true
+        }
+        return false
+    }
+
+    // Tier 4.5: 1-Click Sunday Pre-Flight Check (Core + macOS OS Checks)
+    public func runPreflightCheck() {
+        var checks: [PreflightCheckModel] = []
+        if let core {
+            var buf = [PrezentPreflightCheckItem](repeating: PrezentPreflightCheckItem(), count: 32)
+            let n = Int(prezent_run_preflight_check(core, &buf, Int32(buf.count)))
+            for i in 0..<max(0, n) {
+                let it = buf[i]
+                checks.append(PreflightCheckModel(
+                    id: cTupleToString(it.id, capacity: 64),
+                    category: cTupleToString(it.category, capacity: 32),
+                    title: cTupleToString(it.title, capacity: 128),
+                    detail: cTupleToString(it.detail, capacity: 256),
+                    status: PreflightStatusLevel(rawValue: Int(it.status.rawValue)) ?? .warn,
+                    actionHint: cTupleToString(it.action_hint, capacity: 64)
+                ))
+            }
+        }
+        // OS-level checks: External Displays, Keep-Awake Assertion, and Firewall
+        let externalDisplays = connectedDisplays.filter { !$0.isPrimary }
+        checks.append(PreflightCheckModel(
+            id: "os_displays",
+            category: "Displays",
+            title: "External Projector / Stage Displays",
+            detail: externalDisplays.isEmpty
+                ? "Only primary Mac display detected. Connect an HDMI/USB-C projector or open Configure Screens."
+                : "\(externalDisplays.count) external display\(externalDisplays.count == 1 ? "" : "s") ready (\(externalDisplays.map(\.name).joined(separator: ", "))).",
+            status: externalDisplays.isEmpty ? .warn : .pass,
+            actionHint: "open_screens"
+        ))
+        checks.append(PreflightCheckModel(
+            id: "os_keep_awake",
+            category: "Power",
+            title: "Display & System Sleep Protection",
+            detail: isSleepPreventionActive
+                ? "Active — macOS display dimming and idle sleep are blocked while Prezent is open."
+                : "Sleep protection is turned off. Enable it to prevent projector sleep during the sermon.",
+            status: isSleepPreventionActive ? .pass : .warn,
+            actionHint: "enable_keep_awake"
+        ))
+        if stageServerRunning {
+            let fwPass = !firewallDiagnosis.isBlocking
+            checks.append(PreflightCheckModel(
+                id: "os_firewall",
+                category: "Firewall",
+                title: "macOS Application Firewall",
+                detail: fwPass
+                    ? "Local Wi-Fi server is reachable on port \(stageServerPort)."
+                    : "macOS Firewall may block incoming connections on port \(stageServerPort).",
+                status: fwPass ? .pass : .warn,
+                actionHint: "fix_firewall"
+            ))
+        }
+        preflightChecks = checks
+    }
+
+    public func handlePreflightAction(_ hint: String) {
+        switch hint {
+        case "open_screens":
+            showPreflightCheck = false
+            showConfigureScreens = true
+        case "open_settings_general":
+            showPreflightCheck = false
+            openSettings(tab: .general)
+        case "open_network":
+            showPreflightCheck = false
+            openSettings(tab: .network)
+        case "open_watch_folders":
+            showPreflightCheck = false
+            showWatchFoldersSheet = true
+        case "enable_keep_awake":
+            preventSleepWhileOpen = true
+            applySleepPreventionSetting()
+            runPreflightCheck()
+        case "reset_timers":
+            for t in timers { resetTimer(t.id) }
+            runPreflightCheck()
+        case "fix_firewall":
+            openSystemFirewallSettings()
+        default:
+            break
+        }
+    }
+
+    private func writeString<T>(_ str: String, toTuple tuple: inout T, capacity: Int) {
+        withUnsafeMutableBytes(of: &tuple) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            let bytes = Array(str.utf8.prefix(max(0, capacity - 1)))
+            for (i, b) in bytes.enumerated() { raw[i] = b }
+        }
     }
 
     private func cTupleToString<T>(_ tuple: T, capacity: Int) -> String {

@@ -5,6 +5,7 @@
 #include "network/osc_dmx.hpp"
 #include "production/captions_i18n.hpp"
 #include "production/edge_blend.hpp"
+#include "show/show_engine.hpp"
 
 #include <sqlite3.h>
 
@@ -2067,6 +2068,657 @@ void test_reliability_regressions() {
     fs::remove_all(dir, ec);
 }
 
+void test_phaseA_themes_copyright_arrangements_and_inline_edit() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Available fonts discovery
+    char fonts_buf[2048]{};
+    EXPECT_EQ(prezent_list_available_fonts(engine, fonts_buf, sizeof(fonts_buf)), PREZENT_OK);
+    EXPECT_TRUE(std::string(fonts_buf).find("System Sans") != std::string::npos);
+
+    // 2. Visual Theme CRUD, Item & Schedule assignment, Look precedence, and WYSIWYG Preview
+    PrezentThemeConfig existing_themes[16]{};
+    const int32_t initial_theme_count = prezent_list_theme_configs(engine, existing_themes, 16);
+    EXPECT_TRUE(initial_theme_count >= 3);
+
+    PrezentThemeConfig custom{};
+    std::snprintf(custom.name, sizeof(custom.name), "Sanctuary Gold Bold");
+    custom.layout_style = PREZENT_THEME_FULLSCREEN;
+    custom.text_align = PREZENT_TEXT_ALIGN_LEFT;
+    custom.vertical_align = PREZENT_VALIGN_TOP;
+    custom.font_weight = 700;
+    custom.font_size_ratio = 0.068f;
+    custom.line_spacing_ratio = 1.32f;
+    custom.box_x = 0.08f;
+    custom.box_y = 0.14f;
+    custom.box_w = 0.78f;
+    custom.box_h = 0.68f;
+    custom.outline_width = 3.5f;
+    custom.shadow_offset_x = 4.0f;
+    custom.shadow_offset_y = 5.0f;
+    custom.transparent_bg = 0;
+    custom.draw_shadow = 1;
+    custom.uppercase = 1;
+    std::snprintf(custom.font_family, sizeof(custom.font_family), "Georgia");
+    std::snprintf(custom.text_color, sizeof(custom.text_color), "#FACC15");
+    std::snprintf(custom.outline_color, sizeof(custom.outline_color), "#0F172A");
+    std::snprintf(custom.shadow_color, sizeof(custom.shadow_color), "#000000CC");
+    std::snprintf(custom.scrim_color, sizeof(custom.scrim_color), "#0B0D1299");
+    std::snprintf(custom.background_color, sizeof(custom.background_color), "#101828");
+
+    char theme_id[64]{};
+    EXPECT_EQ(prezent_save_theme_config(engine, &custom, theme_id, sizeof(theme_id)), PREZENT_OK);
+    EXPECT_TRUE(std::strlen(theme_id) > 0);
+
+    PrezentThemeConfig loaded{};
+    EXPECT_EQ(prezent_get_theme_config(engine, theme_id, &loaded), PREZENT_OK);
+    EXPECT_EQ(std::string(loaded.name), "Sanctuary Gold Bold");
+    EXPECT_EQ(loaded.text_align, PREZENT_TEXT_ALIGN_LEFT);
+    EXPECT_EQ(loaded.vertical_align, PREZENT_VALIGN_TOP);
+    EXPECT_EQ(loaded.uppercase, 1);
+    EXPECT_TRUE(loaded.outline_width > 3.0f);
+    EXPECT_EQ(std::string(loaded.text_color), "#FACC15");
+
+    // Apply to Amazing Grace and verify Look precedence:
+    // screen_main (baseline default theme_fullscreen) uses item theme; screen_livestream keeps theme_lower_third!
+    EXPECT_EQ(prezent_apply_theme_to_item(engine, "item_amazing_grace", theme_id), PREZENT_OK);
+    char got_theme[64]{};
+    EXPECT_EQ(prezent_get_item_theme_id(engine, "item_amazing_grace", got_theme, sizeof(got_theme)), PREZENT_OK);
+    EXPECT_EQ(std::string(got_theme), std::string(theme_id));
+
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+    PrezentRenderSnapshot main_snap{}, stream_snap{};
+    EXPECT_EQ(prezent_get_screen_render_snapshot(engine, "screen_main", &main_snap), PREZENT_OK);
+    EXPECT_EQ(prezent_get_screen_render_snapshot(engine, "screen_livestream", &stream_snap), PREZENT_OK);
+    EXPECT_EQ(std::string(main_snap.theme_id), std::string(theme_id));
+    EXPECT_EQ(std::string(main_snap.theme_text_color), "#FACC15");
+    EXPECT_EQ(main_snap.theme_uppercase, 1);
+    EXPECT_EQ(main_snap.theme_text_align, PREZENT_TEXT_ALIGN_LEFT);
+    EXPECT_EQ(stream_snap.theme_style, PREZENT_THEME_LOWER_THIRD);
+    EXPECT_EQ(std::string(stream_snap.theme_id), "theme_lower_third");
+
+    // Render WYSIWYG Theme Preview bitmap & styled live overlay bitmap
+    if (prezent_has_deterministic_text_engine(engine)) {
+        const uint32_t pw = 480, ph = 270;
+        std::vector<uint8_t> preview_rgba(static_cast<size_t>(pw) * ph * 4, 0);
+        EXPECT_EQ(prezent_render_theme_preview_rgba(
+            engine, &loaded, "Amazing grace, how sweet the sound", "\"Amazing Grace\" — John Newton • CCLI #22025",
+            pw, ph, preview_rgba.data(), preview_rgba.size()), PREZENT_OK);
+        int yellow_pixels = 0;
+        for (size_t i = 0; i < preview_rgba.size(); i += 4) {
+            if (preview_rgba[i] > 200 && preview_rgba[i + 1] > 160 && preview_rgba[i + 2] < 80) ++yellow_pixels;
+        }
+        EXPECT_TRUE(yellow_pixels > 50);
+
+        std::vector<uint8_t> overlay_rgba(static_cast<size_t>(pw) * ph * 4, 0);
+        EXPECT_EQ(prezent_render_styled_overlay_bitmap(engine, &main_snap, pw, ph, overlay_rgba.data(), overlay_rgba.size()), PREZENT_OK);
+        int lit = 0;
+        for (size_t i = 3; i < overlay_rgba.size(); i += 4) if (overlay_rgba[i] > 20) ++lit;
+        EXPECT_TRUE(lit > 100);
+    }
+
+    // 3. Legal Copyright / CCLI Footer Overlay across all placement modes
+    PrezentCopyrightConfig cc{};
+    cc.mode = PREZENT_COPYRIGHT_FIRST_SLIDE;
+    cc.font_size_ratio = 0.022f;
+    cc.show_title = 1;
+    cc.show_author = 1;
+    cc.show_copyright = 1;
+    cc.show_ccli = 1;
+    std::snprintf(cc.ccli_license_number, sizeof(cc.ccli_license_number), "11223344");
+    EXPECT_EQ(prezent_set_copyright_config(engine, &cc), PREZENT_OK);
+
+    PrezentCopyrightConfig cc_read{};
+    EXPECT_EQ(prezent_get_copyright_config(engine, &cc_read), PREZENT_OK);
+    EXPECT_EQ(cc_read.mode, PREZENT_COPYRIGHT_FIRST_SLIDE);
+    EXPECT_EQ(std::string(cc_read.ccli_license_number), "11223344");
+
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &main_snap), PREZENT_OK);
+    const std::string c0(main_snap.copyright_overlay_text);
+    EXPECT_TRUE(c0.find("Amazing Grace") != std::string::npos);
+    EXPECT_TRUE(c0.find("John Newton") != std::string::npos);
+    EXPECT_TRUE(c0.find("CCLI Song #22025") != std::string::npos);
+    EXPECT_TRUE(c0.find("CCLI License #11223344") != std::string::npos);
+
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 1), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &main_snap), PREZENT_OK);
+    EXPECT_EQ(std::string(main_snap.copyright_overlay_text), "");
+
+    cc.mode = PREZENT_COPYRIGHT_ALL_SLIDES;
+    EXPECT_EQ(prezent_set_copyright_config(engine, &cc), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &main_snap), PREZENT_OK);
+    EXPECT_TRUE(std::string(main_snap.copyright_overlay_text).find("CCLI Song #22025") != std::string::npos);
+
+    cc.mode = PREZENT_COPYRIGHT_OFF;
+    EXPECT_EQ(prezent_set_copyright_config(engine, &cc), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &main_snap), PREZENT_OK);
+    EXPECT_EQ(std::string(main_snap.copyright_overlay_text), "");
+
+    // Non-song items do not show song copyright overlay
+    cc.mode = PREZENT_COPYRIGHT_ALL_SLIDES;
+    EXPECT_EQ(prezent_set_copyright_config(engine, &cc), PREZENT_OK);
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_welcome", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &main_snap), PREZENT_OK);
+    EXPECT_EQ(std::string(main_snap.copyright_overlay_text), "");
+
+    // 4. Song Arrangements + Master Slide Sync + Quick Inline Slide Edit / Insert / Delete
+    char song_id[64]{};
+    const char* raw_song =
+        "Verse 1\n"
+        "Line one of verse one\n"
+        "\n"
+        "Chorus\n"
+        "Sing hallelujah to the King\n"
+        "\n"
+        "Verse 2\n"
+        "Line one of verse two\n"
+        "\n"
+        "Bridge\n"
+        "Forever we will praise Your name\n";
+    EXPECT_EQ(prezent_create_song_from_text(engine, "Test Arrangement Song", "Worship Team", raw_song, song_id, sizeof(song_id)), PREZENT_OK);
+    EXPECT_EQ(prezent_add_item_to_schedule(engine, song_id, -1), PREZENT_OK);
+    EXPECT_EQ(prezent_get_item_slide_count(engine, song_id), 4);
+
+    char arr_id[64]{};
+    EXPECT_EQ(prezent_save_item_arrangement(
+        engine, song_id, "", "Sunday 9 AM", "Verse 1,Chorus,Verse 2,Chorus,Bridge,Chorus", true, arr_id, sizeof(arr_id)), PREZENT_OK);
+    EXPECT_TRUE(std::strlen(arr_id) > 0);
+
+    PrezentArrangementInfo arrs[8]{};
+    EXPECT_EQ(prezent_list_item_arrangements(engine, song_id, arrs, 8), 1);
+    EXPECT_EQ(arrs[0].effective_slide_count, 6);
+    EXPECT_EQ(arrs[0].is_default, 1);
+
+    char active_arr[64]{};
+    EXPECT_EQ(prezent_get_active_item_arrangement(engine, song_id, active_arr, sizeof(active_arr)), PREZENT_OK);
+    EXPECT_EQ(std::string(active_arr), std::string(arr_id));
+
+    PrezentEffectiveSlideInfo eff[16]{};
+    EXPECT_EQ(prezent_list_effective_slides(engine, song_id, eff, 16), 6);
+    EXPECT_EQ(eff[0].master_slide_index, 0);
+    EXPECT_EQ(eff[1].master_slide_index, 1);
+    EXPECT_EQ(eff[2].master_slide_index, 2);
+    EXPECT_EQ(eff[3].master_slide_index, 1);
+    EXPECT_EQ(eff[4].master_slide_index, 3);
+    EXPECT_EQ(eff[5].master_slide_index, 1);
+
+    // Traverse arrangement via next_slide() and check Stage Display next_slide matches arranged order!
+    EXPECT_EQ(prezent_fire_slide_live(engine, song_id, 2), PREZENT_OK); // Verse 2
+    PrezentStageSnapshot stg{};
+    EXPECT_EQ(prezent_get_stage_snapshot(engine, &stg), PREZENT_OK);
+    EXPECT_EQ(std::string(stg.current_group_label), "Verse 2");
+    EXPECT_EQ(std::string(stg.next_group_label), "Chorus");
+
+    EXPECT_EQ(prezent_next_slide(engine), PREZENT_OK); // Effective index 3 -> second Chorus (master 1)
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &main_snap), PREZENT_OK);
+    EXPECT_EQ(main_snap.live_slide_index, 3);
+    EXPECT_EQ(std::string(main_snap.live_group_label), "Chorus");
+
+    // Edit master Chorus (master_slide_index = 1) live: updates live slide AND every repeated Chorus!
+    EXPECT_EQ(prezent_update_slide_details(
+        engine, song_id, 1, "Sing HALLELUJAH forevermore", "Chorus", "#10B981", "Full band in!"), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &main_snap), PREZENT_OK);
+    EXPECT_EQ(std::string(main_snap.live_slide_text), "Sing HALLELUJAH forevermore");
+    EXPECT_EQ(prezent_list_effective_slides(engine, song_id, eff, 16), 6);
+    EXPECT_EQ(std::string(eff[1].text), "Sing HALLELUJAH forevermore");
+    EXPECT_EQ(std::string(eff[3].text), "Sing HALLELUJAH forevermore");
+    EXPECT_EQ(std::string(eff[5].text), "Sing HALLELUJAH forevermore");
+    EXPECT_EQ(std::string(eff[5].notes), "Full band in!");
+
+    // Phone Remote /v1/item/{id}/slides serves the 6 arranged slides!
+    int32_t http_status = 0;
+    char http_body[8192]{};
+    const std::string slides_route = std::string("/v1/item/") + song_id + "/slides";
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", slides_route.c_str(), &http_status, http_body, sizeof(http_body)), PREZENT_OK);
+    EXPECT_EQ(http_status, 200);
+    EXPECT_TRUE(std::string(http_body).find("\"index\":5") != std::string::npos);
+
+    // Switch back to Master order ("")
+    EXPECT_EQ(prezent_set_active_item_arrangement(engine, song_id, ""), PREZENT_OK);
+    EXPECT_EQ(prezent_list_effective_slides(engine, song_id, eff, 16), 4);
+
+    // Insert & Delete slide
+    EXPECT_EQ(prezent_insert_slide(engine, song_id, 2, "Pre-Chorus", "#EC4899", "Build up slowly", "Drums swell"), PREZENT_OK);
+    EXPECT_EQ(prezent_get_item_slide_count(engine, song_id), 5);
+    EXPECT_EQ(prezent_delete_slide(engine, song_id, 2), PREZENT_OK);
+    EXPECT_EQ(prezent_get_item_slide_count(engine, song_id), 4);
+
+    // Apply theme to whole schedule, then delete custom theme & verify system theme deletion is blocked
+    EXPECT_EQ(prezent_apply_theme_to_schedule(engine, theme_id), PREZENT_OK);
+    EXPECT_TRUE(prezent_delete_theme(engine, "theme_fullscreen") != PREZENT_OK);
+    EXPECT_EQ(prezent_delete_theme(engine, theme_id), PREZENT_OK);
+    EXPECT_EQ(prezent_get_item_theme_id(engine, "item_amazing_grace", got_theme, sizeof(got_theme)), PREZENT_OK);
+    EXPECT_EQ(std::string(got_theme), "");
+
+    prezent_engine_destroy(engine);
+}
+
+void test_phaseB_stage_display_foreground_media_auto_advance_and_remote_media() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Native HDMI Stage Display deterministic RGBA bitmap rendering
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_set_stage_message(engine, "2 MIN LEFT - BAND READY"), PREZENT_OK);
+    std::vector<uint8_t> stage_rgba(640 * 360 * 4, 0);
+    EXPECT_EQ(prezent_render_stage_display_bitmap(engine, 640, 360, stage_rgba.data(), stage_rgba.size()), PREZENT_OK);
+    uint64_t bright_pixels = 0;
+    for (size_t i = 0; i < stage_rgba.size(); i += 4) {
+        EXPECT_EQ(stage_rgba[i + 3], 255); // fully opaque confidence display
+        if (stage_rgba[i] > 140 || stage_rgba[i + 1] > 140 || stage_rgba[i + 2] > 140) ++bright_pixels;
+    }
+    EXPECT_TRUE(bright_pixels > 500);
+
+    // 2. Per-screen display assignments (DB screens + virtual/native "screen_stage")
+    int32_t assigned = -99;
+    EXPECT_EQ(prezent_set_screen_display_assignment(engine, "screen_main", 1), PREZENT_OK);
+    EXPECT_EQ(prezent_set_screen_display_assignment(engine, "screen_stage", 2), PREZENT_OK);
+    EXPECT_EQ(prezent_get_screen_display_assignment(engine, "screen_main", &assigned), PREZENT_OK);
+    EXPECT_EQ(assigned, 1);
+    EXPECT_EQ(prezent_get_screen_display_assignment(engine, "screen_stage", &assigned), PREZENT_OK);
+    EXPECT_EQ(assigned, 2);
+    // DB screens list still has 3 seeded screens and reflects updated display_index on screen_main
+    PrezentScreenSummary screens[8]{};
+    EXPECT_EQ(prezent_list_screens(engine, screens, 8), 3);
+    bool main_has_1 = false;
+    for (int i = 0; i < 3; ++i) {
+        if (std::string(screens[i].id) == "screen_main" && screens[i].display_index == 1) main_has_1 = true;
+    }
+    EXPECT_TRUE(main_has_1);
+
+    // 3. Foreground vs Background Media Mode + End Action
+    EXPECT_EQ(prezent_set_active_media_ex(engine, "/tmp/announcement_video.mp4", true, PREZENT_MEDIA_END_NEXT_SLIDE), PREZENT_OK);
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_media_path), "/tmp/announcement_video.mp4");
+    EXPECT_EQ(snap.media_is_foreground, 1);
+    EXPECT_EQ(snap.media_end_action, static_cast<uint8_t>(PREZENT_MEDIA_END_NEXT_SLIDE));
+
+    EXPECT_EQ(prezent_set_active_media_background(engine, "/tmp/worship_loop.mp4"), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.media_is_foreground, 0);
+    EXPECT_EQ(snap.media_end_action, static_cast<uint8_t>(PREZENT_MEDIA_END_HOLD));
+
+    EXPECT_EQ(prezent_clear_layers(engine, PREZENT_LAYER_MEDIA), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_media_path), "");
+    EXPECT_EQ(snap.media_is_foreground, 0);
+
+    // 4. Per-slide Go-to-Next Auto-Advance Timer (Announcement Loop w/ wrap-around)
+    char loop_id[64]{};
+    EXPECT_EQ(prezent_create_song_from_text(
+        engine, "Sunday Announcements", "Media", "Slide 1\nWelcome to Church!\n\nSlide 2\nYouth Group Wednesday 6PM\n",
+        loop_id, sizeof(loop_id)), PREZENT_OK);
+    EXPECT_EQ(prezent_set_slide_auto_advance(engine, loop_id, 0, 5), PREZENT_OK);
+    EXPECT_EQ(prezent_set_slide_auto_advance(engine, loop_id, 1, 5), PREZENT_OK);
+    int32_t adv_sec = 0;
+    EXPECT_EQ(prezent_get_slide_auto_advance(engine, loop_id, 0, &adv_sec), PREZENT_OK);
+    EXPECT_EQ(adv_sec, 5);
+
+    prezent::show::testing::set_wall_clock_offset_ms(0);
+    EXPECT_EQ(prezent_fire_slide_live(engine, loop_id, 0), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 0);
+    EXPECT_EQ(snap.live_auto_advance_seconds, 5);
+
+    // Advance virtual clock by 6 seconds -> auto-advances to slide 1
+    prezent::show::testing::set_wall_clock_offset_ms(6000);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 1);
+
+    // Advance another 6 seconds -> wraps back around to slide 0 for continuous loop!
+    prezent::show::testing::set_wall_clock_offset_ms(12000);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.live_slide_index, 0);
+    prezent::show::testing::set_wall_clock_offset_ms(0);
+
+    // 5. LAN / Phone Remote Media Transport Bridge (/v1/media/* + /v1/state media block)
+    PrezentCoreMediaTelemetry mt{};
+    mt.has_media = 1;
+    mt.is_video = 1;
+    mt.is_playing = 1;
+    mt.is_foreground = 1;
+    mt.position_sec = 22.5;
+    mt.duration_sec = 90.0;
+    mt.volume = 0.85f;
+    std::snprintf(mt.media_path, sizeof(mt.media_path), "/tmp/bumper.mp4");
+    EXPECT_EQ(prezent_publish_media_telemetry(engine, &mt), PREZENT_OK);
+
+    int32_t status = 0;
+    char body[8192]{};
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/v1/state", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_TRUE(std::string(body).find("\"is_foreground\":true") != std::string::npos);
+    EXPECT_TRUE(std::string(body).find("bumper.mp4") != std::string::npos);
+
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/media/pause", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/media/seek?seconds=45.0", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/media/mute/toggle", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+
+    PrezentMediaCommand cmd{};
+    EXPECT_EQ(prezent_poll_media_command(engine, &cmd), PREZENT_OK);
+    EXPECT_EQ(cmd.kind, PREZENT_MEDIA_CMD_PAUSE);
+    EXPECT_EQ(prezent_poll_media_command(engine, &cmd), PREZENT_OK);
+    EXPECT_EQ(cmd.kind, PREZENT_MEDIA_CMD_SEEK);
+    EXPECT_TRUE(cmd.value > 44.9 && cmd.value < 45.1);
+    EXPECT_EQ(prezent_poll_media_command(engine, &cmd), PREZENT_OK);
+    EXPECT_EQ(cmd.kind, PREZENT_MEDIA_CMD_TOGGLE_MUTE);
+    EXPECT_EQ(prezent_poll_media_command(engine, &cmd), PREZENT_ERR_NOT_FOUND);
+
+    prezent_engine_destroy(engine);
+}
+
+void test_phaseC_preview_render_audio_buses_pads_pco_oauth_and_service_intervals() {
+    EXPECT_TRUE(prezent_abi_version() >= 15u);
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Live & Preview Screen RGBA Preview Render (Windows WinUI 3 + macOS parity)
+    EXPECT_EQ(prezent_select_preview(engine, "item_amazing_grace", 0), PREZENT_OK);
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 1), PREZENT_OK);
+    std::vector<uint8_t> live_bmp(320 * 180 * 4, 0);
+    std::vector<uint8_t> prev_bmp(320 * 180 * 4, 0);
+    EXPECT_EQ(prezent_render_screen_preview_rgba(engine, "screen_main", false, 320, 180, live_bmp.data(), live_bmp.size()), PREZENT_OK);
+    EXPECT_EQ(prezent_render_screen_preview_rgba(engine, "screen_main", true, 320, 180, prev_bmp.data(), prev_bmp.size()), PREZENT_OK);
+    EXPECT_TRUE(live_bmp != prev_bmp); // Slide 1 live != Slide 0 preview!
+
+    // 2. Multi-Bus Audio Routing, Delay & Ambient Worship Pad + REST API
+    EXPECT_EQ(prezent_update_audio_bus(engine, "bus_stream", 5, 2, -3.5f, true), PREZENT_OK);
+    PrezentAudioBusSummary buses[8]{};
+    const int32_t bn = prezent_list_audio_buses(engine, buses, 8);
+    bool checked_stream = false;
+    for (int32_t i = 0; i < bn; ++i) {
+        if (std::string(buses[i].id) == "bus_stream") {
+            checked_stream = true;
+            EXPECT_EQ(buses[i].channel_start, 5);
+            EXPECT_TRUE(buses[i].gain_db < -3.4f && buses[i].gain_db > -3.6f);
+            EXPECT_EQ(buses[i].muted, 1);
+        }
+    }
+    EXPECT_TRUE(checked_stream);
+
+    EXPECT_EQ(prezent_set_audio_output_delay_ms(engine, 125), PREZENT_OK);
+    EXPECT_EQ(prezent_get_audio_output_delay_ms(engine), 125);
+    EXPECT_EQ(prezent_set_audio_ndi_embed(engine, true), PREZENT_OK);
+    EXPECT_TRUE(prezent_get_audio_ndi_embed(engine));
+
+    EXPECT_EQ(prezent_start_worship_pad(engine, "Eb", 0.65f, 120, "bus_foh"), PREZENT_OK);
+    PrezentWorshipPadState pad{};
+    EXPECT_EQ(prezent_get_worship_pad_state(engine, &pad), PREZENT_OK);
+    EXPECT_EQ(pad.active, 1);
+    EXPECT_EQ(std::string(pad.key_name), "Eb");
+    std::vector<float> pad_pcm(4096 * 2, 0.0f);
+    EXPECT_EQ(prezent_render_worship_pad_pcm(engine, pad_pcm.data(), 4096, 48000), PREZENT_OK);
+    EXPECT_TRUE(std::any_of(pad_pcm.begin(), pad_pcm.end(), [](float f) { return std::fabs(f) > 0.05f; }));
+
+    int32_t status = 0;
+    char body[8192]{};
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/pad/start?key=G&volume=0.5", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(prezent_get_worship_pad_state(engine, &pad), PREZENT_OK);
+    EXPECT_EQ(std::string(pad.key_name), "G");
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/pad/stop", &status, body, sizeof(body)), PREZENT_OK);
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(prezent_get_worship_pad_state(engine, &pad), PREZENT_OK);
+    EXPECT_EQ(pad.active, 0);
+
+    // 3. Planning Center Online PKCE + Service Type/Plan Parsers + CCLI # Dedup
+    char ver[128]{}, chal[128]{}, st[128]{};
+    EXPECT_EQ(prezent_pco_generate_pkce(ver, sizeof(ver), chal, sizeof(chal), st, sizeof(st)), PREZENT_OK);
+    EXPECT_TRUE(std::strlen(ver) == 43 && std::strlen(chal) == 43 && std::strlen(st) >= 24);
+    EXPECT_TRUE(std::string(ver) != std::string(chal));
+
+    const std::string st_json = R"JSON({"data":[{"type":"ServiceType","id":"101","attributes":{"name":"Sunday Worship"}},{"type":"ServiceType","id":"102","attributes":{"name":"Youth Night"}}]})JSON";
+    PrezentPcoServiceType stypes[8]{};
+    EXPECT_EQ(prezent_pco_parse_service_types_json(st_json.data(), st_json.size(), stypes, 8), 2);
+    EXPECT_EQ(std::string(stypes[0].name), "Sunday Worship");
+
+    const std::string plans_json = R"JSON({"data":[{"type":"Plan","id":"555","attributes":{"title":"Easter Sunday","dates":"April 5, 2026","sort_date":"2026-04-05T09:00:00Z"}}]})JSON";
+    PrezentPcoPlanSummary plans[8]{};
+    EXPECT_EQ(prezent_pco_parse_plans_json("101", plans_json.data(), plans_json.size(), plans, 8), 1);
+    EXPECT_EQ(std::string(plans[0].title), "Easter Sunday");
+    EXPECT_EQ(std::string(plans[0].service_type_id), "101");
+
+    // CCLI # deduplication: Amazing Grace (CCLI 22025) already exists in demo library!
+    PrezentLibraryItemSummary before_lib[32]{};
+    const int32_t lib_before = prezent_search_library_items(engine, "Amazing Grace", before_lib, 32);
+    const std::string pco_dedup = R"JSON({"data":[{"type":"Item","id":"1","attributes":{"title":"Amazing Grace","item_type":"song"},"relationships":{"song":{"data":{"type":"Song","id":"s1"}}}}],"included":[{"type":"Song","id":"s1","attributes":{"title":"Amazing Grace","author":"John Newton","ccli_number":22025}}]})JSON";
+    PrezentPcoSyncResult pco_res{};
+    EXPECT_EQ(prezent_import_pco_plan_json(engine, pco_dedup.data(), pco_dedup.size(), &pco_res), PREZENT_OK);
+    EXPECT_EQ(pco_res.ok, 1);
+    EXPECT_TRUE(std::string(pco_res.message).find("matched by CCLI") != std::string::npos);
+    const int32_t lib_after = prezent_search_library_items(engine, "Amazing Grace", before_lib, 32);
+    EXPECT_EQ(lib_after, lib_before); // Reused existing library song instead of duplicating!
+
+    // Loopback OAuth2 listener lifecycle
+    uint16_t oauth_port = 0;
+    EXPECT_EQ(prezent_pco_start_oauth_listener(engine, st, &oauth_port), PREZENT_OK);
+    EXPECT_TRUE(oauth_port > 0);
+    uint8_t ready = 1;
+    char code_buf[128]{};
+    EXPECT_EQ(prezent_pco_poll_oauth_code(engine, code_buf, sizeof(code_buf), &ready), PREZENT_OK);
+    EXPECT_EQ(ready, 0);
+    EXPECT_EQ(prezent_pco_stop_oauth_listener(engine), PREZENT_OK);
+
+    // 4. Automated Wall-Clock Service Intervals Scheduler
+    const std::time_t now_t = std::time(nullptr);
+    std::tm tm_now{};
+#ifdef _WIN32
+    localtime_s(&tm_now, &now_t);
+#else
+    localtime_r(&now_t, &tm_now);
+#endif
+    PrezentServiceInterval iv{};
+    std::snprintf(iv.name, sizeof(iv.name), "Auto Countdown Test");
+    iv.weekday = -1;
+    iv.hour_24 = tm_now.tm_hour;
+    iv.minute = tm_now.tm_min;
+    iv.enabled = 1;
+    std::snprintf(iv.action_kind, sizeof(iv.action_kind), "timer_start");
+    std::snprintf(iv.target_id, sizeof(iv.target_id), "timer_countdown");
+    char iv_id[64]{};
+    EXPECT_EQ(prezent_save_service_interval(engine, &iv, iv_id, sizeof(iv_id)), PREZENT_OK);
+    EXPECT_TRUE(std::strlen(iv_id) > 0);
+
+    PrezentServiceInterval listed[8]{};
+    EXPECT_EQ(prezent_list_service_intervals(engine, listed, 8), 1);
+
+    // Tick snapshot -> interval fires timer_countdown automatically!
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    PrezentTimerSummary timers[8]{};
+    const int32_t tn = prezent_list_timers(engine, timers, 8);
+    bool countdown_running = false;
+    for (int32_t i = 0; i < tn; ++i) {
+        if (std::string(timers[i].id) == "timer_countdown" && timers[i].state == PREZENT_TIMER_RUNNING) {
+            countdown_running = true;
+        }
+    }
+    EXPECT_TRUE(countdown_running);
+    EXPECT_EQ(prezent_delete_service_interval(engine, iv_id), PREZENT_OK);
+    EXPECT_EQ(prezent_list_service_intervals(engine, listed, 8), 0);
+
+    prezent_engine_destroy(engine);
+}
+
+void test_phaseD_tier3_tier4_bilingual_watch_undo_stage_transitions_sync_captions_chords_lock_preflight() {
+    EXPECT_EQ(prezent_abi_version(), 16u);
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Tier 3.1 Bilingual Dual-Language Slide + Theme Styling + Tier 4.3 Chords & Transposer
+    EXPECT_EQ(prezent_update_slide_bilingual_and_chords(
+                  engine, "item_amazing_grace", 0,
+                  "Sublime gracia del Señor",
+                  "[G]Amazing grace, how [C/E]sweet the [G]sound"),
+              PREZENT_OK);
+    EXPECT_EQ(prezent_fire_slide_live(engine, "item_amazing_grace", 0), PREZENT_OK);
+
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.live_secondary_text), "Sublime gracia del Señor");
+
+    std::vector<uint8_t> bilingual_bmp(320 * 180 * 4, 0);
+    EXPECT_EQ(prezent_render_screen_preview_rgba(engine, "screen_main", false, 320, 180, bilingual_bmp.data(), bilingual_bmp.size()), PREZENT_OK);
+    EXPECT_TRUE(std::any_of(bilingual_bmp.begin(), bilingual_bmp.end(), [](uint8_t b) { return b != 0; }));
+
+    // ChordPro transpose (+2 semitones G -> A, C/E -> D/F#) & Nashville Number System (G -> 1, C/E -> 4/6)
+    char tr_buf[256]{};
+    EXPECT_EQ(prezent_transpose_chordpro("[G]Amazing [C/E]grace [Em7]sweet [Dsus4]sound", 2, false, "G", tr_buf, sizeof(tr_buf)), PREZENT_OK);
+    EXPECT_EQ(std::string(tr_buf), "[A]Amazing [D/F#]grace [F#m7]sweet [Esus4]sound");
+    EXPECT_EQ(prezent_transpose_chordpro("[G]Amazing [C/E]grace [Em7]sweet [Dsus4]sound", 0, true, "G", tr_buf, sizeof(tr_buf)), PREZENT_OK);
+    EXPECT_EQ(std::string(tr_buf), "[1]Amazing [4/6]grace [6m7]sweet [5sus4]sound");
+
+    PrezentStageSnapshot stg{};
+    EXPECT_EQ(prezent_get_stage_snapshot(engine, &stg), PREZENT_OK);
+    EXPECT_EQ(std::string(stg.current_secondary_text), "Sublime gracia del Señor");
+    EXPECT_EQ(std::string(stg.current_chords_text), "[G]Amazing grace, how [C/E]sweet the [G]sound");
+    EXPECT_EQ(std::string(stg.song_key), "G");
+    EXPECT_TRUE(stg.slide_progress_0_to_1 > 0.0f && stg.slide_progress_0_to_1 <= 1.0f);
+
+    // 2. Tier 3.2 Watch Folders & Smart Media Library
+    namespace fs = std::filesystem;
+    const fs::path wf_dir = fs::temp_directory_path() / "prezent_phaseD_watch_test";
+    std::error_code ec;
+    fs::remove_all(wf_dir, ec);
+    fs::create_directories(wf_dir, ec);
+    {
+        std::ofstream(wf_dir / "worship_motion.mp4") << "dummy mp4";
+        std::ofstream(wf_dir / "welcome_still.png") << "dummy png";
+        std::ofstream(wf_dir / "ignored.txt") << "not media";
+    }
+    char wf_id[64]{};
+    EXPECT_EQ(prezent_add_watch_folder(engine, wf_dir.string().c_str(), "Sunday Loops", "Motion", wf_id, sizeof(wf_id)), PREZENT_OK);
+    EXPECT_TRUE(std::strlen(wf_id) > 0);
+    PrezentWatchFolderInfo folders[8]{};
+    EXPECT_EQ(prezent_list_watch_folders(engine, folders, 8), 1);
+    EXPECT_EQ(folders[0].item_count, 2);
+
+    PrezentMediaAssetInfo assets[16]{};
+    const int32_t an = prezent_list_media_assets(engine, "Motion", "", assets, 16);
+    EXPECT_EQ(an, 2);
+    EXPECT_EQ(prezent_set_media_asset_tag(engine, assets[0].id, "Announcements"), PREZENT_OK);
+    EXPECT_EQ(prezent_list_media_assets(engine, "Announcements", "", assets, 16), 1);
+
+    // Delete one file and re-scan -> pruned cleanly!
+    fs::remove(wf_dir / "welcome_still.png", ec);
+    int32_t scanned_total = 0;
+    EXPECT_EQ(prezent_scan_watch_folders(engine, &scanned_total), PREZENT_OK);
+    EXPECT_EQ(scanned_total, 1);
+    EXPECT_EQ(prezent_remove_watch_folder(engine, wf_id), PREZENT_OK);
+    fs::remove_all(wf_dir, ec);
+
+    // 3. Tier 3.3 Bounded 50-Step Undo / Redo Command Stack
+    const int32_t sched_before = prezent_get_schedule_item_count(engine);
+    EXPECT_TRUE(sched_before >= 2);
+    EXPECT_EQ(prezent_clear_schedule(engine), PREZENT_OK);
+    EXPECT_EQ(prezent_get_schedule_item_count(engine), 0);
+    EXPECT_TRUE(prezent_can_undo(engine));
+    char undo_lbl[128]{};
+    EXPECT_EQ(prezent_undo(engine, undo_lbl, sizeof(undo_lbl)), PREZENT_OK);
+    EXPECT_EQ(std::string(undo_lbl), "Clear Schedule");
+    EXPECT_EQ(prezent_get_schedule_item_count(engine), sched_before);
+    EXPECT_TRUE(prezent_can_redo(engine));
+    EXPECT_EQ(prezent_redo(engine, undo_lbl, sizeof(undo_lbl)), PREZENT_OK);
+    EXPECT_EQ(prezent_get_schedule_item_count(engine), 0);
+    EXPECT_EQ(prezent_undo(engine, undo_lbl, sizeof(undo_lbl)), PREZENT_OK);
+    EXPECT_EQ(prezent_get_schedule_item_count(engine), sched_before);
+
+    // 4. Tier 3.4 Custom Stage Display Layout Editor
+    PrezentStageLayoutConfig slayout{};
+    EXPECT_EQ(prezent_get_active_stage_layout(engine, &slayout), PREZENT_OK);
+    EXPECT_TRUE(slayout.widget_count >= 6);
+    slayout.widgets[0].font_scale = 1.35f;
+    slayout.widgets[1].visible = 0; // Hide clock
+    EXPECT_EQ(prezent_save_stage_layout(engine, &slayout), PREZENT_OK);
+    PrezentStageLayoutConfig slayout_rd{};
+    EXPECT_EQ(prezent_get_active_stage_layout(engine, &slayout_rd), PREZENT_OK);
+    EXPECT_TRUE(slayout_rd.widgets[0].font_scale > 1.3f && slayout_rd.widgets[1].visible == 0);
+    std::vector<uint8_t> custom_stage_bmp(320 * 180 * 4, 0);
+    EXPECT_EQ(prezent_render_stage_display_bitmap(engine, 320, 180, custom_stage_bmp.data(), custom_stage_bmp.size()), PREZENT_OK);
+    EXPECT_TRUE(std::any_of(custom_stage_bmp.begin(), custom_stage_bmp.end(), [](uint8_t b) { return b != 0; }));
+    EXPECT_EQ(prezent_reset_stage_layout_default(engine), PREZENT_OK);
+
+    // 5. Tier 3.5 Global & Per-Slide Transitions
+    EXPECT_EQ(prezent_set_transition_kind(engine, PREZENT_TRANSITION_SLIDE_LEFT), PREZENT_OK);
+    EXPECT_EQ(prezent_get_transition_kind(engine), PREZENT_TRANSITION_SLIDE_LEFT);
+    EXPECT_EQ(prezent_set_slide_transition(engine, "item_amazing_grace", 0, true, PREZENT_TRANSITION_PUSH_UP, 600), PREZENT_OK);
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(snap.transition_kind, static_cast<uint8_t>(PREZENT_TRANSITION_PUSH_UP));
+    EXPECT_EQ(snap.transition_duration_ms, 600u);
+
+    // 6. Tier 4.2 Congregational /captions Web Page & /api/captions/state
+    EXPECT_EQ(prezent_set_live_captions_enabled(engine, true), PREZENT_OK);
+    EXPECT_EQ(prezent_push_live_caption(engine, "Welcome to Sunday worship.", true), PREZENT_OK);
+    int32_t http_code = 0;
+    char http_buf[16384]{};
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/captions", &http_code, http_buf, sizeof(http_buf)), PREZENT_OK);
+    EXPECT_EQ(http_code, 200);
+    EXPECT_TRUE(std::string(http_buf).find("Live Captions") != std::string::npos);
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/api/captions/state", &http_code, http_buf, sizeof(http_buf)), PREZENT_OK);
+    EXPECT_EQ(http_code, 200);
+    EXPECT_TRUE(std::string(http_buf).find("Welcome to Sunday worship.") != std::string::npos);
+    EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/api/stage/state", &http_code, http_buf, sizeof(http_buf)), PREZENT_OK);
+    EXPECT_EQ(http_code, 200);
+    EXPECT_TRUE(std::string(http_buf).find("current_chords") != std::string::npos && std::string(http_buf).find("layout_widgets") != std::string::npos);
+
+    // 7. Tier 4.1 Zero-Config LAN Multi-Machine Sync (Leader -> Follower Live Cue + Library Delta)
+    char sync_state_json[8192]{};
+    EXPECT_EQ(prezent_sync_export_leader_state_json(engine, sync_state_json, sizeof(sync_state_json)), PREZENT_OK);
+    char sync_delta_json[65536]{};
+    EXPECT_EQ(prezent_sync_export_delta_json(engine, "", sync_delta_json, sizeof(sync_delta_json)), PREZENT_OK);
+
+    PrezentEngine* follower = prezent_engine_create(":memory:");
+    EXPECT_TRUE(follower != nullptr);
+    PrezentSyncDeltaResult delta_res{};
+    EXPECT_EQ(prezent_sync_import_delta_json(follower, sync_delta_json, std::strlen(sync_delta_json), &delta_res), PREZENT_OK);
+    EXPECT_EQ(delta_res.ok, 1);
+    EXPECT_TRUE(delta_res.items_merged >= 1 && delta_res.schedule_items_synced >= 1);
+    EXPECT_EQ(prezent_sync_apply_leader_state_json(follower, sync_state_json, std::strlen(sync_state_json)), PREZENT_OK);
+    PrezentRenderSnapshot fsnap{};
+    EXPECT_EQ(prezent_get_render_snapshot(follower, &fsnap), PREZENT_OK);
+    EXPECT_EQ(std::string(fsnap.live_item_id), "item_amazing_grace");
+    EXPECT_EQ(fsnap.live_slide_index, 0);
+    EXPECT_EQ(std::string(fsnap.live_secondary_text), "Sublime gracia del Señor");
+    prezent_engine_destroy(follower);
+
+    // 8. Tier 4.4 Volunteer Booth Lock (SHA-256 salted PIN)
+    uint8_t locked = 0, has_pin = 0;
+    EXPECT_EQ(prezent_set_booth_lock(engine, true, "1234"), PREZENT_OK);
+    EXPECT_EQ(prezent_get_booth_lock_status(engine, &locked, &has_pin), PREZENT_OK);
+    EXPECT_EQ(locked, 1);
+    EXPECT_EQ(has_pin, 1);
+    EXPECT_EQ(prezent_unlock_booth(engine, "9999"), PREZENT_ERR_INVALID_ARG);
+    EXPECT_EQ(prezent_unlock_booth(engine, "1234"), PREZENT_OK);
+    EXPECT_EQ(prezent_get_booth_lock_status(engine, &locked, &has_pin), PREZENT_OK);
+    EXPECT_EQ(locked, 0);
+
+    // 9. Tier 4.5 1-Click Sunday Pre-Flight Check
+    PrezentPreflightCheckItem pf[16]{};
+    const int32_t pf_n = prezent_run_preflight_check(engine, pf, 16);
+    EXPECT_TRUE(pf_n >= 6);
+    bool found_media = false, found_ccli = false;
+    for (int32_t i = 0; i < pf_n; ++i) {
+        if (std::string(pf[i].id) == "media_integrity") {
+            found_media = true;
+            EXPECT_EQ(pf[i].status, PREZENT_PREFLIGHT_PASS);
+        }
+        if (std::string(pf[i].id) == "ccli_license") found_ccli = true;
+    }
+    EXPECT_TRUE(found_media && found_ccli);
+
+    prezent_engine_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -2090,6 +2742,10 @@ int main() {
     test_large_media_zip64_streaming_and_guards();
     test_fuzzy_scripture_search_and_autocomplete();
     test_reliability_regressions();
+    test_phaseA_themes_copyright_arrangements_and_inline_edit();
+    test_phaseB_stage_display_foreground_media_auto_advance_and_remote_media();
+    test_phaseC_preview_render_audio_buses_pads_pco_oauth_and_service_intervals();
+    test_phaseD_tier3_tier4_bilingual_watch_undo_stage_transitions_sync_captions_chords_lock_preflight();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";

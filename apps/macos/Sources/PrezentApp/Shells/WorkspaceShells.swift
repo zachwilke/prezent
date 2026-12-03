@@ -164,6 +164,10 @@ public struct ProStudioShell: View {
                         .frame(height: monH)
                         .clipped()
 
+                        MediaTransportBarView(store: store)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 6)
+
                         ClearControlStrip(store: store)
                             .padding(.horizontal, 12)
                             .padding(.bottom, 6)
@@ -664,6 +668,10 @@ public struct ClassicScheduleShell: View {
             }
             .frame(height: monH)
             .clipped()
+
+            MediaTransportBarView(store: store)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
 
             ClearControlStrip(store: store)
                 .padding(.horizontal, 10)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/worship_pad_synth.hpp"
 #include "broadcast/decklink_engine.hpp"
 #include "broadcast/ndi_dynamic.hpp"
 #include "bundle/backup_and_schedule.hpp"
@@ -84,14 +85,70 @@ public:
         std::string_view author,
         std::string_view raw_lyrics);
     PrezentStatus update_slide_text(const std::string& item_id, int32_t slide_index, std::string_view new_text);
+    PrezentStatus update_slide_details(
+        const std::string& item_id,
+        int32_t master_slide_index,
+        std::string_view plain_text,
+        std::string_view group_label,
+        std::string_view group_color,
+        std::string_view notes);
+    PrezentStatus insert_slide(
+        const std::string& item_id,
+        int32_t insert_at_master_index,
+        std::string_view group_label,
+        std::string_view group_color,
+        std::string_view plain_text,
+        std::string_view notes);
+    PrezentStatus delete_slide(const std::string& item_id, int32_t master_slide_index);
 
     int32_t item_slide_count(const std::string& item_id) const;
     std::optional<db::SlideRecord> item_slide_at(const std::string& item_id, int32_t slide_index) const;
+
+    // ABI v13: Visual Theme Designer, Legal Copyright Overlay & Song Arrangements
+    std::vector<PrezentThemeConfig> list_theme_configs() const;
+    std::optional<PrezentThemeConfig> get_theme_config(const std::string& theme_id) const;
+    std::optional<std::string> save_theme_config(const PrezentThemeConfig& theme);
+    PrezentStatus delete_theme(const std::string& theme_id);
+    PrezentStatus apply_theme_to_item(const std::string& item_id, const std::string& theme_id);
+    PrezentStatus apply_theme_to_schedule(const std::string& theme_id);
+    std::string get_item_theme_id(const std::string& item_id) const;
+    std::vector<std::string> available_font_families() const;
+    layout::RenderedBitmap render_theme_preview_bitmap(
+        const PrezentThemeConfig& theme,
+        std::string_view sample_text,
+        std::string_view copyright_text,
+        uint32_t width,
+        uint32_t height);
+
+    PrezentCopyrightConfig copyright_config() const;
+    PrezentStatus set_copyright_config(const PrezentCopyrightConfig& cfg);
+
+    std::vector<PrezentArrangementInfo> list_item_arrangements(const std::string& item_id) const;
+    std::optional<std::string> save_item_arrangement(
+        const std::string& item_id,
+        const std::string& arrangement_id,
+        std::string_view name,
+        std::string_view group_sequence_csv,
+        bool set_as_default);
+    PrezentStatus delete_item_arrangement(const std::string& arrangement_id);
+    PrezentStatus set_active_item_arrangement(const std::string& item_id, const std::string& arrangement_id);
+    std::string get_active_item_arrangement(const std::string& item_id) const;
+    std::vector<PrezentEffectiveSlideInfo> list_effective_slides(const std::string& item_id) const;
 
     PrezentStatus select_preview(const std::string& item_id, int32_t slide_index);
     PrezentStatus go_live_from_preview();
     PrezentStatus fire_slide_live(const std::string& item_id, int32_t slide_index);
     PrezentStatus set_active_media_background(std::string_view media_path);
+    PrezentStatus set_active_media_ex(std::string_view media_path, bool is_foreground, PrezentMediaEndAction end_action);
+    PrezentStatus set_slide_auto_advance(const std::string& item_id, int32_t master_slide_index, int32_t seconds);
+    int32_t get_slide_auto_advance(const std::string& item_id, int32_t master_slide_index) const;
+    PrezentStatus set_screen_display_assignment(const std::string& screen_id, int32_t display_index);
+    int32_t get_screen_display_assignment(const std::string& screen_id) const;
+    layout::RenderedBitmap render_stage_display_bitmap(uint32_t width, uint32_t height);
+    PrezentStatus enqueue_media_command(PrezentMediaCommandKind kind, double value, bool flag);
+    bool poll_media_command(PrezentMediaCommand& out_command);
+    void publish_media_telemetry(const PrezentCoreMediaTelemetry& telemetry);
+    PrezentCoreMediaTelemetry media_telemetry() const;
     PrezentStatus set_announcement_text(std::string_view text);
     PrezentStatus set_mask_enabled(bool enabled);
 
@@ -240,8 +297,87 @@ public:
     // UIs, which poll the revision, notice the change without waiting for the next slide.
     void note_output_config_changed();
 
+    // ABI v15 (Phase C / Tier 2): Live Preview Render, NDI Audio, Multi-Bus Audio & Worship Pads, Live PCO & Service Intervals
+    layout::RenderedBitmap render_screen_preview_rgba(std::string_view screen_id, bool is_preview_deck, uint32_t width, uint32_t height);
+    PrezentStatus submit_ndi_audio_f32(const float* interleaved, int32_t sample_rate, int32_t channels, int32_t frames_per_channel);
+    PrezentStatus update_audio_bus(const std::string& bus_id, int32_t channel_start, int32_t channel_count, float gain_db, bool muted);
+    PrezentStatus set_audio_output_delay_ms(int32_t delay_ms);
+    int32_t audio_output_delay_ms() const;
+    PrezentStatus set_audio_ndi_embed(bool enabled);
+    bool audio_ndi_embed() const;
+    PrezentStatus start_worship_pad(const std::string& key_name, float volume, int32_t crossfade_ms, const std::string& bus_id);
+    PrezentStatus stop_worship_pad(int32_t fade_ms);
+    audio::WorshipPadStatus worship_pad_status() const;
+    void render_worship_pad_pcm(float* out_interleaved_stereo, int32_t frames, int32_t sample_rate);
+    bool start_pco_oauth_listener(const std::string& expected_state, uint16_t& out_bound_port);
+    bool poll_pco_oauth_code(std::string& out_code) const;
+    void stop_pco_oauth_listener();
+    std::vector<PrezentServiceInterval> list_service_intervals() const;
+    std::optional<std::string> save_service_interval(const PrezentServiceInterval& interval);
+    PrezentStatus delete_service_interval(const std::string& interval_id);
+
+    // ABI v16 (Phase D / Tier 3 & Tier 4)
+    PrezentStatus update_slide_bilingual_and_chords(
+        const std::string& item_id,
+        int32_t master_slide_index,
+        std::string_view secondary_text,
+        std::string_view chords_text);
+
+    std::vector<db::WatchFolderRecord> list_watch_folders() const;
+    std::optional<std::string> add_watch_folder(
+        const std::string& folder_path,
+        const std::string& label,
+        const std::string& default_tag);
+    PrezentStatus remove_watch_folder(const std::string& folder_id);
+    PrezentStatus scan_watch_folders(int32_t* out_total_assets);
+    std::vector<db::MediaAssetRecord> list_media_assets(
+        std::string_view tag_filter,
+        std::string_view query,
+        int32_t max_assets) const;
+    PrezentStatus set_media_asset_tag(const std::string& asset_id, std::string_view tag);
+
+    bool can_undo() const;
+    bool can_redo() const;
+    std::string undo_label() const;
+    std::string redo_label() const;
+    PrezentStatus undo(std::string* out_label = nullptr);
+    PrezentStatus redo(std::string* out_label = nullptr);
+
+    PrezentStageLayoutConfig active_stage_layout() const;
+    PrezentStatus save_stage_layout(const PrezentStageLayoutConfig& layout);
+    PrezentStatus reset_stage_layout_default();
+
+    PrezentStatus set_transition_kind(PrezentTransitionKind kind);
+    PrezentTransitionKind transition_kind() const;
+    PrezentStatus set_slide_transition(
+        const std::string& item_id,
+        int32_t master_slide_index,
+        bool has_override,
+        PrezentTransitionKind kind,
+        uint32_t duration_ms);
+
+    PrezentSyncConfig sync_get_config() const;
+    PrezentStatus sync_set_config(const PrezentSyncConfig& config);
+    std::string sync_export_leader_state_json() const;
+    PrezentStatus sync_apply_leader_state_json(std::string_view json);
+    std::string sync_export_delta_json(std::string_view since_iso) const;
+    PrezentSyncDeltaResult sync_import_delta_json(std::string_view json);
+
+    PrezentStatus set_booth_lock(bool locked, std::string_view optional_pin);
+    void get_booth_lock_status(bool& out_locked, bool& out_has_pin) const;
+    PrezentStatus unlock_booth(std::string_view pin);
+
+    std::vector<PrezentPreflightCheckItem> run_preflight_check() const;
+    std::vector<std::string> caption_transcript_lines() const;
+
 private:
+    struct EffectiveSlideEntry {
+        int32_t effective_index = 0;
+        int32_t master_slide_index = 0;
+        db::SlideRecord slide;
+    };
     using SlideList = std::shared_ptr<const std::vector<db::SlideRecord>>;
+    using EffectiveSlideList = std::shared_ptr<const std::vector<EffectiveSlideEntry>>;
     class LockedImportSink;
 
     // A display the database could not log when it happened, with the date it happened on.
@@ -271,14 +407,21 @@ private:
     void invalidate_render_cache_locked();
     void reload_runtime_state_from_db_locked();
     std::string item_title_locked(const std::string& item_id) const;
+    std::optional<db::ItemMetadataRecord> item_metadata_locked(const std::string& item_id) const;
+    std::string format_copyright_overlay_locked(const db::ItemMetadataRecord& meta, int32_t slide_index, int32_t total_slides) const;
     bool has_deferred_writes_locked() const;
     void flush_deferred_writes_locked();
     void persist_retry_loop();
     PrezentStatus write_status_locked(bool ok, int32_t failures_before, PrezentStatus otherwise) const;
     SlideList slides_locked(const std::string& item_id) const;
+    EffectiveSlideList effective_slides_locked(const std::string& item_id) const;
     void dispatch_slide_changed(const std::string& item_id, int32_t slide_index, const std::string& slide_text);
     void note_live_tokens_locked(std::string_view visible_text) const;
     void tick_live_tokens_locked() const;
+    void tick_service_intervals_locked() const;
+    void arm_auto_advance_locked() const;
+    void load_service_intervals_locked();
+    bool persist_service_intervals_locked() const;
     std::string media_dir_locked() const;
     void execute_macro_locked(const std::string& macro_id, std::vector<PendingOutbound>& outbound);
     void fire_slide_actions_locked(const std::string& item_id, int32_t slide_index, std::vector<PendingOutbound>& outbound);
@@ -291,16 +434,16 @@ private:
 
     mutable std::mutex mu_;
     db::Database db_;
-    db::JournalState state_;
+    mutable db::JournalState state_;
     std::string init_error_;
     int32_t init_error_code_ = PREZENT_CREATE_OK;
 
     // Live-path writes that found the database write-locked by another connection. The action
     // itself never waits; persist_thread_ retries until they are on disk. All guarded by mu_.
     std::thread persist_thread_;
-    std::condition_variable persist_cv_;
+    mutable std::condition_variable persist_cv_;
     bool persist_stop_ = false;
-    bool journal_dirty_ = false;                               // journal row is older than the live state
+    mutable bool journal_dirty_ = false;                       // journal row is older than the live state
     std::deque<PendingCcli> pending_ccli_;                     // displays not yet logged
     bool props_sync_pending_ = false;                          // in-memory prop active states not yet flushed to disk
     bool settings_dirty_ = false;                              // auxiliary app_settings not yet flushed to disk
@@ -311,7 +454,39 @@ private:
     static constexpr const char* kLiveCaptionsSetting = "live_captions_enabled";
     static constexpr const char* kTransitionMsSetting = "live_transition_duration_ms";
     static constexpr const char* kActiveLocaleSetting = "live_active_locale";
+    static constexpr const char* kCopyrightModeSetting = "copyright_display_mode";
+    static constexpr const char* kCopyrightLicenseSetting = "copyright_ccli_license";
+    static constexpr const char* kCopyrightFlagsSetting = "copyright_display_flags";
+    static constexpr const char* kCopyrightFontRatioSetting = "copyright_font_ratio";
+    struct UndoEntry {
+        enum class Kind { Schedule, ItemSlides, Theme };
+        Kind kind = Kind::Schedule;
+        std::string label;
+        std::string target_id; // schedule_id, item_id, or theme_id
+        std::vector<db::ScheduleEntry> schedule_before;
+        std::vector<db::ScheduleEntry> schedule_after;
+        std::vector<db::SlideInput> slides_before;
+        std::vector<db::SlideInput> slides_after;
+        std::optional<db::ThemeRecord> theme_before;
+        std::optional<db::ThemeRecord> theme_after;
+    };
+
+    static constexpr size_t kMaxUndoDepth = 50;
+    void push_undo_locked(UndoEntry entry);
+    bool apply_undo_entry_locked(const UndoEntry& entry, bool is_redo);
+    PrezentStageLayoutConfig active_stage_layout_locked() const;
+    void load_phase_d_settings_locked();
+    static std::string hash_booth_pin(std::string_view pin);
+
+    static constexpr const char* kAudioDelayMsSetting = "audio_output_delay_ms";
+    static constexpr const char* kAudioNdiEmbedSetting = "audio_ndi_embed";
+    static constexpr const char* kServiceIntervalsSetting = "service_intervals_v1";
+    static constexpr const char* kTransitionKindSetting = "live_transition_kind";
+    static constexpr const char* kSyncConfigSetting = "lan_sync_config_v1";
+    static constexpr const char* kBoothLockLockedSetting = "booth_lock_locked";
+    static constexpr const char* kBoothLockPinHashSetting = "booth_lock_pin_hash";
     std::string unsaved_remote_token_;
+    PrezentCopyrightConfig copyright_config_{PREZENT_COPYRIGHT_FIRST_SLIDE, 0.022f, 1, 1, 1, 1, ""};
     // Authoritative in-memory cache of the active LAN remote token so HTTP authentication never
     // needs ShowEngine::mu_ or SQLite on the hot path. Lock order if both are held: mu_ -> token_mu_.
     mutable std::mutex token_mu_;
@@ -328,10 +503,12 @@ private:
     mutable std::vector<db::TimerRecord> cached_timers_;
     mutable std::vector<db::StageLayoutRecord> cached_stage_layouts_;
     mutable std::unordered_map<std::string, std::string> cached_item_titles_;
+    mutable std::unordered_map<std::string, db::ItemMetadataRecord> cached_item_meta_;
 
     // Slides per item, valid for one db_.slides_epoch(). Loading every slide of an item from
     // SQLite on each count/index call made a 600-slide deck cost hundreds of milliseconds.
     mutable std::unordered_map<std::string, SlideList> slide_cache_;
+    mutable std::unordered_map<std::string, EffectiveSlideList> effective_slide_cache_;
     mutable uint64_t slide_cache_epoch_ = 0;
 
     // Set by the snapshot builder: a {clock:..} / {timer:..} token is in text that is on screen.
@@ -383,11 +560,39 @@ private:
     std::string active_audio_bus_id_;
     int32_t active_audio_channel_start_ = 1;
     std::string stage_message_;
-    std::unordered_map<std::string, RuntimeTimer> runtime_timers_;
+    mutable std::unordered_map<std::string, RuntimeTimer> runtime_timers_;
     mutable std::unordered_map<std::string, PrezentScreenWarpConfig> warp_cache_;
 
     mutable uint64_t revision_ = 1;
     uint64_t media_revision_ = 1;
+
+    // ABI v14: Foreground media mode, per-slide auto-advance timer & remote media transport bridge
+    bool media_is_foreground_ = false;
+    PrezentMediaEndAction media_end_action_ = PREZENT_MEDIA_END_HOLD;
+    mutable bool auto_advance_active_ = false;
+    mutable int32_t auto_advance_seconds_ = 0;
+    mutable int64_t auto_advance_due_ms_ = 0;
+
+    mutable std::mutex media_bridge_mu_;
+    std::deque<PrezentMediaCommand> media_commands_;
+    uint64_t media_command_seq_ = 0;
+    PrezentCoreMediaTelemetry media_telemetry_{};
+
+    // ABI v15: Multi-Bus Audio Delay / NDI Embed, Worship Pad Synth, PCO Loopback OAuth & Service Intervals
+    int32_t audio_output_delay_ms_ = 0;
+    bool audio_ndi_embed_ = false;
+    mutable audio::WorshipPadSynth worship_pad_;
+    ecosystem::PcoOAuthListener pco_oauth_listener_;
+    mutable std::vector<PrezentServiceInterval> service_intervals_;
+    mutable std::unordered_map<std::string, int64_t> service_interval_last_min_;
+
+    // ABI v16 (Phase D): Transitions, Undo/Redo, LAN Multi-Machine Sync & Volunteer Booth Lock
+    PrezentTransitionKind transition_kind_ = PREZENT_TRANSITION_DISSOLVE;
+    std::deque<UndoEntry> undo_stack_;
+    std::deque<UndoEntry> redo_stack_;
+    PrezentSyncConfig sync_config_{};
+    bool booth_locked_ = false;
+    std::string booth_pin_hash_;
 };
 
 } // namespace prezent::show

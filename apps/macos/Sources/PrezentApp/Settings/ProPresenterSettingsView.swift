@@ -9,6 +9,12 @@ public struct ProPresenterSettingsView: View {
     @State private var newGroupName: String = ""
     @State private var newGroupColor: String = "#22D3EE"
     @State private var captionTestInput: String = "Welcome everyone, please turn to John 3:16"
+    @State private var newIntervalName: String = "Pre-Service Countdown"
+    @State private var newIntervalWeekday: Int = 0
+    @State private var newIntervalHour: Int = 8
+    @State private var newIntervalMinute: Int = 55
+    @State private var newIntervalActionKind: String = "timer_start"
+    @State private var newIntervalTargetId: String = "timer_countdown"
     var isStandaloneWindow: Bool = false
 
     public init(store: EngineStore, isStandaloneWindow: Bool = false) {
@@ -82,6 +88,7 @@ public struct ProPresenterSettingsView: View {
                         switch store.selectedSettingsTab {
                         case .general:       generalTab
                         case .screens:       screensTab
+                        case .stageLayout:   stageLayoutTab
                         case .inputs:        inputsTab
                         case .audio:         audioTab
                         case .importPresets: importTab
@@ -247,14 +254,30 @@ public struct ProPresenterSettingsView: View {
                 }
 
                 HStack {
-                    Text("Slide Transition")
+                    Text("Slide Transition Effect")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { store.transitionKind },
+                        set: { store.setTransitionKind($0) }
+                    )) {
+                        ForEach(TransitionKindOption.allCases) { opt in
+                            Text(opt.title).tag(opt)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 240)
+                }
+
+                HStack {
+                    Text("Slide Transition Duration")
                         .font(.system(size: 12))
                     Spacer()
                     Picker("", selection: $store.slideTransitionMs) {
                         Text("Cut (Instant · 0 ms)").tag(0)
-                        Text("Fast Dissolve (150 ms)").tag(150)
-                        Text("Smooth Dissolve (220 ms)").tag(220)
-                        Text("Worship Dissolve (400 ms)").tag(400)
+                        Text("Fast (150 ms)").tag(150)
+                        Text("Smooth (220 ms)").tag(220)
+                        Text("Worship (400 ms)").tag(400)
                         Text("Slow Fade (700 ms)").tag(700)
                     }
                     .labelsHidden()
@@ -295,25 +318,46 @@ public struct ProPresenterSettingsView: View {
                 }
             }
 
+            settingsCard("Visual Theme & Slide Designer", icon: "paintbrush.pointed.fill") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Customize fonts, stroke outlines, drop shadows, scrim bars, and text box positions.")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                        Text("\(store.themeConfigs.count) themes saved · pixel-identical HarfBuzz + FreeType rendering on macOS & Windows.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    }
+                    Spacer()
+                    Button {
+                        store.showSettingsSheet = false
+                        store.showThemeDesigner = true
+                    } label: {
+                        Label("Open Theme Designer…", systemImage: "paintbrush.pointed.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                }
+            }
+
             if store.showHouseOfWorshipIntegrations {
-                settingsCard("Copyright Display (CCLI)", icon: "c.circle.fill") {
-                    Text("Automatic copyright slide overlay rendering is not yet implemented. CCLI song display counts are still logged automatically for export under Integrations.")
+                settingsCard("Legal Copyright & CCLI Footer Overlay", icon: "c.circle.fill") {
+                    Text("Renders legal song title, author, copyright notice, CCLI Song #, and your church's CCLI License # directly onto the live output canvas.")
                         .font(.system(size: 10.5))
-                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Toggle("Enable Copyright Display on Song Slides", isOn: $store.enableCopyrightDisplay)
+                    Toggle("Render Copyright & CCLI Footer on Song Slides", isOn: $store.enableCopyrightDisplay)
                         .toggleStyle(.switch)
                         .font(.system(size: 12))
-                        .disabled(true)
 
                     HStack {
                         Text("CCLI License #")
                             .font(.system(size: 12))
-                            .frame(width: 130, alignment: .leading)
+                            .frame(width: 110, alignment: .leading)
                         TextField("e.g. 1234567", text: $store.ccliLicenseNumber)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 170)
+                            .frame(width: 160)
                         Spacer()
                         Text("Show On")
                             .font(.system(size: 11.5))
@@ -321,12 +365,35 @@ public struct ProPresenterSettingsView: View {
                         Picker("", selection: $store.copyrightSlideTarget) {
                             Text("First Slide").tag("first")
                             Text("Last Slide").tag("last")
+                            Text("First & Last").tag("first_and_last")
                             Text("All Slides").tag("all")
                         }
                         .labelsHidden()
-                        .frame(width: 120)
-                        .disabled(true)
+                        .frame(width: 135)
+                        .disabled(!store.enableCopyrightDisplay)
                     }
+
+                    HStack(spacing: 14) {
+                        Toggle("Song Title", isOn: Binding(
+                            get: { store.copyrightConfig.showTitle },
+                            set: { var c = store.copyrightConfig; c.showTitle = $0; store.updateCopyrightConfig(c) }
+                        ))
+                        Toggle("Author", isOn: Binding(
+                            get: { store.copyrightConfig.showAuthor },
+                            set: { var c = store.copyrightConfig; c.showAuthor = $0; store.updateCopyrightConfig(c) }
+                        ))
+                        Toggle("Copyright", isOn: Binding(
+                            get: { store.copyrightConfig.showCopyright },
+                            set: { var c = store.copyrightConfig; c.showCopyright = $0; store.updateCopyrightConfig(c) }
+                        ))
+                        Toggle("CCLI Numbers", isOn: Binding(
+                            get: { store.copyrightConfig.showCcli },
+                            set: { var c = store.copyrightConfig; c.showCcli = $0; store.updateCopyrightConfig(c) }
+                        ))
+                    }
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .disabled(!store.enableCopyrightDisplay)
                 }
             }
 
@@ -433,33 +500,102 @@ public struct ProPresenterSettingsView: View {
                 .opacity(0.6)
             }
 
-            settingsCard("Service Intervals (Foldback / Stage Countdowns)", icon: "clock.badge.checkmark") {
-                Text("Automatic scheduled service intervals are not yet implemented; start timers manually from the Timers tab.")
+            settingsCard("Automated Service Intervals (Scheduled Timers, Macros & Pads)", icon: "clock.badge.checkmark") {
+                Text("Automatically starts countdown timers, fires macros, or fades in worship pads at scheduled weekly service times.")
                     .font(.system(size: 10.5))
-                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     .fixedSize(horizontal: false, vertical: true)
-                ForEach($store.serviceIntervals) { $interval in
-                    HStack(spacing: 8) {
-                        Text(interval.dayOfWeek)
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 88, alignment: .leading)
-                        TextField("09:00", text: $interval.startTime)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                            .frame(width: 68)
-                        Text("→").foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
-                        TextField("10:15", text: $interval.stopTime)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                            .frame(width: 68)
-                        Toggle("Overrun", isOn: $interval.allowOverrun)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 11))
-                        Spacer()
+
+                if store.coreServiceIntervals.isEmpty {
+                    Text("No automated service intervals scheduled yet. Add one below (e.g., Sunday 08:55 → Start Countdown).")
+                        .font(.system(size: 11))
+                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                } else {
+                    ForEach(store.coreServiceIntervals) { iv in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: Binding(
+                                get: { iv.enabled },
+                                set: { val in
+                                    var updated = iv
+                                    updated.enabled = val
+                                    store.saveCoreServiceInterval(updated)
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(iv.name)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("\(iv.weekdayLabel) @ \(iv.formattedTime) · \(iv.actionKind) (\(iv.targetId))")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                            }
+                            Spacer()
+                            BoothIconButton(systemImage: "trash", tooltip: "Delete Service Interval") {
+                                store.deleteCoreServiceInterval(id: iv.id)
+                            }
+                        }
+                        .padding(.vertical, 3)
                     }
                 }
-                .disabled(true)
-                .opacity(0.6)
+
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        TextField("Trigger Name", text: $newIntervalName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5))
+                        Picker("", selection: $newIntervalWeekday) {
+                            Text("Every Day").tag(-1)
+                            Text("Sunday").tag(0)
+                            Text("Monday").tag(1)
+                            Text("Tuesday").tag(2)
+                            Text("Wednesday").tag(3)
+                            Text("Thursday").tag(4)
+                            Text("Friday").tag(5)
+                            Text("Saturday").tag(6)
+                        }
+                        .labelsHidden()
+                        .frame(width: 110)
+
+                        Stepper(String(format: "%02dh", newIntervalHour), value: $newIntervalHour, in: 0...23)
+                            .font(.system(size: 11, design: .monospaced))
+                        Stepper(String(format: "%02dm", newIntervalMinute), value: $newIntervalMinute, in: 0...59)
+                            .font(.system(size: 11, design: .monospaced))
+                    }
+
+                    HStack(spacing: 6) {
+                        Picker("", selection: $newIntervalActionKind) {
+                            Text("Start Timer").tag("timer_start")
+                            Text("Reset Timer").tag("timer_reset")
+                            Text("Trigger Macro").tag("macro")
+                            Text("Worship Pad").tag("worship_pad")
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+
+                        TextField("Target ID (e.g. timer_countdown, macro_preservice, G)", text: $newIntervalTargetId)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+
+                        BoothIconButton(systemImage: "plus.circle.fill", label: "Add", tooltip: "Add Automated Service Interval", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
+                            let model = CoreServiceIntervalModel(
+                                id: "",
+                                name: newIntervalName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Service Trigger" : newIntervalName,
+                                weekday: newIntervalWeekday,
+                                hour24: newIntervalHour,
+                                minute: newIntervalMinute,
+                                enabled: true,
+                                actionKind: newIntervalActionKind,
+                                targetId: newIntervalTargetId.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                            store.saveCoreServiceInterval(model)
+                        }
+                    }
+                }
             }
 
             settingsCard("Keying & Capture", icon: "sparkles.tv") {
@@ -563,105 +699,138 @@ public struct ProPresenterSettingsView: View {
         }
     }
 
-    // MARK: - 4. Audio
+    // MARK: - 4. Audio (Multi-Bus Channel Routing, Worship Pads & A/V Sync Delay)
     private var audioTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            settingsCard("Audio Engine & Outputs", icon: "speaker.wave.2.fill") {
-                Text("Audio tracks play through macOS system stereo output. Multi-bus routing matrix, embedded SDI/NDI audio, and sync delay are not yet implemented.")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
-                    .fixedSize(horizontal: false, vertical: true)
+            settingsCard("Audio Engine, NDI Audio & A/V Lip-Sync Delay", icon: "speaker.wave.2.fill") {
+                Toggle("Embed Mixed Audio into Active NDI Broadcast Output", isOn: Binding(
+                    get: { store.coreAudioNdiEmbed },
+                    set: { store.setCoreAudioNdiEmbed($0) }
+                ))
+                .toggleStyle(.switch)
+                .font(.system(size: 12))
 
-                Group {
-                    HStack {
-                        Text("Internal Channel Count")
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Main Output A/V Sync Delay")
                             .font(.system(size: 12))
-                        Spacer()
-                        Picker("", selection: $store.audioChannelCount) {
-                            Text("2 Channels (Stereo)").tag(2)
-                            Text("4 Channels (FOH + Stream)").tag(4)
-                            Text("8 Channels").tag(8)
-                            Text("16 Channels (Full Matrix)").tag(16)
-                        }
-                        .labelsHidden()
-                        .frame(width: 210)
-                        .onChange(of: store.audioChannelCount) { _, _ in store.autoMapAudioRouting() }
-                    }
-
-                    Toggle("Inspector Audio: Listen on Main Output", isOn: $store.audioInspectorListenOnMain)
-                        .toggleStyle(.switch)
-                        .font(.system(size: 12))
-
-                    Toggle("Enable Independent SDI & NDI Embedded Audio", isOn: $store.audioSdiNdiEnabled)
-                        .toggleStyle(.switch)
-                        .font(.system(size: 12))
-
-                    HStack {
-                        Text("Main Output Sync Delay")
-                            .font(.system(size: 12))
-                        Spacer()
-                        Stepper("\(store.audioMainOutputDelayMs) ms", value: $store.audioMainOutputDelayMs, in: 0...500, step: 10)
-                            .font(.system(size: 11.5, design: .monospaced))
-                    }
-                }
-                .disabled(true)
-                .opacity(0.6)
-            }
-
-            settingsCard("Cross-Point Channel Routing Matrix", icon: "square.grid.3x3.fill") {
-                Group {
-                    HStack {
-                        Text("Rows = Internal Prezent Channels · Columns = Hardware Outputs")
+                        Text("Compensates for projector / scaler video latency (0–500 ms)")
                             .font(.system(size: 10.5))
                             .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                        Spacer()
-                        BoothIconButton(systemImage: "wand.and.stars", label: "Auto", tooltip: "Auto-map 1:1 channels", disabled: true) {
-                            store.autoMapAudioRouting()
+                    }
+                    Spacer()
+                    Stepper("\(store.coreAudioDelayMs) ms", value: Binding(
+                        get: { store.coreAudioDelayMs },
+                        set: { store.setCoreAudioDelayMs($0) }
+                    ), in: 0...500, step: 10)
+                    .font(.system(size: 11.5, design: .monospaced))
+                }
+            }
+
+            settingsCard("Multi-Bus Physical Channel Matrix (FOH · Stream · Stage)", icon: "slider.horizontal.3") {
+                Text("Map each logical Prezent audio bus onto discrete channels of any multi-channel USB, Dante, or MADI audio interface.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                ForEach(store.audioBuses) { bus in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(bus.name)
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Stepper("Ch \(bus.channelStart)–\(bus.channelStart + bus.channelCount - 1)", value: Binding(
+                                get: { bus.channelStart },
+                                set: { store.updateAudioBus(id: bus.id, channelStart: $0, channelCount: bus.channelCount, gainDb: bus.gainDb, muted: bus.muted) }
+                            ), in: 1...31, step: 2)
+                            .font(.system(size: 11, design: .monospaced))
+
+                            Toggle("Mute", isOn: Binding(
+                                get: { bus.muted },
+                                set: { store.updateAudioBus(id: bus.id, channelStart: bus.channelStart, channelCount: bus.channelCount, gainDb: bus.gainDb, muted: $0) }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
                         }
-                        BoothIconButton(systemImage: "trash", label: "Clear", tooltip: "Clear all routing cross-points", disabled: true) {
-                            store.clearAudioRouting()
+
+                        HStack(spacing: 8) {
+                            Text("Gain")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                            Slider(value: Binding(
+                                get: { Double(bus.gainDb) },
+                                set: { store.updateAudioBus(id: bus.id, channelStart: bus.channelStart, channelCount: bus.channelCount, gainDb: Float($0), muted: bus.muted) }
+                            ), in: -36...12)
+                            Text(String(format: "%+.1f dB", bus.gainDb))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .frame(width: 58, alignment: .trailing)
                         }
                     }
+                    .padding(8)
+                    .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                    .cornerRadius(6)
+                }
+            }
 
-                    // 1...0 traps: a stored channel count of 0 must not take Settings down.
-                    let shownChannels = max(1, min(store.audioChannelCount, 8))
-                    VStack(spacing: 4) {
-                        HStack(spacing: 4) {
-                            Text("CH")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
-                                .frame(width: 44, alignment: .leading)
-                            ForEach(1...shownChannels, id: \.self) { outCh in
-                                Text("O\(outCh)")
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                                    .frame(width: 30)
+            settingsCard("Ambient Worship Pads (12-Key Synth w/ 2s Crossfade)", icon: "waveform") {
+                HStack(spacing: 8) {
+                    Text(store.worshipPad.active ? "Playing Key of \(store.worshipPad.keyName)" : "Pad Standby")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(store.worshipPad.active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textSecondary.swiftUIColor)
+                    Spacer()
+                    Picker("Bus", selection: Binding(
+                        get: { store.worshipPad.busId },
+                        set: { newBus in
+                            store.worshipPad.busId = newBus
+                            if store.worshipPad.active {
+                                store.startWorshipPad(key: store.worshipPad.keyName, busId: newBus)
                             }
                         }
+                    )) {
+                        ForEach(store.audioBuses) { b in
+                            Text(b.name).tag(b.id)
+                        }
+                    }
+                    .frame(width: 140)
 
-                        ForEach(1...shownChannels, id: \.self) { inCh in
-                            HStack(spacing: 4) {
-                                Text("In \(inCh)")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
-                                    .frame(width: 44, alignment: .leading)
-                                ForEach(1...shownChannels, id: \.self) { outCh in
-                                    let key = "\(inCh)_\(outCh)"
-                                    let active = store.audioRoutingMatrix[key] ?? false
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.6) : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
-                                        .frame(width: 30, height: 22)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1)
-                                        )
-                                }
-                            }
+                    if store.worshipPad.active {
+                        BoothIconButton(systemImage: "stop.fill", label: "Fade Out", tooltip: "Smooth 2-second pad fade out", tint: BrandTokens.Semantic.tallyLive.swiftUIColor, isProminent: true) {
+                            store.stopWorshipPad()
                         }
                     }
                 }
-                .disabled(true)
-                .opacity(0.6)
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 6), spacing: 6) {
+                    ForEach(WorshipPadModel.allKeys, id: \.self) { key in
+                        let isPlaying = store.worshipPad.active && store.worshipPad.keyName == key
+                        Button(action: {
+                            if isPlaying { store.stopWorshipPad() } else { store.startWorshipPad(key: key) }
+                        }) {
+                            Text(key)
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(isPlaying ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                                .foregroundColor(isPlaying ? Color.black : BrandTokens.Surface.textPrimary.swiftUIColor)
+                                .cornerRadius(6)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(isPlaying ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("Pad Level")
+                        .font(.system(size: 11))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    Slider(value: Binding(
+                        get: { Double(store.worshipPad.volume) },
+                        set: { store.setWorshipPadVolume(Float($0)) }
+                    ), in: 0...1)
+                    Text("\(Int(round(store.worshipPad.volume * 100)))%")
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 38, alignment: .trailing)
+                }
             }
         }
     }
@@ -840,6 +1009,10 @@ public struct ProPresenterSettingsView: View {
                 .font(.system(size: 12))
             }
 
+            settingsCard("Watch Folders & Smart Media Library", icon: "folder.badge.gearshape") {
+                WatchFoldersMediaView(store: store, isCompact: true)
+            }
+
             settingsCard("Media Management", icon: "film.stack") {
                 Toggle("Manage Media Automatically (copy imported files into Prezent workspace)", isOn: $store.manageMediaAutomatically)
                     .toggleStyle(.switch)
@@ -950,24 +1123,90 @@ public struct ProPresenterSettingsView: View {
                 }
             }
 
-            settingsCard("Network Link (Multi-Machine Sync)", icon: "point.3.connected.trianglepath.dotted") {
-                Text("Multi-machine Network Link sync is not yet implemented.")
+            settingsCard("Network Link (Zero-Config LAN Multi-Machine Sync)", icon: "point.3.connected.trianglepath.dotted") {
+                Text("Mirror live slides, blackout, timers, and SQLite song library/schedule changes across booth computers over LAN with the 128-bit access token.")
                     .font(.system(size: 10.5))
-                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
-                Group {
-                    Toggle("Enable Network Link Group", isOn: $store.networkLinkEnabled)
-                        .toggleStyle(.switch)
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack {
+                    Text("Machine Role")
                         .font(.system(size: 12))
+                        .frame(width: 110, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { store.syncConfig.role },
+                        set: { val in
+                            var c = store.syncConfig
+                            c.role = val
+                            store.saveSyncConfig(c)
+                        }
+                    )) {
+                        ForEach(SyncRoleOption.allCases) { r in
+                            Text(r.title).tag(r)
+                        }
+                    }
+                    .labelsHidden()
+                }
+
+                if store.syncConfig.role == .leader {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Leader Endpoint (give this URL & token to Follower Macs/PCs):")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                        Text("http://\(store.stageServerHost.isEmpty ? "localhost" : store.stageServerHost):\(store.stageServerPort)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                    .cornerRadius(6)
+                }
+
+                if store.syncConfig.role == .follower {
                     HStack {
-                        Text("Group Name")
+                        Text("Leader URL")
                             .font(.system(size: 12))
                             .frame(width: 110, alignment: .leading)
-                        TextField("Sanctuary Main", text: $store.networkLinkGroup)
+                        TextField("http://192.168.1.25:48720", text: $store.syncConfig.leaderUrl)
                             .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    HStack {
+                        Text("Access Token")
+                            .font(.system(size: 12))
+                            .frame(width: 110, alignment: .leading)
+                        SecureField("Leader 128-bit Bearer Token", text: $store.syncConfig.accessToken)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    Toggle("Follow Leader Live Cues (auto-mirror slide, blackout, timers)", isOn: $store.syncConfig.mirrorLiveCues)
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12))
+                    Toggle("Sync Library & Schedule Deltas", isOn: $store.syncConfig.syncLibraryDeltas)
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12))
+                    HStack(spacing: 8) {
+                        Button("Save Network Link") {
+                            store.saveSyncConfig(store.syncConfig)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                        .controlSize(.small)
+
+                        Button(store.isSyncingNow ? "Syncing…" : "Sync Library & Schedule Now") {
+                            Task { await store.syncLibraryDeltaFromLeaderNow() }
+                        }
+                        .controlSize(.small)
+                        .disabled(store.isSyncingNow || store.syncConfig.leaderUrl.isEmpty)
+
+                        Spacer()
+                        Text(store.syncConfig.lastStatus)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                            .lineLimit(1)
                     }
                 }
-                .disabled(true)
-                .opacity(0.6)
             }
         }
     }
@@ -1136,93 +1375,127 @@ public struct ProPresenterSettingsView: View {
 
             // 2. Blackmagic Design DeckLink / UltraStudio SDI (Key & Fill / Internal Keyer) & ATEM Switcher
             settingsCard("Blackmagic Design — DeckLink / UltraStudio SDI & ATEM", icon: "tv.and.mediabox") {
-                Text("Hardware DeckLink SDI frame output and ATEM switcher session handshake are not yet implemented. Use NDI Output or MIDI for live broadcast integration.")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Toggle("Enable Blackmagic SDI Output", isOn: Binding(
+                        get: { store.deckLinkConfig.enabled },
+                        set: { val in var c = store.deckLinkConfig; c.enabled = val; store.updateDeckLinkConfig(c) }
+                    ))
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12, weight: .semibold))
 
-                Group {
-                    HStack(spacing: 10) {
-                        Toggle("Enable Blackmagic SDI Output", isOn: Binding(
-                            get: { store.deckLinkConfig.enabled },
-                            set: { val in var c = store.deckLinkConfig; c.enabled = val; store.updateDeckLinkConfig(c) }
-                        ))
-                        .toggleStyle(.switch)
-                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
 
-                        Spacer()
+                    protocolBadge(
+                        "Desktop Video",
+                        status: store.deckLinkConfig.runtimeAvailable
+                            ? (store.deckLinkDevices.isEmpty ? "Runtime Ready (0 Cards)" : "\(store.deckLinkDevices.count) Card(s) Ready")
+                            : "Install Desktop Video",
+                        ready: store.deckLinkConfig.runtimeAvailable && !store.deckLinkDevices.isEmpty
+                    )
+                }
 
-                        protocolBadge(
-                            "Desktop Video",
-                            status: store.deckLinkConfig.runtimeAvailable
-                                ? "\(store.deckLinkDevices.count) Card(s) Detected"
-                                : "Not Yet Implemented",
-                            ready: false
-                        )
+                HStack(spacing: 10) {
+                    Text("SDI Video Mode").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { store.deckLinkConfig.videoMode },
+                        set: { val in var c = store.deckLinkConfig; c.videoMode = val; store.updateDeckLinkConfig(c) }
+                    )) {
+                        ForEach(["1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p29.97", "2160p30", "2160p59.94", "2160p60"], id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+
+                    Spacer()
+
+                    Text("Color").font(.system(size: 11.5))
+                    Picker("", selection: Binding(
+                        get: { store.deckLinkConfig.pixelFormat },
+                        set: { val in var c = store.deckLinkConfig; c.pixelFormat = val; store.updateDeckLinkConfig(c) }
+                    )) {
+                        Text("8-bit BGRA (Alpha)").tag(0)
+                        Text("10-bit YUV (v210)").tag(1)
+                        Text("10-bit RGB (r210)").tag(2)
+                    }
+                    .labelsHidden()
+                    .frame(width: 155)
+                }
+
+                HStack(spacing: 10) {
+                    Text("Alpha Keying").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { store.deckLinkConfig.keyingMode },
+                        set: { val in var c = store.deckLinkConfig; c.keyingMode = val; store.updateDeckLinkConfig(c) }
+                    )) {
+                        Text("Standard Single-Link SDI Program").tag(0)
+                        Text("External Key + Fill (Dual-Link SDI for ATEM)").tag(1)
+                        Text("Internal Hardware Keyer (DSK over SDI In)").tag(2)
+                    }
+                    .labelsHidden()
+                }
+
+                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
+
+                HStack(spacing: 8) {
+                    Text("ATEM Switcher IP")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    TextField("192.168.10.240", text: Binding(
+                        get: { store.atemConfig.ipAddress },
+                        set: { val in var c = store.atemConfig; c.ipAddress = val; c.enabled = true; store.updateAtemConfig(c) }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .frame(width: 145)
+
+                    BoothIconButton(
+                        systemImage: store.atemConfig.connected ? "bolt.slash.fill" : "bolt.fill",
+                        label: store.atemConfig.connected ? "Disconnect" : "Connect",
+                        tooltip: "Open 3-way UDP session handshake with Blackmagic ATEM switcher on port 9910",
+                        tint: store.atemConfig.connected ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        isProminent: true
+                    ) {
+                        if store.atemConfig.connected { store.disconnectAtem() } else { store.connectAtem() }
                     }
 
-                    HStack(spacing: 10) {
-                        Text("SDI Video Mode").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
-                        Picker("", selection: Binding(
-                            get: { store.deckLinkConfig.videoMode },
-                            set: { val in var c = store.deckLinkConfig; c.videoMode = val; store.updateDeckLinkConfig(c) }
-                        )) {
-                            ForEach(["1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p29.97", "2160p30", "2160p59.94", "2160p60"], id: \.self) { m in
-                                Text(m).tag(m)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 130)
-
-                        Spacer()
-
-                        Text("Color").font(.system(size: 11.5))
-                        Picker("", selection: Binding(
-                            get: { store.deckLinkConfig.pixelFormat },
-                            set: { val in var c = store.deckLinkConfig; c.pixelFormat = val; store.updateDeckLinkConfig(c) }
-                        )) {
-                            Text("8-bit BGRA (Alpha)").tag(0)
-                            Text("10-bit YUV (v210)").tag(1)
-                            Text("10-bit RGB (r210)").tag(2)
-                        }
-                        .labelsHidden()
-                        .frame(width: 155)
+                    Spacer()
+                    BoothIconButton(systemImage: "scissors", label: "Cut", tooltip: "Send ATEM M/E 1 Cut (DCut)") {
+                        store.sendAtemCommand("cut")
                     }
-
-                    HStack(spacing: 10) {
-                        Text("Alpha Keying").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
-                        Picker("", selection: Binding(
-                            get: { store.deckLinkConfig.keyingMode },
-                            set: { val in var c = store.deckLinkConfig; c.keyingMode = val; store.updateDeckLinkConfig(c) }
-                        )) {
-                            Text("Standard Single-Link SDI Program").tag(0)
-                            Text("External Key + Fill (Dual-Link SDI for ATEM)").tag(1)
-                            Text("Internal Hardware Keyer (DSK over SDI In)").tag(2)
-                        }
-                        .labelsHidden()
+                    BoothIconButton(systemImage: "arrow.left.arrow.right", label: "Auto", tooltip: "Send ATEM M/E 1 Auto Transition (DAut)") {
+                        store.sendAtemCommand("auto")
                     }
-
-                    Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
-
-                    HStack(spacing: 8) {
-                        Text("ATEM Switcher IP")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        TextField("192.168.10.240", text: Binding(
-                            get: { store.atemConfig.ipAddress },
-                            set: { val in var c = store.atemConfig; c.ipAddress = val; c.enabled = true; store.updateAtemConfig(c) }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .frame(width: 145)
-
-                        Spacer()
-                        BoothIconButton(systemImage: "scissors", label: "Cut", tooltip: "ATEM control is not yet implemented", disabled: true) {}
-                        BoothIconButton(systemImage: "arrow.left.arrow.right", label: "Auto", tooltip: "ATEM control is not yet implemented", disabled: true) {}
-                        BoothIconButton(systemImage: "rectangle.stack.fill", label: "DSK 1", tooltip: "ATEM control is not yet implemented", disabled: true) {}
+                    BoothIconButton(
+                        systemImage: "rectangle.stack.fill",
+                        label: "DSK 1",
+                        tooltip: "Toggle ATEM Downstream Key 1 On-Air (CDsL)",
+                        tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
+                        isActive: store.atemConfig.dsk1OnAir
+                    ) {
+                        store.sendAtemCommand("dsk1", param: store.atemConfig.dsk1OnAir ? 0 : 1)
                     }
                 }
-                .disabled(true)
-                .opacity(0.6)
+
+                HStack(spacing: 6) {
+                    Text("Quick Program Input:")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    ForEach(1...4, id: \.self) { cam in
+                        BoothIconButton(
+                            systemImage: "video.fill",
+                            label: "Cam \(cam)",
+                            tooltip: "Switch ATEM Program to Input \(cam)",
+                            isActive: store.atemConfig.lastProgramInput == cam
+                        ) {
+                            store.sendAtemCommand("program", param: cam)
+                        }
+                    }
+                    Spacer()
+                    Text(store.atemConfig.lastStatus)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(store.atemConfig.connected ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
+                        .lineLimit(1)
+                }
             }
 
             settingsCard("OSC (Open Sound Control)", icon: "waveform.path.ecg") {
@@ -1258,7 +1531,13 @@ public struct ProPresenterSettingsView: View {
                 HStack(spacing: 12) {
                     protocolBadge("Stream Deck / Companion", status: store.stageServerRunning ? "Active /v1/*" : "Enable LAN", ready: store.stageServerRunning)
                     protocolBadge("CoreMIDI / RTP-MIDI", status: store.midiConfig.osBackendActive ? "Active" : "Standby", ready: store.midiConfig.osBackendActive)
-                    protocolBadge("Blackmagic DeckLink", status: "Not Yet Implemented", ready: false)
+                    protocolBadge(
+                        "Blackmagic SDI / ATEM",
+                        status: store.atemConfig.connected
+                            ? "ATEM Live"
+                            : (store.deckLinkConfig.runtimeAvailable ? "DeckLink Ready" : "Standby"),
+                        ready: store.atemConfig.connected || (store.deckLinkConfig.runtimeAvailable && !store.deckLinkDevices.isEmpty)
+                    )
                 }
             }
         }
@@ -1285,17 +1564,75 @@ public struct ProPresenterSettingsView: View {
                 }
             }
 
-            settingsCard("Planning Center Online (PCO)", icon: "calendar.badge.checkmark") {
+            settingsCard("Planning Center Online (PCO) — Live OAuth2 Sync", icon: "calendar.badge.checkmark") {
                 HStack(spacing: 8) {
                     TextField("PCO OAuth Client ID", text: $store.pcoClientId)
                         .textFieldStyle(.roundedBorder)
-                    BoothIconButton(systemImage: "link", label: "Connect", tooltip: "Launch PCO OAuth 2.0 PKCE Login", tint: BrandTokens.Semantic.tallyPreview.swiftUIColor, isProminent: true) {
-                        let urlStr = store.buildPcoLoginUrl()
-                        if let url = URL(string: urlStr), !urlStr.isEmpty {
-                            NSWorkspace.shared.open(url)
+                    if store.pcoConnected {
+                        BoothIconButton(systemImage: "arrow.clockwise", label: "Load Plans", tooltip: "Fetch Service Types & Upcoming Plans", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
+                            Task { await store.fetchPcoServiceTypes() }
+                        }
+                        BoothIconButton(systemImage: "link.badge.minus", label: "Disconnect", tooltip: "Clear Keychain Token & Disconnect") {
+                            store.disconnectPco()
+                        }
+                    } else {
+                        BoothIconButton(
+                            systemImage: "link",
+                            label: store.pcoConnecting ? "Signing In…" : "Connect PCO",
+                            tooltip: "Launch Planning Center OAuth 2.0 PKCE Login with Local Callback & macOS Keychain Storage",
+                            tint: BrandTokens.Semantic.tallyPreview.swiftUIColor,
+                            isProminent: true,
+                            disabled: store.pcoConnecting
+                        ) {
+                            store.startPcoOAuthFlow()
                         }
                     }
                 }
+
+                if !store.pcoServiceTypes.isEmpty {
+                    HStack(spacing: 8) {
+                        Text("Service Type")
+                            .font(.system(size: 11.5))
+                        Picker("", selection: Binding(
+                            get: { store.pcoSelectedServiceTypeId },
+                            set: { newId in
+                                Task { await store.fetchPcoPlans(serviceTypeId: newId) }
+                            }
+                        )) {
+                            ForEach(store.pcoServiceTypes) { st in
+                                Text(st.name).tag(st.id)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                }
+
+                if !store.pcoUpcomingPlans.isEmpty {
+                    VStack(spacing: 4) {
+                        ForEach(store.pcoUpcomingPlans) { plan in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(plan.title)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                    if !plan.dates.isEmpty {
+                                        Text(plan.dates)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                                    }
+                                }
+                                Spacer()
+                                BoothIconButton(systemImage: "square.and.arrow.down", label: "Import Plan", tooltip: "Import Plan into Active Schedule (auto-matches songs by CCLI #)", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
+                                    Task { await store.importPcoPlan(serviceTypeId: plan.serviceTypeId, planId: plan.id) }
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                            .cornerRadius(6)
+                        }
+                    }
+                }
+
                 if !store.pcoStatusMessage.isEmpty {
                     Text(store.pcoStatusMessage)
                         .font(.system(size: 11))
@@ -1569,6 +1906,15 @@ public struct ProPresenterSettingsView: View {
         .cornerRadius(6)
     }
 
+    // MARK: - 2b. Custom Stage Display Layout Editor (Tier 3.4)
+    private var stageLayoutTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            settingsCard("Custom Stage Display Layout (HDMI + /stage Web Page)", icon: "rectangle.3.group.fill") {
+                StageLayoutEditorView(store: store, isEmbeddedInSettings: true)
+            }
+        }
+    }
+
     // MARK: - 12. Advanced (GPU, Live Captions, Key Mappings)
     private var advancedTab: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1593,13 +1939,23 @@ public struct ProPresenterSettingsView: View {
                 }
             }
 
-            settingsCard("Live Captions (Whisper / Speech Bridge)", icon: "captions.bubble.fill") {
-                Toggle("Enable Live Captions Overlay", isOn: Binding(
-                    get: { store.productionStatus.liveCaptionsEnabled },
-                    set: { store.setLiveCaptionsEnabled($0) }
-                ))
-                .toggleStyle(.switch)
-                .font(.system(size: 12))
+            settingsCard("Live Captions (Free Offline On-Device Speech + /captions Phone Reader)", icon: "captions.bubble.fill") {
+                HStack {
+                    Toggle("Enable Live Captions Overlay", isOn: Binding(
+                        get: { store.productionStatus.liveCaptionsEnabled },
+                        set: { store.setLiveCaptionsEnabled($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+                    Spacer()
+                    Button("Open Live Captions & /captions QR…") {
+                        store.showSettingsSheet = false
+                        store.showLiveCaptionsSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                    .controlSize(.small)
+                }
 
                 HStack {
                     TextField("Test caption line…", text: $captionTestInput)
@@ -1612,7 +1968,7 @@ public struct ProPresenterSettingsView: View {
 
             settingsCard("Keyboard Shortcuts & Build Info", icon: "keyboard") {
                 HStack {
-                    Text("Prezent v1.3 · Core ABI v12 · Zero Telemetry")
+                    Text("Prezent v1.6 · Core ABI v16 · Zero Telemetry")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     Spacer()

@@ -2,6 +2,8 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 
 namespace Prezent.CoreInterop;
 
@@ -14,7 +16,78 @@ public enum PrezentAppearanceMode
 
 public sealed record ScheduleItemDto(string ItemId, string Title, string Kind, int SortOrder = 0);
 public sealed record LibraryItemDto(string ItemId, string LibraryName, string Kind, string Title, string Author, string CcliNumber, string SourceOrigin);
-public sealed record SlideDto(string ItemId, int Index, string GroupLabel, string GroupColorHex, string Text);
+public sealed record SlideDto(
+    string ItemId,
+    int Index,
+    string GroupLabel,
+    string GroupColorHex,
+    string Text,
+    int MasterIndex = -1,
+    string Notes = "",
+    string MediaPath = "",
+    string SecondaryText = "",
+    string ChordsText = "",
+    PrezentTransitionKind TransitionKind = PrezentTransitionKind.Dissolve,
+    bool HasTransitionOverride = false,
+    uint TransitionDurationMs = 220)
+{
+    public int ResolvedMasterIndex => MasterIndex >= 0 ? MasterIndex : Index;
+}
+
+public sealed class ThemeConfigDto
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "Untitled Theme";
+    public PrezentThemeLayoutStyle LayoutStyle { get; set; } = PrezentThemeLayoutStyle.Fullscreen;
+    public PrezentTextAlign TextAlign { get; set; } = PrezentTextAlign.Center;
+    public PrezentVerticalAlign VerticalAlign { get; set; } = PrezentVerticalAlign.Middle;
+    public int FontWeight { get; set; } = 700;
+    public float FontSizeRatio { get; set; } = 0.062f;
+    public float LineSpacingRatio { get; set; } = 1.28f;
+    public float BoxX { get; set; } = 0.09f;
+    public float BoxY { get; set; } = 0.12f;
+    public float BoxW { get; set; } = 0.82f;
+    public float BoxH { get; set; } = 0.76f;
+    public float OutlineWidth { get; set; } = 0.0f;
+    public float ShadowOffsetX { get; set; } = 3.0f;
+    public float ShadowOffsetY { get; set; } = 4.0f;
+    public bool TransparentBg { get; set; } = false;
+    public bool DrawShadow { get; set; } = true;
+    public bool Uppercase { get; set; } = false;
+    public string FontFamily { get; set; } = "System Sans";
+    public string TextColor { get; set; } = "#F8FAFC";
+    public string OutlineColor { get; set; } = "#000000";
+    public string ShadowColor { get; set; } = "#000000B8";
+    public string ScrimColor { get; set; } = "#00000000";
+    public string BackgroundColor { get; set; } = "#0B0D12";
+    public string BackgroundMediaPath { get; set; } = "";
+    public float SecondaryFontSizeRatio { get; set; } = 0.044f;
+    public string SecondaryTextColor { get; set; } = "#67E8F9";
+
+    public bool IsSystemTheme =>
+        Id is "theme_fullscreen" or "theme_lower_third" or "theme_scripture";
+
+    public ThemeConfigDto Clone() => (ThemeConfigDto)MemberwiseClone();
+}
+
+public sealed record CopyrightConfigDto(
+    PrezentCopyrightDisplayMode Mode,
+    float FontSizeRatio,
+    bool ShowTitle,
+    bool ShowAuthor,
+    bool ShowCopyright,
+    bool ShowCcli,
+    string CcliLicenseNumber);
+
+public sealed record SongArrangementDto(
+    string Id,
+    string ItemId,
+    string Name,
+    IReadOnlyList<string> Groups,
+    bool IsDefault,
+    int EffectiveSlideCount);
+
+public sealed record MasterSectionGroupDto(string Label, string ColorHex, int SlideCount);
 public sealed record ScriptureHitDto(string BibleAbbrev, string Reference, string Text);
 
 public sealed record ScriptureSuggestionDto(
@@ -170,10 +243,194 @@ public sealed record ScheduleFileResultDto(
     string ScheduleName,
     string Message);
 
+// Phase B (ABI v14): True Multi-Output Screens (Physical HDMI + Stage HDMI + NDI Alpha) & Foreground Media Transport
+public sealed record ActiveScreenOutputDto(
+    string ScreenId,
+    string Role,
+    int DisplayIndex,
+    uint DisplayId,
+    int Width,
+    int Height,
+    bool IsOpen,
+    bool DisplayConnected,
+    bool IsOnPrimary,
+    string DisplayName);
+
+public sealed record LogicalOutputDefinitionDto(
+    string Id,
+    string Name,
+    string Role,
+    string Subtitle);
+
+public sealed record MediaTransportDto(
+    bool HasMedia,
+    bool IsVideo,
+    bool IsPlaying,
+    bool IsForeground,
+    bool IsLooping,
+    bool IsMuted,
+    PrezentMediaEndAction EndAction,
+    double PositionSec,
+    double DurationSec,
+    double TrimInSec,
+    double TrimOutSec,
+    float Volume,
+    string MediaPath)
+{
+    public static readonly MediaTransportDto Empty = new(
+        HasMedia: false,
+        IsVideo: false,
+        IsPlaying: false,
+        IsForeground: false,
+        IsLooping: true,
+        IsMuted: true,
+        EndAction: PrezentMediaEndAction.Hold,
+        PositionSec: 0.0,
+        DurationSec: 0.0,
+        TrimInSec: 0.0,
+        TrimOutSec: 0.0,
+        Volume: 1.0f,
+        MediaPath: "");
+}
+
+public sealed record WorshipPadDto(
+    bool Active,
+    string KeyName,
+    float Volume,
+    int CrossfadeMs,
+    string BusId)
+{
+    public static readonly IReadOnlyList<string> AllKeys =
+        ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+
+    public static readonly WorshipPadDto Inactive = new(false, "G", 0.55f, 2000, "bus_foh");
+}
+
+public sealed record PcoPkceDto(string Verifier, string Challenge, string State);
+public sealed record PcoServiceTypeDto(string Id, string Name);
+public sealed record PcoPlanSummaryDto(string Id, string ServiceTypeId, string Title, string Dates, string SortDate);
+
+public sealed record ServiceIntervalDto(
+    string Id,
+    string Name,
+    int Weekday,
+    int Hour24,
+    int Minute,
+    bool Enabled,
+    string ActionKind,
+    string TargetId)
+{
+    public string FormattedTime => $"{Hour24:D2}:{Minute:D2}";
+    public string WeekdayLabel => Weekday switch
+    {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        6 => "Saturday",
+        _ => "Every Day"
+    };
+}
+
+public sealed record WatchFolderDto(
+    string Id,
+    string FolderPath,
+    string Label,
+    string DefaultTag,
+    bool Enabled,
+    int ItemCount);
+
+public sealed record MediaAssetDto(
+    string Id,
+    string FilePath,
+    string FolderId,
+    string Title,
+    string MediaKind,
+    string Tag,
+    long FileSizeBytes,
+    long MtimeSec);
+
+public sealed class StageWidgetRectDto
+{
+    public string WidgetId { get; set; } = "";
+    public bool Visible { get; set; } = true;
+    public float X { get; set; }
+    public float Y { get; set; }
+    public float W { get; set; } = 0.4f;
+    public float H { get; set; } = 0.2f;
+    public float FontScale { get; set; } = 1.0f;
+    public string ColorHex { get; set; } = "#F8FAFC";
+
+    public string DisplayTitle => WidgetId switch
+    {
+        "current_slide" => "Current Slide",
+        "next_slide" => "Next Slide",
+        "clock" => "Wall Clock",
+        "timer" => "Countdown Timer",
+        "notes" => "Speaker / Band Notes",
+        "stage_message" => "Stage Alert Banner",
+        "progress_bar" => "Slide Progress Bar",
+        _ => WidgetId
+    };
+
+    public StageWidgetRectDto Clone() => (StageWidgetRectDto)MemberwiseClone();
+}
+
+public sealed class StageLayoutConfigDto
+{
+    public string Id { get; set; } = "stage_default";
+    public string Name { get; set; } = "Default Stage Layout";
+    public bool IsActive { get; set; } = true;
+    public List<StageWidgetRectDto> Widgets { get; set; } = [];
+
+    public StageLayoutConfigDto Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        IsActive = IsActive,
+        Widgets = Widgets.Select(w => w.Clone()).ToList()
+    };
+}
+
+public sealed record SyncConfigDto(
+    PrezentSyncRole Role,
+    bool MirrorLiveCues,
+    bool SyncLibraryDeltas,
+    string LeaderUrl,
+    string AccessToken,
+    string LastStatus)
+{
+    public static readonly SyncConfigDto Default = new(PrezentSyncRole.Off, true, true, "", "", "Idle");
+}
+
+public sealed record SyncDeltaResultDto(
+    bool Ok,
+    int ItemsMerged,
+    int ScheduleItemsSynced,
+    string Message);
+
+public sealed record PreflightCheckDto(
+    string Id,
+    string Category,
+    string Title,
+    string Detail,
+    PrezentPreflightStatus Status,
+    string ActionHint);
+
 public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 {
     /// <summary>The C ABI this assembly's struct layouts and signatures were written against.</summary>
-    public const uint ExpectedAbiVersion = 12;
+    public const uint ExpectedAbiVersion = 16;
+
+    public static readonly IReadOnlyList<LogicalOutputDefinitionDto> LogicalOutputDefinitions =
+    [
+        new("screen_main", "Main Sanctuary", "audience", "Full Lyrics & Media"),
+        new("screen_stage", "Native Stage Display", "stage", "HDMI Confidence Monitor"),
+        new("screen_livestream", "Livestream Lower-Third", "livestream", "Transparent / Keyed"),
+        new("screen_lobby", "Lobby Announcements", "lobby", "Announcements & Signage")
+    ];
 
     // What the renderer on this machine really implements (prezent_render_get_capabilities). Anything
     // it lacks is refused here, visibly, instead of setting core state that nothing acts on. Until a
@@ -183,10 +440,9 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public bool IsProgramRecordingSupported => (_renderCaps & PrezentRenderCaps.ProgramRecording) != 0;
     public bool IsRtmpStreamSupported => (_renderCaps & PrezentRenderCaps.RtmpStream) != 0;
     public bool IsLiveCameraSupported => (_renderCaps & PrezentRenderCaps.LiveCamera) != 0;
-    // The Windows renderer reports refused requests in these same words, so the operator sees one notice, not two.
-    public const string AudioUnsupportedNotice = "Audio track playback is not supported on Windows yet.";
-    public const string RecordingUnsupportedNotice = "Program recording is not supported on Windows yet.";
-    public const string RtmpUnsupportedNotice = "RTMP streaming is not supported on Windows yet.";
+    public const string AudioUnsupportedNotice = "Audio track playback is unavailable because the OS audio / Media Foundation engine could not initialize.";
+    public const string RecordingUnsupportedNotice = "Program recording is unavailable because the OS video encoder (Media Foundation / AVAssetWriter) could not initialize.";
+    public const string RtmpUnsupportedNotice = "RTMP streaming is not supported yet.";
     public const string CameraUnsupportedNotice = "The live camera cannot be used on this computer: Windows video support (Media Foundation) is missing or could not start.";
 
     private const int MaxWebLyricsBodyBytes = 2 * 1024 * 1024;
@@ -463,6 +719,32 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         private set { if (_isLogoActive != value) { _isLogoActive = value; OnPropertyChanged(); } }
     }
 
+    // Phase B (ABI v14): Simultaneous Multi-Output & Foreground Media Transport state
+    public ObservableCollection<ActiveScreenOutputDto> ActiveScreenOutputs { get; } = new();
+    private readonly Dictionary<string, int> _screenDisplayAssignments = new();
+    public IReadOnlyDictionary<string, int> ScreenDisplayAssignments => _screenDisplayAssignments;
+
+    private string _ndiSourceScreenId = "screen_livestream";
+    public string NdiSourceScreenId
+    {
+        get => _ndiSourceScreenId;
+        private set { if (_ndiSourceScreenId != value) { _ndiSourceScreenId = value; OnPropertyChanged(); } }
+    }
+
+    private MediaTransportDto _mediaTransport = MediaTransportDto.Empty;
+    public MediaTransportDto MediaTransport
+    {
+        get => _mediaTransport;
+        private set { if (_mediaTransport != value) { _mediaTransport = value; OnPropertyChanged(); } }
+    }
+
+    private int _liveAutoAdvanceSeconds;
+    public int LiveAutoAdvanceSeconds
+    {
+        get => _liveAutoAdvanceSeconds;
+        private set { if (_liveAutoAdvanceSeconds != value) { _liveAutoAdvanceSeconds = value; OnPropertyChanged(); } }
+    }
+
     /// <summary>Ongoing problems the operator must know about (library not saving, projector unplugged, GPU reset). Empty when all is well.</summary>
     private string _statusWarning = string.Empty;
     public string StatusWarning
@@ -552,6 +834,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         // No renderer: nothing can play, record or capture.
         _renderCaps = _renderer != 0 ? PrezentNative.RenderGetCapabilities(_renderer) : PrezentRenderCaps.None;
         RefreshGpuAdapters();
+        LoadScreenDisplayAssignments();
         RefreshStatus();
     }
 
@@ -632,6 +915,8 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
         StatusWarning = string.Join("\n", warnings);
         PollRendererNotices();
+        RefreshActiveScreenOutputs();
+        RefreshMediaTransportState();
     }
 
     // Problems the renderer ran into on its own (a video that will not open, the camera lost, the GPU
@@ -669,6 +954,8 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         SearchLibrary("");
         RefreshBibleTranslations();
         RefreshPhase3();
+        RefreshThemesAndFonts();
+        LoadScreenDisplayAssignments();
     }
 
     private void RefreshCriticalPath()
@@ -694,6 +981,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         SelectedItemId = itemId;
         ReloadSlides(itemId, SelectedSlides);
+        RefreshArrangementsForSelectedItem();
         if (WorkspaceMode == PrezentWorkspaceMode.Classic && SelectedSlides.Count > 0)
         {
             PrezentNative.SelectPreview(_core, itemId, 0);
@@ -1022,6 +1310,12 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         PrezentNative.GoLiveFromPreview(_core);
         SyncSnapshot();
         PresentGpuFrame();
+    }
+
+    public void SelectPreview(string itemId, int slideIndex)
+    {
+        PrezentNative.SelectPreview(_core, itemId, slideIndex);
+        SyncSnapshot();
     }
 
     public void FireSlideLive(string itemId, int slideIndex)
@@ -1545,6 +1839,43 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         return null;
     }
 
+    public async Task<List<PrezentOnlineSongHit>> SearchOnlineSongsAsync(string provider, string query, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return [];
+        var url = BuildOnlineSongSearchUrl(provider, query.Trim());
+        if (string.IsNullOrWhiteSpace(url)) return [];
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.UserAgent.ParseAdd("Prezent/1.5");
+        req.Headers.Accept.ParseAdd("application/json");
+        using var resp = await SharedHttp.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode) return [];
+        var json = await resp.Content.ReadAsStringAsync(ct);
+        return ParseOnlineSongSearchJson(provider, json, 24);
+    }
+
+    public unsafe List<LibraryItemDto> QueryLibraryItems(string query, int maxItems = 64)
+    {
+        var results = new List<LibraryItemDto>();
+        if (_core == 0) return results;
+        var buf = new PrezentLibraryItemSummary[Math.Clamp(maxItems, 1, 256)];
+        fixed (PrezentLibraryItemSummary* ptr = buf)
+        {
+            int n = PrezentNative.SearchLibraryItems(_core, query ?? "", ptr, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                results.Add(new LibraryItemDto(
+                    buf[i].GetItemId(),
+                    buf[i].GetLibraryName(),
+                    buf[i].GetKind(),
+                    buf[i].GetTitle(),
+                    buf[i].GetAuthor(),
+                    buf[i].GetCcliNumber(),
+                    buf[i].GetSourceOrigin()));
+            }
+        }
+        return results;
+    }
+
     public int SeedPublicDomainHymnal()
     {
         if (PrezentNative.SeedPublicDomainHymnal(_core, out int added) == PrezentStatus.Ok)
@@ -1778,6 +2109,12 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public string BuildRemoteUrl(string host, ushort port) =>
         $"http://{host}:{port}/remote?token={Uri.EscapeDataString(GetRemoteAccessToken())}";
+
+    public string BuildMusicianChordsUrl(string host, ushort port) =>
+        $"http://{host}:{port}/stage?mode=chords";
+
+    public string BuildCaptionsUrl(string host, ushort port) =>
+        $"http://{host}:{port}/captions";
 
     public unsafe void RefreshGpuAdapters()
     {
@@ -2362,6 +2699,1258 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public bool SendAtemCommand(string commandKind, int param = 0) =>
         PrezentNative.AtemSendCommand(_core, commandKind, param) == PrezentStatus.Ok;
 
+    public bool ConnectAtem() =>
+        _core != 0 && PrezentNative.AtemConnect(_core) == PrezentStatus.Ok;
+
+    public bool DisconnectAtem() =>
+        _core != 0 && PrezentNative.AtemDisconnect(_core) == PrezentStatus.Ok;
+
+    // ABI v13: Visual Theme Designer, Legal Copyright Overlay, Song Arrangements & Quick Inline Slide Edit
+    public ObservableCollection<ThemeConfigDto> ThemeConfigs { get; } = [];
+    public ObservableCollection<string> AvailableFonts { get; } = [];
+    public ObservableCollection<SongArrangementDto> SelectedItemArrangements { get; } = [];
+    public ObservableCollection<MasterSectionGroupDto> SelectedItemMasterGroups { get; } = [];
+
+    private string _activeArrangementId = "";
+    public string ActiveArrangementId
+    {
+        get => _activeArrangementId;
+        private set { if (_activeArrangementId != value) { _activeArrangementId = value; OnPropertyChanged(); } }
+    }
+
+    private string _selectedItemThemeId = "";
+    public string SelectedItemThemeId
+    {
+        get => _selectedItemThemeId;
+        private set { if (_selectedItemThemeId != value) { _selectedItemThemeId = value; OnPropertyChanged(); } }
+    }
+
+    public unsafe void RefreshThemesAndFonts()
+    {
+        ThemeConfigs.Clear();
+        var buf = new PrezentThemeConfig[64];
+        fixed (PrezentThemeConfig* p = buf)
+        {
+            int n = PrezentNative.ListThemeConfigs(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                ThemeConfigs.Add(ToThemeDto(buf[i]));
+            }
+        }
+
+        AvailableFonts.Clear();
+        var fbuf = new byte[4096];
+        fixed (byte* fp = fbuf)
+        {
+            if (PrezentNative.ListAvailableFonts(_core, fp, (nuint)fbuf.Length) == PrezentStatus.Ok)
+            {
+                var raw = Marshal.PtrToStringUTF8((nint)fp) ?? "";
+                foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    AvailableFonts.Add(line);
+                }
+            }
+        }
+        if (AvailableFonts.Count == 0) AvailableFonts.Add("System Sans");
+    }
+
+    public unsafe string? SaveThemeConfig(ThemeConfigDto theme)
+    {
+        var c = ToNativeTheme(theme);
+        Span<byte> outId = stackalloc byte[64];
+        fixed (byte* p = outId)
+        {
+            if (PrezentNative.SaveThemeConfig(_core, in c, p, (nuint)outId.Length) == PrezentStatus.Ok)
+            {
+                var id = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                RefreshThemesAndFonts();
+                SyncSnapshot();
+                PresentGpuFrame();
+                return id;
+            }
+        }
+        return null;
+    }
+
+    public bool DeleteThemeConfig(string themeId)
+    {
+        if (PrezentNative.DeleteTheme(_core, themeId) != PrezentStatus.Ok) return false;
+        if (SelectedItemThemeId == themeId) SelectedItemThemeId = "";
+        RefreshThemesAndFonts();
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool ApplyThemeToItem(string itemId, string themeId)
+    {
+        if (PrezentNative.ApplyThemeToItem(_core, itemId, themeId) != PrezentStatus.Ok) return false;
+        if (SelectedItemId == itemId) SelectedItemThemeId = themeId;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool ApplyThemeToSchedule(string themeId)
+    {
+        if (PrezentNative.ApplyThemeToSchedule(_core, themeId) != PrezentStatus.Ok) return false;
+        SelectedItemThemeId = themeId;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public unsafe string GetItemThemeId(string itemId)
+    {
+        if (string.IsNullOrEmpty(itemId)) return "";
+        Span<byte> buf = stackalloc byte[64];
+        fixed (byte* p = buf)
+        {
+            return PrezentNative.GetItemThemeId(_core, itemId, p, (nuint)buf.Length) == PrezentStatus.Ok
+                ? Marshal.PtrToStringUTF8((nint)p) ?? ""
+                : "";
+        }
+    }
+
+    public unsafe byte[]? RenderThemePreviewRgba(ThemeConfigDto theme, string sampleText, string copyrightText, uint width = 640, uint height = 360)
+    {
+        if (width == 0 || height == 0 || width > 4096 || height > 4096) return null;
+        var c = ToNativeTheme(theme);
+        int len = checked((int)(width * height * 4));
+        var rgba = new byte[len];
+        fixed (byte* p = rgba)
+        {
+            if (PrezentNative.RenderThemePreviewRgba(_core, in c, sampleText ?? "", copyrightText ?? "", width, height, p, (nuint)len) == PrezentStatus.Ok)
+            {
+                return rgba;
+            }
+        }
+        return null;
+    }
+
+    public CopyrightConfigDto GetCopyrightConfig()
+    {
+        if (PrezentNative.GetCopyrightConfig(_core, out var c) == PrezentStatus.Ok)
+        {
+            return new CopyrightConfigDto(
+                c.Mode,
+                c.FontSizeRatio,
+                c.ShowTitle != 0,
+                c.ShowAuthor != 0,
+                c.ShowCopyright != 0,
+                c.ShowCcli != 0,
+                c.GetCcliLicenseNumber());
+        }
+        return new CopyrightConfigDto(PrezentCopyrightDisplayMode.FirstSlide, 0.022f, true, true, true, true, "");
+    }
+
+    public unsafe bool SetCopyrightConfig(CopyrightConfigDto cfg)
+    {
+        var c = new PrezentCopyrightConfig
+        {
+            Mode = cfg.Mode,
+            FontSizeRatio = cfg.FontSizeRatio > 0.005f ? cfg.FontSizeRatio : 0.022f,
+            ShowTitle = cfg.ShowTitle ? (byte)1 : (byte)0,
+            ShowAuthor = cfg.ShowAuthor ? (byte)1 : (byte)0,
+            ShowCopyright = cfg.ShowCopyright ? (byte)1 : (byte)0,
+            ShowCcli = cfg.ShowCcli ? (byte)1 : (byte)0
+        };
+        WriteUtf8(cfg.CcliLicenseNumber ?? "", c.CcliLicenseNumber, 32);
+        if (PrezentNative.SetCopyrightConfig(_core, in c) != PrezentStatus.Ok) return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public unsafe void RefreshArrangementsForSelectedItem()
+    {
+        SelectedItemArrangements.Clear();
+        SelectedItemMasterGroups.Clear();
+        ActiveArrangementId = "";
+        SelectedItemThemeId = "";
+        if (string.IsNullOrEmpty(SelectedItemId)) return;
+
+        SelectedItemThemeId = GetItemThemeId(SelectedItemId);
+
+        // Build distinct master section groups
+        int masterCount = PrezentNative.GetItemSlideCount(_core, SelectedItemId);
+        var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var groups = new List<MasterSectionGroupDto>();
+        Span<byte> labelBuf = stackalloc byte[64];
+        Span<byte> colorBuf = stackalloc byte[16];
+        Span<byte> textBuf = stackalloc byte[128];
+        fixed (byte* lp = labelBuf)
+        fixed (byte* cp = colorBuf)
+        fixed (byte* tp = textBuf)
+        {
+            for (int i = 0; i < masterCount; ++i)
+            {
+                if (PrezentNative.GetItemSlideSummary(_core, SelectedItemId, i, lp, 64, cp, 16, tp, 128) == PrezentStatus.Ok)
+                {
+                    var lbl = (Marshal.PtrToStringUTF8((nint)lp) ?? "").Trim();
+                    var col = Marshal.PtrToStringUTF8((nint)cp) ?? "#4F46E5";
+                    if (string.IsNullOrEmpty(lbl)) continue;
+                    if (seen.TryGetValue(lbl, out int idx))
+                    {
+                        var cur = groups[idx];
+                        groups[idx] = cur with { SlideCount = cur.SlideCount + 1 };
+                    }
+                    else
+                    {
+                        seen[lbl] = groups.Count;
+                        groups.Add(new MasterSectionGroupDto(lbl, col, 1));
+                    }
+                }
+            }
+        }
+        foreach (var g in groups) SelectedItemMasterGroups.Add(g);
+
+        var arrBuf = new PrezentArrangementInfo[32];
+        fixed (PrezentArrangementInfo* ap = arrBuf)
+        {
+            int n = PrezentNative.ListItemArrangements(_core, SelectedItemId, ap, arrBuf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                var csv = arrBuf[i].GetGroupSequenceCsv();
+                var seq = csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                SelectedItemArrangements.Add(new SongArrangementDto(
+                    arrBuf[i].GetId(),
+                    arrBuf[i].GetItemId(),
+                    arrBuf[i].GetName(),
+                    seq,
+                    arrBuf[i].IsDefault != 0,
+                    arrBuf[i].EffectiveSlideCount));
+            }
+        }
+
+        Span<byte> activeBuf = stackalloc byte[64];
+        fixed (byte* p = activeBuf)
+        {
+            if (PrezentNative.GetActiveItemArrangement(_core, SelectedItemId, p, (nuint)activeBuf.Length) == PrezentStatus.Ok)
+            {
+                ActiveArrangementId = Marshal.PtrToStringUTF8((nint)p) ?? "";
+            }
+        }
+    }
+
+    public unsafe string? SaveItemArrangement(string itemId, string arrangementId, string name, IEnumerable<string> groups, bool setAsDefault = true)
+    {
+        var csv = string.Join(",", groups.Select(g => g.Trim()).Where(g => !string.IsNullOrEmpty(g)));
+        Span<byte> outId = stackalloc byte[64];
+        fixed (byte* p = outId)
+        {
+            if (PrezentNative.SaveItemArrangement(_core, itemId, arrangementId ?? "", name, csv, setAsDefault, p, (nuint)outId.Length) == PrezentStatus.Ok)
+            {
+                var id = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                if (SelectedItemId == itemId)
+                {
+                    ReloadSlides(itemId, SelectedSlides);
+                    RefreshArrangementsForSelectedItem();
+                }
+                if (LiveItemId == itemId) ReloadSlides(itemId, LiveSlides);
+                SyncSnapshot();
+                PresentGpuFrame();
+                return id;
+            }
+        }
+        return null;
+    }
+
+    public bool DeleteItemArrangement(string arrangementId)
+    {
+        if (PrezentNative.DeleteItemArrangement(_core, arrangementId) != PrezentStatus.Ok) return false;
+        if (!string.IsNullOrEmpty(SelectedItemId))
+        {
+            ReloadSlides(SelectedItemId, SelectedSlides);
+            RefreshArrangementsForSelectedItem();
+        }
+        if (!string.IsNullOrEmpty(LiveItemId)) ReloadSlides(LiveItemId, LiveSlides);
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool SetActiveItemArrangement(string itemId, string arrangementId)
+    {
+        if (PrezentNative.SetActiveItemArrangement(_core, itemId, arrangementId ?? "") != PrezentStatus.Ok) return false;
+        if (SelectedItemId == itemId)
+        {
+            ActiveArrangementId = arrangementId ?? "";
+            ReloadSlides(itemId, SelectedSlides);
+            RefreshArrangementsForSelectedItem();
+        }
+        if (LiveItemId == itemId) ReloadSlides(itemId, LiveSlides);
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool UpdateSlideDetails(string itemId, int masterSlideIndex, string plainText, string groupLabel, string groupColor, string notes)
+    {
+        if (PrezentNative.UpdateSlideDetails(_core, itemId, masterSlideIndex, plainText, groupLabel ?? "", groupColor ?? "", notes ?? "") != PrezentStatus.Ok)
+            return false;
+        if (SelectedItemId == itemId)
+        {
+            ReloadSlides(itemId, SelectedSlides);
+            RefreshArrangementsForSelectedItem();
+        }
+        if (LiveItemId == itemId) ReloadSlides(itemId, LiveSlides);
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool InsertSlide(string itemId, int insertAtMasterIndex, string groupLabel, string groupColor, string plainText, string notes = "")
+    {
+        if (PrezentNative.InsertSlide(_core, itemId, insertAtMasterIndex, groupLabel ?? "", groupColor ?? "#4F46E5", plainText ?? "", notes ?? "") != PrezentStatus.Ok)
+            return false;
+        if (SelectedItemId == itemId)
+        {
+            ReloadSlides(itemId, SelectedSlides);
+            RefreshArrangementsForSelectedItem();
+        }
+        if (LiveItemId == itemId) ReloadSlides(itemId, LiveSlides);
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool DeleteSlide(string itemId, int masterSlideIndex)
+    {
+        if (PrezentNative.DeleteSlide(_core, itemId, masterSlideIndex) != PrezentStatus.Ok) return false;
+        if (SelectedItemId == itemId)
+        {
+            ReloadSlides(itemId, SelectedSlides);
+            RefreshArrangementsForSelectedItem();
+        }
+        if (LiveItemId == itemId) ReloadSlides(itemId, LiveSlides);
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    private static ThemeConfigDto ToThemeDto(PrezentThemeConfig c) => new()
+    {
+        Id = c.GetId(),
+        Name = c.GetName(),
+        LayoutStyle = c.LayoutStyle,
+        TextAlign = c.TextAlign,
+        VerticalAlign = c.VerticalAlign,
+        FontWeight = c.FontWeight,
+        FontSizeRatio = c.FontSizeRatio,
+        LineSpacingRatio = c.LineSpacingRatio,
+        BoxX = c.BoxX,
+        BoxY = c.BoxY,
+        BoxW = c.BoxW,
+        BoxH = c.BoxH,
+        OutlineWidth = c.OutlineWidth,
+        ShadowOffsetX = c.ShadowOffsetX,
+        ShadowOffsetY = c.ShadowOffsetY,
+        TransparentBg = c.TransparentBg != 0,
+        DrawShadow = c.DrawShadow != 0,
+        Uppercase = c.Uppercase != 0,
+        FontFamily = c.GetFontFamily(),
+        TextColor = c.GetTextColor(),
+        OutlineColor = c.GetOutlineColor(),
+        ShadowColor = c.GetShadowColor(),
+        ScrimColor = c.GetScrimColor(),
+        BackgroundColor = c.GetBackgroundColor(),
+        BackgroundMediaPath = c.GetBackgroundMediaPath(),
+        SecondaryFontSizeRatio = c.SecondaryFontSizeRatio > 0.005f ? c.SecondaryFontSizeRatio : 0.044f,
+        SecondaryTextColor = string.IsNullOrWhiteSpace(c.GetSecondaryTextColor()) ? "#67E8F9" : c.GetSecondaryTextColor()
+    };
+
+    private static unsafe PrezentThemeConfig ToNativeTheme(ThemeConfigDto d)
+    {
+        var c = new PrezentThemeConfig
+        {
+            LayoutStyle = d.LayoutStyle,
+            TextAlign = d.TextAlign,
+            VerticalAlign = d.VerticalAlign,
+            FontWeight = d.FontWeight,
+            FontSizeRatio = d.FontSizeRatio,
+            LineSpacingRatio = d.LineSpacingRatio,
+            BoxX = d.BoxX,
+            BoxY = d.BoxY,
+            BoxW = d.BoxW,
+            BoxH = d.BoxH,
+            OutlineWidth = d.OutlineWidth,
+            ShadowOffsetX = d.ShadowOffsetX,
+            ShadowOffsetY = d.ShadowOffsetY,
+            TransparentBg = d.TransparentBg ? (byte)1 : (byte)0,
+            DrawShadow = d.DrawShadow ? (byte)1 : (byte)0,
+            Uppercase = d.Uppercase ? (byte)1 : (byte)0,
+            SecondaryFontSizeRatio = d.SecondaryFontSizeRatio > 0.005f ? d.SecondaryFontSizeRatio : 0.044f
+        };
+        WriteUtf8(d.Id ?? "", c.Id, 64);
+        WriteUtf8(d.Name ?? "", c.Name, 128);
+        WriteUtf8(d.FontFamily ?? "System Sans", c.FontFamily, 64);
+        WriteUtf8(d.TextColor ?? "#F8FAFC", c.TextColor, 16);
+        WriteUtf8(d.OutlineColor ?? "#000000", c.OutlineColor, 16);
+        WriteUtf8(d.ShadowColor ?? "#000000B8", c.ShadowColor, 16);
+        WriteUtf8(d.ScrimColor ?? "#00000000", c.ScrimColor, 16);
+        WriteUtf8(d.BackgroundColor ?? "#0B0D12", c.BackgroundColor, 16);
+        WriteUtf8(d.BackgroundMediaPath ?? "", c.BackgroundMediaPath, 512);
+        WriteUtf8(string.IsNullOrWhiteSpace(d.SecondaryTextColor) ? "#67E8F9" : d.SecondaryTextColor, c.SecondaryTextColor, 16);
+        return c;
+    }
+
+    private static unsafe void WriteUtf8(string value, byte* dst, int cap)
+    {
+        for (int i = 0; i < cap; ++i) dst[i] = 0;
+        if (string.IsNullOrEmpty(value) || cap <= 1) return;
+        var bytes = System.Text.Encoding.UTF8.GetBytes(value);
+        int n = Math.Min(bytes.Length, cap - 1);
+        for (int i = 0; i < n; ++i) dst[i] = bytes[i];
+    }
+
+    // ---- Phase B (ABI v14): Simultaneous Multi-Output Screens, Native Stage Display, Foreground Media & Auto-Advance ----
+
+    public unsafe void LoadScreenDisplayAssignments()
+    {
+        if (_core == 0) return;
+        foreach (var def in LogicalOutputDefinitions)
+        {
+            if (PrezentNative.GetScreenDisplayAssignment(_core, def.Id, out int idx) == PrezentStatus.Ok)
+            {
+                _screenDisplayAssignments[def.Id] = idx;
+            }
+            else
+            {
+                _screenDisplayAssignments[def.Id] = -1;
+            }
+        }
+        OnPropertyChanged(nameof(ScreenDisplayAssignments));
+
+        if (_renderer != 0)
+        {
+            Span<byte> buf = stackalloc byte[64];
+            fixed (byte* p = buf)
+            {
+                if (PrezentNative.RenderGetNdiScreenId(_renderer, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                {
+                    var s = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                    if (!string.IsNullOrEmpty(s)) NdiSourceScreenId = s;
+                }
+            }
+        }
+        RefreshActiveScreenOutputs();
+        RefreshMediaTransportState();
+    }
+
+    public int GetScreenDisplayAssignment(string screenId)
+    {
+        if (_screenDisplayAssignments.TryGetValue(screenId, out int cached)) return cached;
+        if (_core != 0 && PrezentNative.GetScreenDisplayAssignment(_core, screenId, out int idx) == PrezentStatus.Ok)
+        {
+            _screenDisplayAssignments[screenId] = idx;
+            return idx;
+        }
+        return -1;
+    }
+
+    public bool AssignScreenToDisplay(string screenId, int displayIndex, bool reopenIfLive = true)
+    {
+        if (_core == 0 || string.IsNullOrEmpty(screenId)) return false;
+        if (PrezentNative.SetScreenDisplayAssignment(_core, screenId, displayIndex) != PrezentStatus.Ok)
+            return false;
+        _screenDisplayAssignments[screenId] = displayIndex;
+        OnPropertyChanged(nameof(ScreenDisplayAssignments));
+
+        if (reopenIfLive && ActiveScreenOutputs.Any(o => o.ScreenId == screenId && o.IsOpen))
+        {
+            if (displayIndex < -1) CloseScreenOutput(screenId);
+            else OpenScreenOutput(screenId, displayIndex);
+        }
+        return true;
+    }
+
+    public unsafe void RefreshActiveScreenOutputs()
+    {
+        if (_renderer == 0)
+        {
+            if (ActiveScreenOutputs.Count > 0) ActiveScreenOutputs.Clear();
+            return;
+        }
+        var buf = new PrezentScreenOutputInfo[16];
+        var next = new List<ActiveScreenOutputDto>();
+        fixed (PrezentScreenOutputInfo* p = buf)
+        {
+            int n = Math.Min(PrezentNative.RenderListActiveOutputs(_renderer, p, buf.Length), buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                next.Add(new ActiveScreenOutputDto(
+                    buf[i].GetScreenId(),
+                    buf[i].GetRole(),
+                    buf[i].DisplayIndex,
+                    buf[i].DisplayId,
+                    buf[i].Width,
+                    buf[i].Height,
+                    buf[i].IsOpen != 0,
+                    buf[i].DisplayConnected != 0,
+                    buf[i].IsOnPrimary != 0,
+                    buf[i].GetDisplayName()));
+            }
+        }
+        bool same = next.Count == ActiveScreenOutputs.Count;
+        if (same)
+        {
+            for (int i = 0; i < next.Count; ++i)
+            {
+                if (next[i] != ActiveScreenOutputs[i]) { same = false; break; }
+            }
+        }
+        if (!same)
+        {
+            ActiveScreenOutputs.Clear();
+            foreach (var item in next) ActiveScreenOutputs.Add(item);
+        }
+    }
+
+    public bool OpenScreenOutput(string screenId, int? displayIndex = null, string? role = null)
+    {
+        if (_renderer == 0 || string.IsNullOrEmpty(screenId))
+        {
+            Notice = "The graphics engine has not started yet.";
+            return false;
+        }
+        int targetIdx = displayIndex ?? GetScreenDisplayAssignment(screenId);
+        var resolvedRole = role ?? LogicalOutputDefinitions.FirstOrDefault(d => d.Id == screenId)?.Role ?? "audience";
+        var rc = PrezentNative.RenderOpenScreenOutput(_renderer, screenId, targetIdx, resolvedRole);
+        if (rc == PrezentStatus.Ok)
+        {
+            PresentGpuFrame();
+            RefreshStatus();
+            return true;
+        }
+        if (rc == PrezentStatus.NotFound)
+        {
+            Notice = $"Could not open {screenId}: connect an external display or pick a monitor in Screens.";
+        }
+        else
+        {
+            Notice = $"Could not open {screenId} output ({rc}).";
+        }
+        RefreshStatus();
+        return false;
+    }
+
+    public void CloseScreenOutput(string screenId)
+    {
+        if (_renderer == 0 || string.IsNullOrEmpty(screenId)) return;
+        PrezentNative.RenderCloseScreenOutput(_renderer, screenId);
+        RefreshStatus();
+    }
+
+    public void ToggleScreenOutput(string screenId)
+    {
+        if (ActiveScreenOutputs.Any(o => o.ScreenId == screenId && o.IsOpen))
+            CloseScreenOutput(screenId);
+        else
+            OpenScreenOutput(screenId);
+    }
+
+    public void CloseAllScreenOutputs()
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderCloseAllScreenOutputs(_renderer);
+        RefreshStatus();
+    }
+
+    public int OpenAllAssignedScreenOutputs()
+    {
+        if (_renderer == 0) return 0;
+        var displays = ListDisplays();
+        int opened = 0;
+        foreach (var def in LogicalOutputDefinitions)
+        {
+            int assigned = GetScreenDisplayAssignment(def.Id);
+            if (assigned > 0 && assigned < displays.Count)
+            {
+                if (OpenScreenOutput(def.Id, assigned, def.Role)) opened++;
+            }
+            else if (def.Id == "screen_main" && assigned == -1 && displays.Count > 1)
+            {
+                if (OpenScreenOutput(def.Id, -1, def.Role)) opened++;
+            }
+        }
+        if (opened == 0 && displays.Count <= 1)
+        {
+            Notice = "Connect one or more external HDMI/DisplayPort displays to enable multi-screen outputs.";
+        }
+        return opened;
+    }
+
+    public bool SetNdiSourceScreen(string screenId)
+    {
+        if (string.IsNullOrEmpty(screenId)) return false;
+        NdiSourceScreenId = screenId;
+        if (_renderer != 0)
+        {
+            var ok = PrezentNative.RenderSetNdiScreenId(_renderer, screenId) == PrezentStatus.Ok;
+            if (ok) PresentGpuFrame();
+            return ok;
+        }
+        return true;
+    }
+
+    public bool SetActiveMedia(string path, bool isForeground, PrezentMediaEndAction endAction = PrezentMediaEndAction.Hold)
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.SetActiveMediaEx(_core, path ?? "", isForeground, endAction) != PrezentStatus.Ok)
+            return false;
+        SyncSnapshot();
+        PresentGpuFrame();
+        RefreshMediaTransportState();
+        return true;
+    }
+
+    public void RefreshMediaTransportState()
+    {
+        if (_renderer == 0) return;
+        if (PrezentNative.RenderGetMediaTransportState(_renderer, out var st) == PrezentStatus.Ok)
+        {
+            MediaTransport = new MediaTransportDto(
+                st.HasMedia != 0,
+                st.IsVideo != 0,
+                st.IsPlaying != 0,
+                st.IsForeground != 0,
+                st.IsLooping != 0,
+                st.IsMuted != 0,
+                (PrezentMediaEndAction)Math.Clamp((int)st.EndAction, 0, 2),
+                st.PositionSec,
+                st.DurationSec,
+                st.TrimInSec,
+                st.TrimOutSec,
+                st.Volume,
+                st.GetMediaPath());
+        }
+    }
+
+    public void MediaPlay()
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaPlay(_renderer);
+        PresentGpuFrame();
+        RefreshMediaTransportState();
+    }
+
+    public void MediaPause()
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaPause(_renderer);
+        RefreshMediaTransportState();
+    }
+
+    public void MediaTogglePlayPause()
+    {
+        if (MediaTransport.IsPlaying) MediaPause();
+        else MediaPlay();
+    }
+
+    public void MediaRestart()
+    {
+        MediaSeek(MediaTransport.TrimInSec);
+        MediaPlay();
+    }
+
+    public void MediaSeek(double seconds)
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaSeek(_renderer, Math.Max(0.0, seconds));
+        PresentGpuFrame();
+        RefreshMediaTransportState();
+    }
+
+    public void MediaStep(double deltaSeconds) =>
+        MediaSeek(Math.Max(0.0, MediaTransport.PositionSec + deltaSeconds));
+
+    public void MediaSetVolume(float volume0To1)
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaSetVolume(_renderer, Math.Clamp(volume0To1, 0f, 1f));
+        RefreshMediaTransportState();
+    }
+
+    public void MediaSetMuted(bool muted)
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaSetMuted(_renderer, muted);
+        RefreshMediaTransportState();
+    }
+
+    public void MediaSetLoop(bool loopEnabled)
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaSetLoop(_renderer, loopEnabled);
+        RefreshMediaTransportState();
+    }
+
+    public void MediaSetTrim(double inSec, double outSec)
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaSetTrim(_renderer, inSec, outSec);
+        RefreshMediaTransportState();
+    }
+
+    public void MediaSetEndAction(PrezentMediaEndAction endAction)
+    {
+        if (_renderer == 0) return;
+        PrezentNative.RenderMediaSetEndAction(_renderer, (byte)Math.Clamp((int)endAction, 0, 2));
+        RefreshMediaTransportState();
+    }
+
+    public bool SetSlideAutoAdvance(string itemId, int masterSlideIndex, int seconds)
+    {
+        if (_core == 0 || string.IsNullOrEmpty(itemId)) return false;
+        if (PrezentNative.SetSlideAutoAdvance(_core, itemId, masterSlideIndex, Math.Clamp(seconds, 0, 3600)) != PrezentStatus.Ok)
+            return false;
+        SyncSnapshot();
+        return true;
+    }
+
+    public int GetSlideAutoAdvance(string itemId, int masterSlideIndex)
+    {
+        if (_core == 0 || string.IsNullOrEmpty(itemId)) return 0;
+        return PrezentNative.GetSlideAutoAdvance(_core, itemId, masterSlideIndex, out int sec) == PrezentStatus.Ok
+            ? sec
+            : 0;
+    }
+
+    public unsafe byte[]? RenderStageDisplayBitmap(uint width, uint height)
+    {
+        if (_core == 0 || width == 0 || height == 0) return null;
+        var rgba = new byte[checked((int)(width * height * 4))];
+        fixed (byte* p = rgba)
+        {
+            if (PrezentNative.RenderStageDisplayBitmap(_core, width, height, p, (nuint)rgba.Length) == PrezentStatus.Ok)
+                return rgba;
+        }
+        return null;
+    }
+
+    // ---- ABI v15 (Phase C / Tier 2): Live Screen Preview RGBA, Multi-Bus Audio & Worship Pads, Live PCO OAuth2 & Service Intervals ----
+
+    public ObservableCollection<ServiceIntervalDto> ServiceIntervals { get; } = [];
+    public ObservableCollection<PcoServiceTypeDto> PcoServiceTypes { get; } = [];
+    public ObservableCollection<PcoPlanSummaryDto> PcoUpcomingPlans { get; } = [];
+
+    private WorshipPadDto _worshipPad = WorshipPadDto.Inactive;
+    public WorshipPadDto WorshipPad
+    {
+        get => _worshipPad;
+        private set { if (_worshipPad != value) { _worshipPad = value; OnPropertyChanged(); } }
+    }
+
+    private int _audioOutputDelayMs;
+    public int AudioOutputDelayMs
+    {
+        get => _audioOutputDelayMs;
+        private set { if (_audioOutputDelayMs != value) { _audioOutputDelayMs = value; OnPropertyChanged(); } }
+    }
+
+    private bool _audioNdiEmbed;
+    public bool AudioNdiEmbed
+    {
+        get => _audioNdiEmbed;
+        private set { if (_audioNdiEmbed != value) { _audioNdiEmbed = value; OnPropertyChanged(); } }
+    }
+
+    private bool _isPcoConnected;
+    public bool IsPcoConnected
+    {
+        get => _isPcoConnected;
+        private set { if (_isPcoConnected != value) { _isPcoConnected = value; OnPropertyChanged(); } }
+    }
+
+    private string _pcoStatusMessage = "Not connected";
+    public string PcoStatusMessage
+    {
+        get => _pcoStatusMessage;
+        private set { if (_pcoStatusMessage != value) { _pcoStatusMessage = value; OnPropertyChanged(); } }
+    }
+
+    private string? _cachedPcoAccessToken;
+    private string? _cachedPcoRefreshToken;
+
+    public unsafe byte[]? RenderScreenPreviewRgba(string screenId, bool isPreviewDeck, uint width, uint height)
+    {
+        if (_core == 0 || width == 0 || height == 0) return null;
+        var rgba = new byte[checked((int)(width * height * 4))];
+        fixed (byte* p = rgba)
+        {
+            if (PrezentNative.RenderScreenPreviewRgba(_core, screenId ?? "screen_main", isPreviewDeck, width, height, p, (nuint)rgba.Length) == PrezentStatus.Ok)
+                return rgba;
+        }
+        return null;
+    }
+
+    public bool UpdateAudioBus(string busId, int channelStart, int channelCount, float gainDb, bool muted)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(busId)) return false;
+        if (PrezentNative.UpdateAudioBus(_core, busId, channelStart, channelCount, gainDb, muted) != PrezentStatus.Ok)
+            return false;
+        RefreshPhase3();
+        return true;
+    }
+
+    public bool SetAudioOutputDelayMs(int delayMs)
+    {
+        if (_core == 0) return false;
+        int clamped = Math.Clamp(delayMs, 0, 500);
+        if (PrezentNative.SetAudioOutputDelayMs(_core, clamped) != PrezentStatus.Ok) return false;
+        AudioOutputDelayMs = PrezentNative.GetAudioOutputDelayMs(_core);
+        return true;
+    }
+
+    public bool SetAudioNdiEmbed(bool enabled)
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.SetAudioNdiEmbed(_core, enabled) != PrezentStatus.Ok) return false;
+        AudioNdiEmbed = PrezentNative.GetAudioNdiEmbed(_core);
+        return true;
+    }
+
+    public void RefreshWorshipPadState()
+    {
+        if (_core == 0) return;
+        if (PrezentNative.GetWorshipPadState(_core, out var st) == PrezentStatus.Ok)
+        {
+            WorshipPad = new WorshipPadDto(
+                st.Active != 0,
+                st.GetKeyName(),
+                st.Volume,
+                st.CrossfadeMs,
+                st.GetBusId());
+        }
+    }
+
+    public bool StartWorshipPad(string keyName, float volume = 0.55f, int crossfadeMs = 2000, string busId = "bus_foh")
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(keyName)) return false;
+        if (PrezentNative.StartWorshipPad(_core, keyName, Math.Clamp(volume, 0.0f, 1.0f), Math.Clamp(crossfadeMs, 0, 10000), string.IsNullOrWhiteSpace(busId) ? "bus_foh" : busId) != PrezentStatus.Ok)
+            return false;
+        RefreshWorshipPadState();
+        return true;
+    }
+
+    public bool StopWorshipPad(int fadeMs = 1500)
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.StopWorshipPad(_core, Math.Clamp(fadeMs, 0, 10000)) != PrezentStatus.Ok) return false;
+        RefreshWorshipPadState();
+        return true;
+    }
+
+    public bool SetWorshipPadVolume(float volume)
+    {
+        float clamped = Math.Clamp(volume, 0.0f, 1.0f);
+        if (WorshipPad.Active)
+            return StartWorshipPad(WorshipPad.KeyName, clamped, 120, WorshipPad.BusId);
+        WorshipPad = WorshipPad with { Volume = clamped };
+        return true;
+    }
+
+    public unsafe float[]? RenderWorshipPadPcm(int frames, int sampleRate = 48000)
+    {
+        if (_core == 0 || frames <= 0 || sampleRate <= 0) return null;
+        var samples = new float[checked(frames * 2)];
+        fixed (float* p = samples)
+        {
+            if (PrezentNative.RenderWorshipPadPcm(_core, p, frames, sampleRate) == PrezentStatus.Ok)
+                return samples;
+        }
+        return null;
+    }
+
+    public unsafe PcoPkceDto? GeneratePcoPkce()
+    {
+        var vBuf = stackalloc byte[128];
+        var cBuf = stackalloc byte[128];
+        var sBuf = stackalloc byte[128];
+        if (PrezentNative.PcoGeneratePkce(vBuf, 128, cBuf, 128, sBuf, 128) != PrezentStatus.Ok)
+            return null;
+        return new PcoPkceDto(
+            Marshal.PtrToStringUTF8((nint)vBuf) ?? "",
+            Marshal.PtrToStringUTF8((nint)cBuf) ?? "",
+            Marshal.PtrToStringUTF8((nint)sBuf) ?? "");
+    }
+
+    public bool StartPcoOAuthListener(string expectedState, out ushort boundPort)
+    {
+        boundPort = 0;
+        if (_core == 0 || string.IsNullOrWhiteSpace(expectedState)) return false;
+        return PrezentNative.PcoStartOAuthListener(_core, expectedState, out boundPort) == PrezentStatus.Ok;
+    }
+
+    public unsafe bool PollPcoOAuthCode(out string code)
+    {
+        code = "";
+        if (_core == 0) return false;
+        var buf = stackalloc byte[512];
+        if (PrezentNative.PcoPollOAuthCode(_core, buf, 512, out byte ready) == PrezentStatus.Ok && ready != 0)
+        {
+            code = Marshal.PtrToStringUTF8((nint)buf) ?? "";
+            return !string.IsNullOrEmpty(code);
+        }
+        return false;
+    }
+
+    public void StopPcoOAuthListener()
+    {
+        if (_core != 0) PrezentNative.PcoStopOAuthListener(_core);
+    }
+
+    public unsafe List<PcoServiceTypeDto> ParsePcoServiceTypesJson(string json)
+    {
+        var list = new List<PcoServiceTypeDto>();
+        if (string.IsNullOrWhiteSpace(json)) return list;
+        var bytes = Encoding.UTF8.GetBytes(json);
+        var buf = new PrezentPcoServiceType[64];
+        fixed (byte* jp = bytes)
+        fixed (PrezentPcoServiceType* tp = buf)
+        {
+            int n = PrezentNative.PcoParseServiceTypesJson(jp, (nuint)bytes.Length, tp, buf.Length);
+            for (int i = 0; i < n; ++i)
+                list.Add(new PcoServiceTypeDto(buf[i].GetId(), buf[i].GetName()));
+        }
+        return list;
+    }
+
+    public unsafe List<PcoPlanSummaryDto> ParsePcoPlansJson(string serviceTypeId, string json)
+    {
+        var list = new List<PcoPlanSummaryDto>();
+        if (string.IsNullOrWhiteSpace(json)) return list;
+        var bytes = Encoding.UTF8.GetBytes(json);
+        var buf = new PrezentPcoPlanSummary[64];
+        fixed (byte* jp = bytes)
+        fixed (PrezentPcoPlanSummary* pp = buf)
+        {
+            int n = PrezentNative.PcoParsePlansJson(serviceTypeId ?? "", jp, (nuint)bytes.Length, pp, buf.Length);
+            for (int i = 0; i < n; ++i)
+                list.Add(new PcoPlanSummaryDto(buf[i].GetId(), buf[i].GetServiceTypeId(), buf[i].GetTitle(), buf[i].GetDates(), buf[i].GetSortDate()));
+        }
+        return list;
+    }
+
+    private static string GetPcoTokenFilePath()
+    {
+        var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(root)) root = Path.GetTempPath();
+        return Path.Combine(root, "Prezent", "pco_oauth_dpapi.bin");
+    }
+
+    private static unsafe byte[]? DpapiProtect(byte[] plain)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        fixed (byte* ptr = plain)
+        {
+            var input = new PrezentNative.WinDataBlob { cbData = plain.Length, pbData = (nint)ptr };
+            PrezentNative.WinDataBlob output = default;
+            if (!PrezentNative.CryptProtectData(&input, "Prezent PCO OAuth", 0, 0, 0, 0x01 /* CRYPTPROTECT_UI_FORBIDDEN */, &output))
+                return null;
+            try
+            {
+                var result = new byte[output.cbData];
+                Marshal.Copy(output.pbData, result, 0, output.cbData);
+                return result;
+            }
+            finally
+            {
+                if (output.pbData != 0) PrezentNative.LocalFree(output.pbData);
+            }
+        }
+    }
+
+    private static unsafe byte[]? DpapiUnprotect(byte[] encrypted)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        fixed (byte* ptr = encrypted)
+        {
+            var input = new PrezentNative.WinDataBlob { cbData = encrypted.Length, pbData = (nint)ptr };
+            PrezentNative.WinDataBlob output = default;
+            if (!PrezentNative.CryptUnprotectData(&input, 0, 0, 0, 0, 0x01 /* CRYPTPROTECT_UI_FORBIDDEN */, &output))
+                return null;
+            try
+            {
+                var result = new byte[output.cbData];
+                Marshal.Copy(output.pbData, result, 0, output.cbData);
+                return result;
+            }
+            finally
+            {
+                if (output.pbData != 0) PrezentNative.LocalFree(output.pbData);
+            }
+        }
+    }
+
+    public void SavePcoTokens(string accessToken, string? refreshToken = null)
+    {
+        _cachedPcoAccessToken = accessToken;
+        _cachedPcoRefreshToken = refreshToken;
+        IsPcoConnected = !string.IsNullOrWhiteSpace(accessToken);
+        PcoStatusMessage = IsPcoConnected ? "Connected to Planning Center Services" : "Not connected";
+        if (OperatingSystem.IsWindows() && !string.IsNullOrWhiteSpace(accessToken))
+        {
+            try
+            {
+                var json = JsonSerializer.Serialize(new { access_token = accessToken, refresh_token = refreshToken ?? "" });
+                var protectedBytes = DpapiProtect(Encoding.UTF8.GetBytes(json));
+                if (protectedBytes is not null)
+                {
+                    var path = GetPcoTokenFilePath();
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    File.WriteAllBytes(path, protectedBytes);
+                }
+            }
+            catch { }
+        }
+    }
+
+    public string? LoadPcoAccessToken()
+    {
+        if (!string.IsNullOrWhiteSpace(_cachedPcoAccessToken)) return _cachedPcoAccessToken;
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            var path = GetPcoTokenFilePath();
+            if (!File.Exists(path)) return null;
+            var plain = DpapiUnprotect(File.ReadAllBytes(path));
+            if (plain is null) return null;
+            using var doc = JsonDocument.Parse(plain);
+            if (doc.RootElement.TryGetProperty("access_token", out var at))
+                _cachedPcoAccessToken = at.GetString();
+            if (doc.RootElement.TryGetProperty("refresh_token", out var rt))
+                _cachedPcoRefreshToken = rt.GetString();
+            IsPcoConnected = !string.IsNullOrWhiteSpace(_cachedPcoAccessToken);
+            if (IsPcoConnected) PcoStatusMessage = "Connected to Planning Center Services";
+            return _cachedPcoAccessToken;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void DisconnectPco()
+    {
+        StopPcoOAuthListener();
+        _cachedPcoAccessToken = null;
+        _cachedPcoRefreshToken = null;
+        IsPcoConnected = false;
+        PcoServiceTypes.Clear();
+        PcoUpcomingPlans.Clear();
+        PcoStatusMessage = "Disconnected from Planning Center";
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                var path = GetPcoTokenFilePath();
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch { }
+        }
+    }
+
+    public async Task<bool> ExchangePcoAuthorizationCodeAsync(string clientId, string code, string codeVerifier, string redirectUri)
+    {
+        if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(code))
+        {
+            PcoStatusMessage = "Missing OAuth client ID or authorization code.";
+            return false;
+        }
+        try
+        {
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "authorization_code",
+                ["code"] = code,
+                ["client_id"] = clientId.Trim(),
+                ["code_verifier"] = codeVerifier,
+                ["redirect_uri"] = redirectUri
+            });
+            using var resp = await SharedHttp.PostAsync("https://api.planningcenteronline.com/oauth/token", content);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                PcoStatusMessage = $"Planning Center OAuth token exchange failed (HTTP {(int)resp.StatusCode}).";
+                return false;
+            }
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("access_token", out var at) || string.IsNullOrWhiteSpace(at.GetString()))
+            {
+                PcoStatusMessage = "Planning Center OAuth response did not include an access token.";
+                return false;
+            }
+            string? refresh = doc.RootElement.TryGetProperty("refresh_token", out var rt) ? rt.GetString() : null;
+            SavePcoTokens(at.GetString()!, refresh);
+            await FetchPcoServiceTypesAsync();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            PcoStatusMessage = $"Planning Center sign-in error: {ex.Message}";
+            return false;
+        }
+    }
+
+    public async Task<bool> FetchPcoServiceTypesAsync()
+    {
+        var token = LoadPcoAccessToken();
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            PcoStatusMessage = "Sign in to Planning Center first.";
+            return false;
+        }
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.planningcenteronline.com/services/v2/service_types?per_page=50");
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            using var resp = await SharedHttp.SendAsync(req);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                PcoStatusMessage = $"Could not fetch PCO service types (HTTP {(int)resp.StatusCode}).";
+                return false;
+            }
+            var parsed = ParsePcoServiceTypesJson(body);
+            PcoServiceTypes.Clear();
+            foreach (var st in parsed) PcoServiceTypes.Add(st);
+            PcoStatusMessage = $"Loaded {parsed.Count} service type(s) from Planning Center.";
+            if (parsed.Count > 0)
+                await FetchPcoPlansAsync(parsed[0].Id);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            PcoStatusMessage = $"PCO service types error: {ex.Message}";
+            return false;
+        }
+    }
+
+    public async Task<bool> FetchPcoPlansAsync(string serviceTypeId)
+    {
+        var token = LoadPcoAccessToken();
+        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(serviceTypeId)) return false;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get,
+                $"https://api.planningcenteronline.com/services/v2/service_types/{Uri.EscapeDataString(serviceTypeId)}/plans?filter=future&order=sort_date&per_page=25");
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            using var resp = await SharedHttp.SendAsync(req);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                PcoStatusMessage = $"Could not fetch PCO plans (HTTP {(int)resp.StatusCode}).";
+                return false;
+            }
+            var parsed = ParsePcoPlansJson(serviceTypeId, body);
+            PcoUpcomingPlans.Clear();
+            foreach (var p in parsed) PcoUpcomingPlans.Add(p);
+            PcoStatusMessage = $"Loaded {parsed.Count} upcoming plan(s).";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            PcoStatusMessage = $"PCO plans error: {ex.Message}";
+            return false;
+        }
+    }
+
+    public async Task<PrezentPcoSyncResult> ImportPcoPlanAsync(string serviceTypeId, string planId)
+    {
+        var token = LoadPcoAccessToken();
+        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(serviceTypeId) || string.IsNullOrWhiteSpace(planId))
+        {
+            PcoStatusMessage = "Sign in and select a Planning Center plan first.";
+            return default;
+        }
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get,
+                $"https://api.planningcenteronline.com/services/v2/service_types/{Uri.EscapeDataString(serviceTypeId)}/plans/{Uri.EscapeDataString(planId)}/items?include=song,arrangement&per_page=100");
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            using var resp = await SharedHttp.SendAsync(req);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                PcoStatusMessage = $"Failed to download PCO plan items (HTTP {(int)resp.StatusCode}).";
+                return default;
+            }
+            var res = ImportPcoPlanJson(body);
+            PcoStatusMessage = res.GetMessage();
+            if (res.Ok != 0) Notice = PcoStatusMessage;
+            return res;
+        }
+        catch (Exception ex)
+        {
+            PcoStatusMessage = $"PCO plan import error: {ex.Message}";
+            return default;
+        }
+    }
+
+    public unsafe void RefreshServiceIntervals()
+    {
+        ServiceIntervals.Clear();
+        if (_core == 0) return;
+        var buf = new PrezentServiceInterval[64];
+        fixed (PrezentServiceInterval* p = buf)
+        {
+            int n = PrezentNative.ListServiceIntervals(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                ServiceIntervals.Add(new ServiceIntervalDto(
+                    buf[i].GetId(),
+                    buf[i].GetName(),
+                    buf[i].Weekday,
+                    buf[i].Hour24,
+                    buf[i].Minute,
+                    buf[i].Enabled != 0,
+                    buf[i].GetActionKind(),
+                    buf[i].GetTargetId()));
+            }
+        }
+    }
+
+    public unsafe string? SaveServiceInterval(ServiceIntervalDto interval)
+    {
+        if (_core == 0) return null;
+        var c = new PrezentServiceInterval
+        {
+            Weekday = interval.Weekday,
+            Hour24 = Math.Clamp(interval.Hour24, 0, 23),
+            Minute = Math.Clamp(interval.Minute, 0, 59),
+            Enabled = interval.Enabled ? (byte)1 : (byte)0
+        };
+        c.SetId(interval.Id);
+        c.SetName(interval.Name);
+        c.SetActionKind(interval.ActionKind);
+        c.SetTargetId(interval.TargetId);
+        var outId = stackalloc byte[64];
+        if (PrezentNative.SaveServiceInterval(_core, in c, outId, 64) != PrezentStatus.Ok)
+            return null;
+        RefreshServiceIntervals();
+        return Marshal.PtrToStringUTF8((nint)outId) ?? "";
+    }
+
+    public bool DeleteServiceInterval(string intervalId)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(intervalId)) return false;
+        if (PrezentNative.DeleteServiceInterval(_core, intervalId) != PrezentStatus.Ok) return false;
+        RefreshServiceIntervals();
+        return true;
+    }
+
+    private void RefreshPhaseCState()
+    {
+        if (_core == 0) return;
+        AudioOutputDelayMs = PrezentNative.GetAudioOutputDelayMs(_core);
+        AudioNdiEmbed = PrezentNative.GetAudioNdiEmbed(_core);
+        RefreshWorshipPadState();
+        RefreshServiceIntervals();
+        _ = LoadPcoAccessToken();
+    }
+
     private void RefreshAll()
     {
         WorkspaceMode = PrezentNative.GetWorkspaceMode(_core);
@@ -2369,10 +3958,19 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         SearchLibrary("");
         RefreshBibleTranslations();
         RefreshPhase3();
+        RefreshThemesAndFonts();
+        LoadScreenDisplayAssignments();
+        RefreshPhaseCState();
+        RefreshPhaseDState();
         SyncSnapshot();
         if (string.IsNullOrEmpty(SelectedItemId) && ScheduleItems.Count > 0)
         {
             SelectScheduleItem(ScheduleItems[0].ItemId);
+        }
+        else if (!string.IsNullOrEmpty(SelectedItemId))
+        {
+            ReloadSlides(SelectedItemId, SelectedSlides);
+            RefreshArrangementsForSelectedItem();
         }
     }
 
@@ -2412,6 +4010,33 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         target.Clear();
         if (string.IsNullOrEmpty(itemId)) return;
 
+        var effBuf = new PrezentEffectiveSlideInfo[256];
+        fixed (PrezentEffectiveSlideInfo* ep = effBuf)
+        {
+            int effCount = PrezentNative.ListEffectiveSlides(_core, itemId, ep, effBuf.Length);
+            if (effCount > 0)
+            {
+                for (int i = 0; i < effCount; ++i)
+                {
+                    target.Add(new SlideDto(
+                        itemId,
+                        effBuf[i].EffectiveIndex,
+                        effBuf[i].GetGroupLabel(),
+                        effBuf[i].GetGroupColor(),
+                        effBuf[i].GetText(),
+                        effBuf[i].MasterSlideIndex,
+                        effBuf[i].GetNotes(),
+                        effBuf[i].GetBackgroundMediaPath(),
+                        effBuf[i].GetSecondaryText(),
+                        effBuf[i].GetChordsText(),
+                        (PrezentTransitionKind)effBuf[i].TransitionKind,
+                        effBuf[i].HasTransitionOverride != 0,
+                        effBuf[i].TransitionDurationMs));
+                }
+                return;
+            }
+        }
+
         int count = PrezentNative.GetItemSlideCount(_core, itemId);
         Span<byte> labelBuf = stackalloc byte[64];
         Span<byte> colorBuf = stackalloc byte[16];
@@ -2434,7 +4059,8 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
                         i,
                         Marshal.PtrToStringUTF8((nint)labelPtr) ?? "",
                         Marshal.PtrToStringUTF8((nint)colorPtr) ?? "#4F46E5",
-                        Marshal.PtrToStringUTF8((nint)textPtr) ?? ""
+                        Marshal.PtrToStringUTF8((nint)textPtr) ?? "",
+                        i
                     ));
                 }
             }
@@ -2456,11 +4082,636 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             IsBlackout = snap.IsBlackout;
             IsLogoActive = snap.IsLogoActive;
             IsMaskEnabled = snap.MaskEnabled;
+            LiveAutoAdvanceSeconds = snap.LiveAutoAdvanceSeconds;
+            LiveSecondaryText = snap.GetLiveSecondaryText();
             if (newLiveItemId != prevLiveItemId || (LiveSlides.Count == 0 && !string.IsNullOrEmpty(newLiveItemId)))
             {
                 ReloadSlides(LiveItemId, LiveSlides);
             }
+            RefreshUndoRedoState();
         }
+    }
+
+    // ---- ABI v16 (Phase D / Tier 3 & Tier 4): Bilingual, Watch Folders, Undo/Redo, Stage Layout Editor, Transitions, LAN Sync, Captions, Chords, Booth Lock & Pre-Flight ----
+
+    public ObservableCollection<WatchFolderDto> WatchFolders { get; } = [];
+    public ObservableCollection<MediaAssetDto> MediaAssets { get; } = [];
+    public ObservableCollection<PreflightCheckDto> PreflightChecks { get; } = [];
+
+    private readonly List<FileSystemWatcher> _folderWatchers = [];
+    private string _lastSyncDeltaIso = "";
+
+    private PrezentTransitionKind _transitionKind = PrezentTransitionKind.Dissolve;
+    public PrezentTransitionKind TransitionKind
+    {
+        get => _transitionKind;
+        private set { if (_transitionKind != value) { _transitionKind = value; OnPropertyChanged(); } }
+    }
+
+    private string _liveSecondaryText = "";
+    public string LiveSecondaryText
+    {
+        get => _liveSecondaryText;
+        private set { if (_liveSecondaryText != value) { _liveSecondaryText = value; OnPropertyChanged(); } }
+    }
+
+    private bool _canUndo;
+    public bool CanUndo
+    {
+        get => _canUndo;
+        private set { if (_canUndo != value) { _canUndo = value; OnPropertyChanged(); } }
+    }
+
+    private bool _canRedo;
+    public bool CanRedo
+    {
+        get => _canRedo;
+        private set { if (_canRedo != value) { _canRedo = value; OnPropertyChanged(); } }
+    }
+
+    private string _undoLabel = "";
+    public string UndoLabel
+    {
+        get => _undoLabel;
+        private set { if (_undoLabel != value) { _undoLabel = value; OnPropertyChanged(); } }
+    }
+
+    private string _redoLabel = "";
+    public string RedoLabel
+    {
+        get => _redoLabel;
+        private set { if (_redoLabel != value) { _redoLabel = value; OnPropertyChanged(); } }
+    }
+
+    private StageLayoutConfigDto _stageLayout = new();
+    public StageLayoutConfigDto StageLayout
+    {
+        get => _stageLayout;
+        private set { _stageLayout = value; OnPropertyChanged(); }
+    }
+
+    private SyncConfigDto _syncConfig = SyncConfigDto.Default;
+    public SyncConfigDto SyncConfig
+    {
+        get => _syncConfig;
+        private set { if (_syncConfig != value) { _syncConfig = value; OnPropertyChanged(); } }
+    }
+
+    private bool _isBoothLocked;
+    public bool IsBoothLocked
+    {
+        get => _isBoothLocked;
+        private set { if (_isBoothLocked != value) { _isBoothLocked = value; OnPropertyChanged(); } }
+    }
+
+    private bool _boothLockHasPin;
+    public bool BoothLockHasPin
+    {
+        get => _boothLockHasPin;
+        private set { if (_boothLockHasPin != value) { _boothLockHasPin = value; OnPropertyChanged(); } }
+    }
+
+    public void RefreshPhaseDState()
+    {
+        if (_core == 0) return;
+        TransitionKind = PrezentNative.GetTransitionKind(_core);
+        RefreshUndoRedoState();
+        RefreshStageLayout();
+        RefreshWatchFolders(rebuildWatchers: false);
+        RefreshMediaAssets();
+        RefreshSyncConfig();
+        RefreshBoothLockStatus();
+    }
+
+    public bool UpdateSlideBilingualAndChords(string itemId, int masterSlideIndex, string secondaryText, string chordsText)
+    {
+        if (_core == 0 || string.IsNullOrEmpty(itemId)) return false;
+        if (PrezentNative.UpdateSlideBilingualAndChords(_core, itemId, masterSlideIndex, secondaryText ?? "", chordsText ?? "") != PrezentStatus.Ok)
+            return false;
+        if (SelectedItemId == itemId) ReloadSlides(itemId, SelectedSlides);
+        if (LiveItemId == itemId) ReloadSlides(itemId, LiveSlides);
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public unsafe string TransposeChordPro(string chordpro, int semitones, bool nashvilleMode = false, string songKey = "")
+    {
+        var buf = new byte[4096];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.TransposeChordPro(chordpro ?? "", semitones, nashvilleMode, songKey ?? "", p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? chordpro ?? "";
+        }
+        return chordpro ?? "";
+    }
+
+    public unsafe void RefreshWatchFolders(bool rebuildWatchers = false)
+    {
+        if (_core == 0) return;
+        WatchFolders.Clear();
+        var buf = new PrezentWatchFolderInfo[64];
+        fixed (PrezentWatchFolderInfo* fp = buf)
+        {
+            int n = PrezentNative.ListWatchFolders(_core, fp, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                WatchFolders.Add(new WatchFolderDto(
+                    buf[i].GetId(),
+                    buf[i].GetFolderPath(),
+                    buf[i].GetLabel(),
+                    buf[i].GetDefaultTag(),
+                    buf[i].Enabled != 0,
+                    buf[i].ItemCount));
+            }
+        }
+        if (rebuildWatchers) RebuildFolderWatchers();
+    }
+
+    public unsafe string? AddWatchFolder(string folderPath, string label = "", string defaultTag = "Motion")
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(folderPath)) return null;
+        Span<byte> outId = stackalloc byte[64];
+        fixed (byte* p = outId)
+        {
+            if (PrezentNative.AddWatchFolder(_core, folderPath, label ?? "", string.IsNullOrWhiteSpace(defaultTag) ? "Motion" : defaultTag, p, (nuint)outId.Length) == PrezentStatus.Ok)
+            {
+                var id = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                ScanWatchFolders();
+                RebuildFolderWatchers();
+                return id;
+            }
+        }
+        return null;
+    }
+
+    public bool RemoveWatchFolder(string folderId)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(folderId)) return false;
+        if (PrezentNative.RemoveWatchFolder(_core, folderId) != PrezentStatus.Ok) return false;
+        RefreshWatchFolders(rebuildWatchers: true);
+        RefreshMediaAssets();
+        return true;
+    }
+
+    public int ScanWatchFolders()
+    {
+        if (_core == 0) return 0;
+        if (PrezentNative.ScanWatchFolders(_core, out int total) == PrezentStatus.Ok)
+        {
+            RefreshWatchFolders();
+            RefreshMediaAssets();
+            return total;
+        }
+        return 0;
+    }
+
+    public unsafe void RefreshMediaAssets(string tagFilter = "", string query = "")
+    {
+        if (_core == 0) return;
+        MediaAssets.Clear();
+        var buf = new PrezentMediaAssetInfo[256];
+        fixed (PrezentMediaAssetInfo* ap = buf)
+        {
+            int n = PrezentNative.ListMediaAssets(_core, tagFilter ?? "", query ?? "", ap, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                MediaAssets.Add(new MediaAssetDto(
+                    buf[i].GetId(),
+                    buf[i].GetFilePath(),
+                    buf[i].GetFolderId(),
+                    buf[i].GetTitle(),
+                    buf[i].GetMediaKind(),
+                    buf[i].GetTag(),
+                    buf[i].FileSizeBytes,
+                    buf[i].MtimeSec));
+            }
+        }
+    }
+
+    public bool SetMediaAssetTag(string assetId, string tag)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(assetId)) return false;
+        if (PrezentNative.SetMediaAssetTag(_core, assetId, tag ?? "Motion") != PrezentStatus.Ok) return false;
+        RefreshMediaAssets();
+        return true;
+    }
+
+    private void StopFolderWatchers()
+    {
+        foreach (var w in _folderWatchers)
+        {
+            try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
+        }
+        _folderWatchers.Clear();
+    }
+
+    private void RebuildFolderWatchers()
+    {
+        StopFolderWatchers();
+        foreach (var f in WatchFolders)
+        {
+            if (!f.Enabled || !Directory.Exists(f.FolderPath)) continue;
+            try
+            {
+                var w = new FileSystemWatcher(f.FolderPath)
+                {
+                    IncludeSubdirectories = true,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    EnableRaisingEvents = true
+                };
+                w.Created += (_, _) => { try { PrezentNative.ScanWatchFolders(_core, out _); } catch { } };
+                w.Deleted += (_, _) => { try { PrezentNative.ScanWatchFolders(_core, out _); } catch { } };
+                w.Renamed += (_, _) => { try { PrezentNative.ScanWatchFolders(_core, out _); } catch { } };
+                _folderWatchers.Add(w);
+            }
+            catch { }
+        }
+    }
+
+    public unsafe void RefreshUndoRedoState()
+    {
+        if (_core == 0) return;
+        CanUndo = PrezentNative.CanUndo(_core);
+        CanRedo = PrezentNative.CanRedo(_core);
+        Span<byte> uBuf = stackalloc byte[128];
+        Span<byte> rBuf = stackalloc byte[128];
+        fixed (byte* up = uBuf)
+        fixed (byte* rp = rBuf)
+        {
+            UndoLabel = CanUndo && PrezentNative.GetUndoLabel(_core, up, (nuint)uBuf.Length) == PrezentStatus.Ok
+                ? Marshal.PtrToStringUTF8((nint)up) ?? ""
+                : "";
+            RedoLabel = CanRedo && PrezentNative.GetRedoLabel(_core, rp, (nuint)rBuf.Length) == PrezentStatus.Ok
+                ? Marshal.PtrToStringUTF8((nint)rp) ?? ""
+                : "";
+        }
+    }
+
+    public unsafe string? PerformUndo()
+    {
+        if (_core == 0 || !CanUndo) return null;
+        Span<byte> buf = stackalloc byte[128];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.Undo(_core, p, (nuint)buf.Length) == PrezentStatus.Ok)
+            {
+                var lbl = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                RefreshSchedule();
+                RefreshThemesAndFonts();
+                if (!string.IsNullOrEmpty(SelectedItemId)) ReloadSlides(SelectedItemId, SelectedSlides);
+                if (!string.IsNullOrEmpty(LiveItemId)) ReloadSlides(LiveItemId, LiveSlides);
+                SyncSnapshot();
+                PresentGpuFrame();
+                return lbl;
+            }
+        }
+        return null;
+    }
+
+    public unsafe string? PerformRedo()
+    {
+        if (_core == 0 || !CanRedo) return null;
+        Span<byte> buf = stackalloc byte[128];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.Redo(_core, p, (nuint)buf.Length) == PrezentStatus.Ok)
+            {
+                var lbl = Marshal.PtrToStringUTF8((nint)p) ?? "";
+                RefreshSchedule();
+                RefreshThemesAndFonts();
+                if (!string.IsNullOrEmpty(SelectedItemId)) ReloadSlides(SelectedItemId, SelectedSlides);
+                if (!string.IsNullOrEmpty(LiveItemId)) ReloadSlides(LiveItemId, LiveSlides);
+                SyncSnapshot();
+                PresentGpuFrame();
+                return lbl;
+            }
+        }
+        return null;
+    }
+
+    public void RefreshStageLayout()
+    {
+        if (_core == 0) return;
+        if (PrezentNative.GetActiveStageLayout(_core, out var cfg) != PrezentStatus.Ok) return;
+        var dto = new StageLayoutConfigDto
+        {
+            Id = cfg.GetId(),
+            Name = cfg.GetName(),
+            IsActive = cfg.IsActive != 0
+        };
+        int count = Math.Clamp(cfg.WidgetCount, 0, 8);
+        for (int i = 0; i < count; ++i)
+        {
+            var w = cfg.GetWidget(i);
+            dto.Widgets.Add(new StageWidgetRectDto
+            {
+                WidgetId = w.GetWidgetId(),
+                Visible = w.Visible != 0,
+                X = w.X,
+                Y = w.Y,
+                W = w.W,
+                H = w.H,
+                FontScale = w.FontScale > 0.1f ? w.FontScale : 1.0f,
+                ColorHex = string.IsNullOrWhiteSpace(w.GetColor()) ? "#F8FAFC" : w.GetColor()
+            });
+        }
+        StageLayout = dto;
+    }
+
+    public bool SaveStageLayout(StageLayoutConfigDto dto)
+    {
+        if (_core == 0 || dto is null) return false;
+        var cfg = new PrezentStageLayoutConfig
+        {
+            IsActive = 1,
+            WidgetCount = Math.Min(8, dto.Widgets.Count)
+        };
+        cfg.SetId(string.IsNullOrWhiteSpace(dto.Id) ? "stage_default" : dto.Id);
+        cfg.SetName(string.IsNullOrWhiteSpace(dto.Name) ? "Custom Stage Layout" : dto.Name);
+        for (int i = 0; i < cfg.WidgetCount; ++i)
+        {
+            var m = dto.Widgets[i];
+            var w = new PrezentStageWidgetRect
+            {
+                Visible = m.Visible ? (byte)1 : (byte)0,
+                X = Math.Clamp(m.X, 0f, 0.95f),
+                Y = Math.Clamp(m.Y, 0f, 0.95f),
+                W = Math.Clamp(m.W, 0.05f, 1.0f),
+                H = Math.Clamp(m.H, 0.01f, 1.0f),
+                FontScale = Math.Clamp(m.FontScale, 0.5f, 2.5f)
+            };
+            w.SetWidgetId(m.WidgetId);
+            w.SetColor(string.IsNullOrWhiteSpace(m.ColorHex) ? "#F8FAFC" : m.ColorHex);
+            cfg.SetWidget(i, w);
+        }
+        if (PrezentNative.SaveStageLayout(_core, in cfg) != PrezentStatus.Ok) return false;
+        RefreshStageLayout();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool ResetStageLayoutToDefault()
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.ResetStageLayoutDefault(_core) != PrezentStatus.Ok) return false;
+        RefreshStageLayout();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool SetTransitionKind(PrezentTransitionKind kind)
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.SetTransitionKind(_core, kind) != PrezentStatus.Ok) return false;
+        TransitionKind = PrezentNative.GetTransitionKind(_core);
+        SyncSnapshot();
+        PresentGpuFrame();
+        return true;
+    }
+
+    public bool SetSlideTransition(string itemId, int masterSlideIndex, bool hasOverride, PrezentTransitionKind kind, uint durationMs)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(itemId)) return false;
+        if (PrezentNative.SetSlideTransition(_core, itemId, masterSlideIndex, hasOverride, kind, Math.Min(5000u, durationMs)) != PrezentStatus.Ok)
+            return false;
+        if (SelectedItemId == itemId) ReloadSlides(itemId, SelectedSlides);
+        if (LiveItemId == itemId) ReloadSlides(itemId, LiveSlides);
+        SyncSnapshot();
+        return true;
+    }
+
+    public void RefreshSyncConfig()
+    {
+        if (_core == 0) return;
+        if (PrezentNative.SyncGetConfig(_core, out var cfg) == PrezentStatus.Ok)
+        {
+            SyncConfig = new SyncConfigDto(
+                (PrezentSyncRole)cfg.Role,
+                cfg.MirrorLiveCues != 0,
+                cfg.SyncLibraryDeltas != 0,
+                cfg.GetLeaderUrl(),
+                cfg.GetAccessToken(),
+                cfg.GetLastStatus());
+        }
+    }
+
+    public bool SaveSyncConfig(SyncConfigDto dto)
+    {
+        if (_core == 0) return false;
+        var cfg = new PrezentSyncConfig
+        {
+            Role = (int)dto.Role,
+            MirrorLiveCues = dto.MirrorLiveCues ? (byte)1 : (byte)0,
+            SyncLibraryDeltas = dto.SyncLibraryDeltas ? (byte)1 : (byte)0
+        };
+        cfg.SetLeaderUrl(dto.LeaderUrl?.Trim() ?? "");
+        cfg.SetAccessToken(dto.AccessToken?.Trim() ?? "");
+        cfg.SetLastStatus(dto.LastStatus ?? "Configured");
+        if (PrezentNative.SyncSetConfig(_core, in cfg) != PrezentStatus.Ok) return false;
+        RefreshSyncConfig();
+        return true;
+    }
+
+    public unsafe string ExportLeaderSyncStateJson()
+    {
+        if (_core == 0) return "{}";
+        var buf = new byte[16384];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.SyncExportLeaderStateJson(_core, p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? "{}";
+        }
+        return "{}";
+    }
+
+    public unsafe bool ApplyLeaderSyncStateJson(string json)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(json)) return false;
+        var bytes = Encoding.UTF8.GetBytes(json);
+        fixed (byte* p = bytes)
+        {
+            if (PrezentNative.SyncApplyLeaderStateJson(_core, p, (nuint)bytes.Length) == PrezentStatus.Ok)
+            {
+                SyncSnapshot();
+                PresentGpuFrame();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public unsafe string ExportSyncDeltaJson(string sinceIso = "")
+    {
+        if (_core == 0) return "{}";
+        var buf = new byte[2 * 1024 * 1024];
+        fixed (byte* p = buf)
+        {
+            if (PrezentNative.SyncExportDeltaJson(_core, sinceIso ?? "", p, (nuint)buf.Length) == PrezentStatus.Ok)
+                return Marshal.PtrToStringUTF8((nint)p) ?? "{}";
+        }
+        return "{}";
+    }
+
+    public unsafe SyncDeltaResultDto ImportSyncDeltaJson(string json)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(json))
+            return new SyncDeltaResultDto(false, 0, 0, "Empty sync payload.");
+        var bytes = Encoding.UTF8.GetBytes(json);
+        fixed (byte* p = bytes)
+        {
+            if (PrezentNative.SyncImportDeltaJson(_core, p, (nuint)bytes.Length, out var res) == PrezentStatus.Ok)
+            {
+                if (res.Ok != 0)
+                {
+                    SearchLibrary("");
+                    RefreshSchedule();
+                    SyncSnapshot();
+                }
+                return new SyncDeltaResultDto(res.Ok != 0, res.ItemsMerged, res.ScheduleItemsSynced, res.GetMessage());
+            }
+        }
+        return new SyncDeltaResultDto(false, 0, 0, "Failed to import sync delta.");
+    }
+
+    public async Task<bool> PollLeaderStateOnceAsync()
+    {
+        var cfg = SyncConfig;
+        if (_core == 0 || cfg.Role != PrezentSyncRole.Follower || !cfg.MirrorLiveCues || string.IsNullOrWhiteSpace(cfg.LeaderUrl))
+            return false;
+        try
+        {
+            var baseUrl = cfg.LeaderUrl.Trim().TrimEnd('/');
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/v1/sync/state");
+            if (!string.IsNullOrWhiteSpace(cfg.AccessToken))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.AccessToken.Trim());
+            using var resp = await SharedHttp.SendAsync(req);
+            if (!resp.IsSuccessStatusCode) return false;
+            var json = await resp.Content.ReadAsStringAsync();
+            return ApplyLeaderSyncStateJson(json);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<SyncDeltaResultDto> SyncLibraryDeltaFromLeaderNowAsync()
+    {
+        var cfg = SyncConfig;
+        if (_core == 0 || cfg.Role != PrezentSyncRole.Follower || string.IsNullOrWhiteSpace(cfg.LeaderUrl))
+            return new SyncDeltaResultDto(false, 0, 0, "Configure Follower Leader URL first.");
+        try
+        {
+            var baseUrl = cfg.LeaderUrl.Trim().TrimEnd('/');
+            var q = string.IsNullOrEmpty(_lastSyncDeltaIso) ? "" : $"?since={Uri.EscapeDataString(_lastSyncDeltaIso)}";
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/v1/sync/delta{q}");
+            if (!string.IsNullOrWhiteSpace(cfg.AccessToken))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.AccessToken.Trim());
+            using var resp = await SharedHttp.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+                return new SyncDeltaResultDto(false, 0, 0, $"Leader returned HTTP {(int)resp.StatusCode}.");
+            var json = await resp.Content.ReadAsStringAsync();
+            var outcome = ImportSyncDeltaJson(json);
+            if (outcome.Ok) _lastSyncDeltaIso = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss");
+            SyncConfig = SyncConfig with { LastStatus = outcome.Message };
+            return outcome;
+        }
+        catch (Exception ex)
+        {
+            var msg = $"Sync error: {ex.Message}";
+            SyncConfig = SyncConfig with { LastStatus = msg };
+            return new SyncDeltaResultDto(false, 0, 0, msg);
+        }
+    }
+
+    public void RefreshBoothLockStatus()
+    {
+        if (_core == 0) return;
+        if (PrezentNative.GetBoothLockStatus(_core, out byte locked, out byte hasPin) == PrezentStatus.Ok)
+        {
+            IsBoothLocked = locked != 0;
+            BoothLockHasPin = hasPin != 0;
+        }
+    }
+
+    public bool LockBooth(string optionalPin = "")
+    {
+        if (_core == 0) return false;
+        if (PrezentNative.SetBoothLock(_core, true, optionalPin ?? "") != PrezentStatus.Ok) return false;
+        RefreshBoothLockStatus();
+        return true;
+    }
+
+    public bool UnlockBooth(string pin = "")
+    {
+        if (_core == 0) return false;
+        var rc = PrezentNative.UnlockBooth(_core, pin ?? "");
+        RefreshBoothLockStatus();
+        return rc == PrezentStatus.Ok;
+    }
+
+    public unsafe void ResetAllTimers()
+    {
+        if (_core == 0) return;
+        var buf = new PrezentTimerSummary[32];
+        fixed (PrezentTimerSummary* p = buf)
+        {
+            int n = PrezentNative.ListTimers(_core, p, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                var id = buf[i].GetId();
+                if (!string.IsNullOrEmpty(id))
+                    PrezentNative.TimerControl(_core, id, PrezentTimerState.Stopped);
+            }
+        }
+        SyncSnapshot();
+    }
+
+    public unsafe IReadOnlyList<PreflightCheckDto> RunPreflightCheck(IReadOnlyList<DisplayDto>? attachedDisplays = null)
+    {
+        PreflightChecks.Clear();
+        if (_core != 0)
+        {
+            var buf = new PrezentPreflightCheckItem[32];
+            fixed (PrezentPreflightCheckItem* p = buf)
+            {
+                int n = PrezentNative.RunPreflightCheck(_core, p, buf.Length);
+                for (int i = 0; i < n; ++i)
+                {
+                    PreflightChecks.Add(new PreflightCheckDto(
+                        buf[i].GetId(),
+                        buf[i].GetCategory(),
+                        buf[i].GetTitle(),
+                        buf[i].GetDetail(),
+                        buf[i].Status,
+                        buf[i].GetActionHint()));
+                }
+            }
+        }
+        if (attachedDisplays is not null)
+        {
+            int extCount = attachedDisplays.Count(d => !d.IsPrimary);
+            PreflightChecks.Add(new PreflightCheckDto(
+                "os_displays",
+                "Displays",
+                "External Projector / Stage Displays",
+                extCount == 0
+                    ? "Only primary display detected. Connect an HDMI/DisplayPort projector or open Configure Screens."
+                    : $"{extCount} external display{(extCount == 1 ? "" : "s")} detected and ready.",
+                extCount == 0 ? PrezentPreflightStatus.Warn : PrezentPreflightStatus.Pass,
+                "open_screens"));
+        }
+        PreflightChecks.Add(new PreflightCheckDto(
+            "os_keep_awake",
+            "Power",
+            "Display & System Sleep Protection",
+            IsSleepAssertionActive
+                ? "Active — Windows display dimming and idle sleep are blocked while Prezent is open."
+                : "Sleep protection is turned off. Enable it to prevent projector sleep during the sermon.",
+            IsSleepAssertionActive ? PrezentPreflightStatus.Pass : PrezentPreflightStatus.Warn,
+            "enable_keep_awake"));
+        return PreflightChecks;
     }
 
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
@@ -2470,6 +4721,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        StopFolderWatchers();
         if (OperatingSystem.IsWindows())
         {
             SetThreadExecutionState(EsContinuous);

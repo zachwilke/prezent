@@ -3,6 +3,7 @@
 #include "importers/common/rtf_parser.hpp"
 #include "importers/common/utf8_sanitize.hpp"
 #include "importers/propresenter/propresenter_importer.hpp"
+#include "music/chord_transposer.hpp"
 #include "scripture/reference_parser.hpp"
 #include "show/show_engine.hpp"
 
@@ -603,7 +604,13 @@ PrezentStatus prezent_dispatch_http_request(
     // In-process caller (the operator app itself / tests): trusted, no LAN access token needed.
     prezent::network::HttpRequest request;
     request.method = method;
-    request.path = path;
+    const std::string_view full_path(path);
+    if (const size_t q = full_path.find('?'); q != std::string_view::npos) {
+        request.path = full_path.substr(0, q);
+        request.query = full_path.substr(q + 1);
+    } else {
+        request.path = full_path;
+    }
     request.trusted_local = true;
     auto res = engine->impl->dispatch_http_request(request);
     if (out_http_status) *out_http_status = res.status_code;
@@ -673,6 +680,14 @@ PrezentStatus prezent_render_styled_overlay_bitmap(
     terminate(snap.active_message_text);
     terminate(snap.preview_item_id);
     terminate(snap.preview_slide_text);
+    terminate(snap.theme_id);
+    terminate(snap.theme_font_family);
+    terminate(snap.theme_text_color);
+    terminate(snap.theme_outline_color);
+    terminate(snap.theme_shadow_color);
+    terminate(snap.theme_scrim_color);
+    terminate(snap.theme_background_color);
+    terminate(snap.copyright_overlay_text);
     auto bmp = engine->impl->render_styled_overlay_bitmap(snap, width, height);
     if (bmp.rgba.size() != required) return PREZENT_ERR_IO;
     std::memcpy(out_rgba, bmp.rgba.data(), required);
@@ -1414,6 +1429,8 @@ PrezentStatus prezent_atem_get_config(const PrezentEngine* engine, PrezentAtemCo
     out_config->commands_sent = cfg.commands_sent;
     write_cstr(out_config->ip_address, sizeof(out_config->ip_address), cfg.ip_address);
     write_cstr(out_config->last_status, sizeof(out_config->last_status), cfg.last_status);
+    out_config->connected = cfg.connected ? 1 : 0;
+    out_config->session_id = cfg.session_id;
     return PREZENT_OK;
 } catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
 
@@ -1620,5 +1637,899 @@ PrezentStatus prezent_clear_schedule(PrezentEngine* engine) try {
     if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
     return engine->impl->clear_schedule();
 } catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+/* ---- ABI v13: Visual Theme Designer, Legal Copyright/CCLI Overlay, Song Arrangements & Inline Slide Edit ---- */
+
+int32_t prezent_list_theme_configs(
+    const PrezentEngine* engine,
+    PrezentThemeConfig* out_themes,
+    int32_t max_themes) try {
+    if (!engine || !engine->impl || !out_themes || max_themes <= 0) return 0;
+    const auto list = engine->impl->list_theme_configs();
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_themes);
+    for (int32_t i = 0; i < n; ++i) out_themes[i] = list[static_cast<size_t>(i)];
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_get_theme_config(
+    const PrezentEngine* engine,
+    const char* theme_id,
+    PrezentThemeConfig* out_theme) try {
+    if (!engine || !engine->impl || !theme_id || !out_theme) return PREZENT_ERR_INVALID_ARG;
+    auto cfg = engine->impl->get_theme_config(theme_id);
+    if (!cfg) return PREZENT_ERR_NOT_FOUND;
+    *out_theme = *cfg;
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_save_theme_config(
+    PrezentEngine* engine,
+    const PrezentThemeConfig* theme,
+    char* out_theme_id,
+    size_t out_id_cap) try {
+    if (!engine || !engine->impl || !theme) return PREZENT_ERR_INVALID_ARG;
+    PrezentThemeConfig bounded = *theme;
+    terminate(bounded.id);
+    terminate(bounded.name);
+    terminate(bounded.font_family);
+    terminate(bounded.text_color);
+    terminate(bounded.outline_color);
+    terminate(bounded.shadow_color);
+    terminate(bounded.scrim_color);
+    terminate(bounded.background_color);
+    terminate(bounded.background_media_path);
+    terminate(bounded.secondary_text_color);
+    const uint32_t failures = storage_failures();
+    auto id = engine->impl->save_theme_config(bounded);
+    if (!id) return import_status(failures, false, PREZENT_ERR_INVALID_ARG);
+    write_cstr(out_theme_id, out_id_cap, *id);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_delete_theme(PrezentEngine* engine, const char* theme_id) try {
+    if (!engine || !engine->impl || !theme_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->delete_theme(theme_id);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_apply_theme_to_item(
+    PrezentEngine* engine,
+    const char* item_id,
+    const char* theme_id) try {
+    if (!engine || !engine->impl || !item_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->apply_theme_to_item(item_id, theme_id ? theme_id : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_apply_theme_to_schedule(
+    PrezentEngine* engine,
+    const char* theme_id) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->apply_theme_to_schedule(theme_id ? theme_id : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_item_theme_id(
+    const PrezentEngine* engine,
+    const char* item_id,
+    char* out_theme_id,
+    size_t out_cap) try {
+    if (!engine || !engine->impl || !item_id || !out_theme_id || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_theme_id, out_cap, engine->impl->get_item_theme_id(item_id));
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_theme_preview_rgba(
+    PrezentEngine* engine,
+    const PrezentThemeConfig* theme,
+    const char* sample_text,
+    const char* copyright_text,
+    uint32_t width,
+    uint32_t height,
+    uint8_t* out_rgba,
+    size_t rgba_byte_cap) try {
+    size_t required = 0;
+    if (!engine || !engine->impl || !theme || !out_rgba ||
+        !rgba_byte_size_checked(width, height, kMaxApiBitmapDim, required)) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    if (rgba_byte_cap < required) return PREZENT_ERR_INVALID_ARG;
+    PrezentThemeConfig bounded = *theme;
+    terminate(bounded.id);
+    terminate(bounded.name);
+    terminate(bounded.font_family);
+    terminate(bounded.text_color);
+    terminate(bounded.outline_color);
+    terminate(bounded.shadow_color);
+    terminate(bounded.scrim_color);
+    terminate(bounded.background_color);
+    terminate(bounded.background_media_path);
+    terminate(bounded.secondary_text_color);
+    auto bmp = engine->impl->render_theme_preview_bitmap(
+        bounded,
+        sample_text ? sample_text : "",
+        copyright_text ? copyright_text : "",
+        width,
+        height);
+    if (bmp.rgba.size() != required) return PREZENT_ERR_IO;
+    std::memcpy(out_rgba, bmp.rgba.data(), required);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_list_available_fonts(
+    const PrezentEngine* engine,
+    char* out_fonts_newlines,
+    size_t out_cap) try {
+    if (!engine || !engine->impl || !out_fonts_newlines || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    const auto families = engine->impl->available_font_families();
+    std::string joined;
+    for (size_t i = 0; i < families.size(); ++i) {
+        if (i > 0) joined += "\n";
+        joined += families[i];
+    }
+    write_cstr(out_fonts_newlines, out_cap, joined);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_copyright_config(
+    const PrezentEngine* engine,
+    PrezentCopyrightConfig* out_config) try {
+    if (!engine || !engine->impl || !out_config) return PREZENT_ERR_INVALID_ARG;
+    *out_config = engine->impl->copyright_config();
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_set_copyright_config(
+    PrezentEngine* engine,
+    const PrezentCopyrightConfig* config) try {
+    if (!engine || !engine->impl || !config) return PREZENT_ERR_INVALID_ARG;
+    PrezentCopyrightConfig bounded = *config;
+    terminate(bounded.ccli_license_number);
+    return engine->impl->set_copyright_config(bounded);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_list_item_arrangements(
+    const PrezentEngine* engine,
+    const char* item_id,
+    PrezentArrangementInfo* out_arrangements,
+    int32_t max_arrangements) try {
+    if (!engine || !engine->impl || !item_id || !out_arrangements || max_arrangements <= 0) return 0;
+    const auto list = engine->impl->list_item_arrangements(item_id);
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_arrangements);
+    for (int32_t i = 0; i < n; ++i) out_arrangements[i] = list[static_cast<size_t>(i)];
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_save_item_arrangement(
+    PrezentEngine* engine,
+    const char* item_id,
+    const char* arrangement_id_or_empty,
+    const char* name,
+    const char* group_sequence_csv,
+    bool set_as_default,
+    char* out_arrangement_id,
+    size_t out_id_cap) try {
+    if (!engine || !engine->impl || !item_id || !name) return PREZENT_ERR_INVALID_ARG;
+    const uint32_t failures = storage_failures();
+    auto id = engine->impl->save_item_arrangement(
+        item_id,
+        arrangement_id_or_empty ? arrangement_id_or_empty : "",
+        name,
+        group_sequence_csv ? group_sequence_csv : "",
+        set_as_default);
+    if (!id) return import_status(failures, false, PREZENT_ERR_INVALID_ARG);
+    write_cstr(out_arrangement_id, out_id_cap, *id);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_delete_item_arrangement(
+    PrezentEngine* engine,
+    const char* arrangement_id) try {
+    if (!engine || !engine->impl || !arrangement_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->delete_item_arrangement(arrangement_id);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_set_active_item_arrangement(
+    PrezentEngine* engine,
+    const char* item_id,
+    const char* arrangement_id_or_empty) try {
+    if (!engine || !engine->impl || !item_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_active_item_arrangement(item_id, arrangement_id_or_empty ? arrangement_id_or_empty : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_active_item_arrangement(
+    const PrezentEngine* engine,
+    const char* item_id,
+    char* out_arrangement_id,
+    size_t out_cap) try {
+    if (!engine || !engine->impl || !item_id || !out_arrangement_id || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_arrangement_id, out_cap, engine->impl->get_active_item_arrangement(item_id));
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_list_effective_slides(
+    const PrezentEngine* engine,
+    const char* item_id,
+    PrezentEffectiveSlideInfo* out_slides,
+    int32_t max_slides) try {
+    if (!engine || !engine->impl || !item_id || !out_slides || max_slides <= 0) return 0;
+    const auto list = engine->impl->list_effective_slides(item_id);
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_slides);
+    for (int32_t i = 0; i < n; ++i) out_slides[i] = list[static_cast<size_t>(i)];
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_update_slide_details(
+    PrezentEngine* engine,
+    const char* item_id,
+    int32_t master_slide_index,
+    const char* plain_text,
+    const char* group_label,
+    const char* group_color,
+    const char* notes) try {
+    if (!engine || !engine->impl || !item_id || !plain_text) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->update_slide_details(
+        item_id,
+        master_slide_index,
+        plain_text,
+        group_label ? group_label : "",
+        group_color ? group_color : "",
+        notes ? notes : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_insert_slide(
+    PrezentEngine* engine,
+    const char* item_id,
+    int32_t insert_at_master_index,
+    const char* group_label,
+    const char* group_color,
+    const char* plain_text,
+    const char* notes) try {
+    if (!engine || !engine->impl || !item_id || !plain_text) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->insert_slide(
+        item_id,
+        insert_at_master_index,
+        group_label ? group_label : "",
+        group_color ? group_color : "",
+        plain_text,
+        notes ? notes : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_delete_slide(
+    PrezentEngine* engine,
+    const char* item_id,
+    int32_t master_slide_index) try {
+    if (!engine || !engine->impl || !item_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->delete_slide(item_id, master_slide_index);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+/* ---- ABI v14: Multi-Output Assignments, Native HDMI Stage Display, Foreground Media & Auto-Advance ---- */
+
+PrezentStatus prezent_set_active_media_ex(
+    PrezentEngine* engine,
+    const char* media_path,
+    bool is_foreground,
+    PrezentMediaEndAction end_action) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_active_media_ex(media_path ? media_path : "", is_foreground, end_action);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_set_screen_display_assignment(
+    PrezentEngine* engine,
+    const char* screen_id,
+    int32_t display_index) try {
+    if (!engine || !engine->impl || !screen_id || screen_id[0] == '\0') return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_screen_display_assignment(screen_id, display_index);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_screen_display_assignment(
+    const PrezentEngine* engine,
+    const char* screen_id,
+    int32_t* out_display_index) try {
+    if (!engine || !engine->impl || !screen_id || screen_id[0] == '\0' || !out_display_index) return PREZENT_ERR_INVALID_ARG;
+    *out_display_index = engine->impl->get_screen_display_assignment(screen_id);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_stage_display_bitmap(
+    PrezentEngine* engine,
+    uint32_t width,
+    uint32_t height,
+    uint8_t* out_rgba,
+    size_t rgba_byte_cap) try {
+    size_t needed = 0;
+    if (!engine || !engine->impl || !out_rgba || !rgba_byte_size_checked(width, height, kMaxApiBitmapDim, needed)) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    if (rgba_byte_cap < needed) return PREZENT_ERR_INVALID_ARG;
+    auto bmp = engine->impl->render_stage_display_bitmap(width, height);
+    if (bmp.rgba.size() != needed) return PREZENT_ERR_IO;
+    std::memcpy(out_rgba, bmp.rgba.data(), needed);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_set_slide_auto_advance(
+    PrezentEngine* engine,
+    const char* item_id,
+    int32_t master_slide_index,
+    int32_t seconds) try {
+    if (!engine || !engine->impl || !item_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_slide_auto_advance(item_id, master_slide_index, seconds);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_slide_auto_advance(
+    const PrezentEngine* engine,
+    const char* item_id,
+    int32_t master_slide_index,
+    int32_t* out_seconds) try {
+    if (!engine || !engine->impl || !item_id || !out_seconds) return PREZENT_ERR_INVALID_ARG;
+    *out_seconds = engine->impl->get_slide_auto_advance(item_id, master_slide_index);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_enqueue_media_command(
+    PrezentEngine* engine,
+    PrezentMediaCommandKind kind,
+    double value,
+    bool flag) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->enqueue_media_command(kind, value, flag);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_poll_media_command(
+    PrezentEngine* engine,
+    PrezentMediaCommand* out_command) try {
+    if (!engine || !engine->impl || !out_command) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->poll_media_command(*out_command) ? PREZENT_OK : PREZENT_ERR_NOT_FOUND;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_publish_media_telemetry(
+    PrezentEngine* engine,
+    const PrezentCoreMediaTelemetry* telemetry) try {
+    if (!engine || !engine->impl || !telemetry) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->publish_media_telemetry(*telemetry);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_media_telemetry(
+    const PrezentEngine* engine,
+    PrezentCoreMediaTelemetry* out_telemetry) try {
+    if (!engine || !engine->impl || !out_telemetry) return PREZENT_ERR_INVALID_ARG;
+    *out_telemetry = engine->impl->media_telemetry();
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+// ---- ABI v15 (Phase C / Tier 2) ----
+
+PrezentStatus prezent_render_screen_preview_rgba(
+    PrezentEngine* engine,
+    const char* screen_id,
+    bool is_preview_deck,
+    uint32_t width,
+    uint32_t height,
+    uint8_t* out_rgba,
+    size_t rgba_byte_cap) try {
+    size_t needed = 0;
+    if (!engine || !engine->impl || !out_rgba || !rgba_byte_size_checked(width, height, kMaxApiBitmapDim, needed)) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    if (rgba_byte_cap < needed) return PREZENT_ERR_INVALID_ARG;
+    auto bmp = engine->impl->render_screen_preview_rgba(screen_id ? screen_id : "screen_main", is_preview_deck, width, height);
+    if (bmp.rgba.size() != needed) return PREZENT_ERR_IO;
+    std::memcpy(out_rgba, bmp.rgba.data(), needed);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_atem_connect(PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->decklink_engine().connect_atem() ? PREZENT_OK : PREZENT_ERR_IO;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_atem_disconnect(PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->decklink_engine().disconnect_atem();
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_ndi_submit_audio_f32(
+    PrezentEngine* engine,
+    const float* interleaved_samples,
+    int32_t sample_rate,
+    int32_t channels,
+    int32_t frames_per_channel) try {
+    if (!engine || !engine->impl || !interleaved_samples) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->submit_ndi_audio_f32(interleaved_samples, sample_rate, channels, frames_per_channel);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_update_audio_bus(
+    PrezentEngine* engine,
+    const char* bus_id,
+    int32_t channel_start,
+    int32_t channel_count,
+    float gain_db,
+    bool muted) try {
+    if (!engine || !engine->impl || !bus_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->update_audio_bus(bus_id, channel_start, channel_count, gain_db, muted);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_set_audio_output_delay_ms(PrezentEngine* engine, int32_t delay_ms) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_audio_output_delay_ms(delay_ms);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_get_audio_output_delay_ms(const PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return 0;
+    return engine->impl->audio_output_delay_ms();
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_set_audio_ndi_embed(PrezentEngine* engine, bool enabled) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_audio_ndi_embed(enabled);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+bool prezent_get_audio_ndi_embed(const PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return false;
+    return engine->impl->audio_ndi_embed();
+} catch (...) { prezent_log_caught(__func__); return false; }
+
+PrezentStatus prezent_start_worship_pad(
+    PrezentEngine* engine,
+    const char* key_name,
+    float volume_0_to_1,
+    int32_t crossfade_ms,
+    const char* bus_id) try {
+    if (!engine || !engine->impl || !key_name) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->start_worship_pad(key_name, volume_0_to_1, crossfade_ms, bus_id ? bus_id : "bus_foh");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_stop_worship_pad(PrezentEngine* engine, int32_t fade_ms) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->stop_worship_pad(fade_ms);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_worship_pad_state(
+    const PrezentEngine* engine,
+    PrezentWorshipPadState* out_state) try {
+    if (!engine || !engine->impl || !out_state) return PREZENT_ERR_INVALID_ARG;
+    const auto st = engine->impl->worship_pad_status();
+    *out_state = PrezentWorshipPadState{};
+    out_state->active = st.active ? 1 : 0;
+    out_state->volume = st.volume;
+    out_state->crossfade_ms = st.crossfade_ms;
+    write_cstr(out_state->key_name, sizeof(out_state->key_name), st.key_name);
+    write_cstr(out_state->bus_id, sizeof(out_state->bus_id), st.bus_id);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_worship_pad_pcm(
+    PrezentEngine* engine,
+    float* out_interleaved_stereo,
+    int32_t frames,
+    int32_t sample_rate) try {
+    if (!engine || !engine->impl || !out_interleaved_stereo || frames <= 0) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->render_worship_pad_pcm(out_interleaved_stereo, frames, sample_rate);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_pco_generate_pkce(
+    char* out_verifier,
+    size_t verifier_cap,
+    char* out_challenge,
+    size_t challenge_cap,
+    char* out_state,
+    size_t state_cap) try {
+    if (!out_verifier || verifier_cap < 44 || !out_challenge || challenge_cap < 44 || !out_state || state_cap < 16) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    const auto pkce = prezent::ecosystem::generate_pco_pkce();
+    write_cstr(out_verifier, verifier_cap, pkce.code_verifier);
+    write_cstr(out_challenge, challenge_cap, pkce.code_challenge);
+    write_cstr(out_state, state_cap, pkce.state);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_pco_start_oauth_listener(
+    PrezentEngine* engine,
+    const char* expected_state,
+    uint16_t* out_bound_port) try {
+    if (!engine || !engine->impl || !expected_state || !out_bound_port) return PREZENT_ERR_INVALID_ARG;
+    uint16_t port = 0;
+    if (!engine->impl->start_pco_oauth_listener(expected_state, port)) return PREZENT_ERR_IO;
+    *out_bound_port = port;
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_pco_poll_oauth_code(
+    PrezentEngine* engine,
+    char* out_code,
+    size_t code_cap,
+    uint8_t* out_ready) try {
+    if (!engine || !engine->impl || !out_code || code_cap == 0 || !out_ready) return PREZENT_ERR_INVALID_ARG;
+    out_code[0] = '\0';
+    *out_ready = 0;
+    std::string code;
+    if (engine->impl->poll_pco_oauth_code(code)) {
+        write_cstr(out_code, code_cap, code);
+        *out_ready = 1;
+    }
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_pco_stop_oauth_listener(PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    engine->impl->stop_pco_oauth_listener();
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_pco_parse_service_types_json(
+    const char* json,
+    size_t json_len,
+    PrezentPcoServiceType* out_types,
+    int32_t max_types) try {
+    if (!json || json_len == 0 || !out_types || max_types <= 0) return 0;
+    const auto list = prezent::ecosystem::parse_pco_service_types_json(std::string_view(json, json_len));
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_types);
+    for (int32_t i = 0; i < n; ++i) {
+        out_types[i] = PrezentPcoServiceType{};
+        write_cstr(out_types[i].id, sizeof(out_types[i].id), list[static_cast<size_t>(i)].id);
+        write_cstr(out_types[i].name, sizeof(out_types[i].name), list[static_cast<size_t>(i)].name);
+    }
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+int32_t prezent_pco_parse_plans_json(
+    const char* service_type_id,
+    const char* json,
+    size_t json_len,
+    PrezentPcoPlanSummary* out_plans,
+    int32_t max_plans) try {
+    if (!json || json_len == 0 || !out_plans || max_plans <= 0) return 0;
+    const auto list = prezent::ecosystem::parse_pco_plans_json(
+        service_type_id ? service_type_id : "",
+        std::string_view(json, json_len));
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_plans);
+    for (int32_t i = 0; i < n; ++i) {
+        out_plans[i] = PrezentPcoPlanSummary{};
+        write_cstr(out_plans[i].id, sizeof(out_plans[i].id), list[static_cast<size_t>(i)].id);
+        write_cstr(out_plans[i].service_type_id, sizeof(out_plans[i].service_type_id), list[static_cast<size_t>(i)].service_type_id);
+        write_cstr(out_plans[i].title, sizeof(out_plans[i].title), list[static_cast<size_t>(i)].title);
+        write_cstr(out_plans[i].dates, sizeof(out_plans[i].dates), list[static_cast<size_t>(i)].dates);
+        write_cstr(out_plans[i].sort_date, sizeof(out_plans[i].sort_date), list[static_cast<size_t>(i)].sort_date);
+    }
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+int32_t prezent_list_service_intervals(
+    const PrezentEngine* engine,
+    PrezentServiceInterval* out_intervals,
+    int32_t max_intervals) try {
+    if (!engine || !engine->impl || !out_intervals || max_intervals <= 0) return 0;
+    const auto list = engine->impl->list_service_intervals();
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_intervals);
+    for (int32_t i = 0; i < n; ++i) {
+        out_intervals[i] = list[static_cast<size_t>(i)];
+    }
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_save_service_interval(
+    PrezentEngine* engine,
+    const PrezentServiceInterval* interval,
+    char* out_id,
+    size_t out_id_cap) try {
+    if (!engine || !engine->impl || !interval) return PREZENT_ERR_INVALID_ARG;
+    auto id = engine->impl->save_service_interval(*interval);
+    if (!id) return PREZENT_ERR_IO;
+    if (out_id && out_id_cap > 0) write_cstr(out_id, out_id_cap, *id);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_delete_service_interval(
+    PrezentEngine* engine,
+    const char* interval_id) try {
+    if (!engine || !engine->impl || !interval_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->delete_service_interval(interval_id);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+/* ---- ABI v16 (Phase D / Tier 3 & Tier 4) ---- */
+
+PrezentStatus prezent_update_slide_bilingual_and_chords(
+    PrezentEngine* engine,
+    const char* item_id,
+    int32_t master_slide_index,
+    const char* secondary_text,
+    const char* chords_text) try {
+    if (!engine || !engine->impl || !item_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->update_slide_bilingual_and_chords(
+        item_id, master_slide_index,
+        secondary_text ? secondary_text : "",
+        chords_text ? chords_text : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_transpose_chordpro(
+    const char* chordpro,
+    int32_t semitones,
+    bool nashville_mode,
+    const char* song_key_or_empty,
+    char* out_text,
+    size_t out_cap) try {
+    if (!chordpro || !out_text || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    const std::string res = prezent::music::transpose_chordpro(
+        chordpro, semitones, nashville_mode, song_key_or_empty ? song_key_or_empty : "");
+    write_cstr(out_text, out_cap, res);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_list_watch_folders(
+    const PrezentEngine* engine,
+    PrezentWatchFolderInfo* out_folders,
+    int32_t max_folders) try {
+    if (!engine || !engine->impl || !out_folders || max_folders <= 0) return 0;
+    const auto list = engine->impl->list_watch_folders();
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_folders);
+    for (int32_t i = 0; i < n; ++i) {
+        const auto& r = list[static_cast<size_t>(i)];
+        PrezentWatchFolderInfo info{};
+        write_cstr(info.id, sizeof(info.id), r.id);
+        write_cstr(info.folder_path, sizeof(info.folder_path), r.folder_path);
+        write_cstr(info.label, sizeof(info.label), r.label);
+        write_cstr(info.default_tag, sizeof(info.default_tag), r.default_tag);
+        info.enabled = r.enabled ? 1 : 0;
+        info.item_count = r.item_count;
+        out_folders[i] = info;
+    }
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_add_watch_folder(
+    PrezentEngine* engine,
+    const char* folder_path,
+    const char* label,
+    const char* default_tag,
+    char* out_id,
+    size_t out_id_cap) try {
+    if (!engine || !engine->impl || !folder_path || !*folder_path) return PREZENT_ERR_INVALID_ARG;
+    auto id = engine->impl->add_watch_folder(folder_path, label ? label : "", default_tag ? default_tag : "Motion");
+    if (!id) return PREZENT_ERR_DB;
+    if (out_id && out_id_cap > 0) write_cstr(out_id, out_id_cap, *id);
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_remove_watch_folder(
+    PrezentEngine* engine,
+    const char* folder_id) try {
+    if (!engine || !engine->impl || !folder_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->remove_watch_folder(folder_id);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_scan_watch_folders(
+    PrezentEngine* engine,
+    int32_t* out_total_assets) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->scan_watch_folders(out_total_assets);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_list_media_assets(
+    const PrezentEngine* engine,
+    const char* tag_filter_or_empty,
+    const char* query_or_empty,
+    PrezentMediaAssetInfo* out_assets,
+    int32_t max_assets) try {
+    if (!engine || !engine->impl || !out_assets || max_assets <= 0) return 0;
+    const auto list = engine->impl->list_media_assets(
+        tag_filter_or_empty ? tag_filter_or_empty : "",
+        query_or_empty ? query_or_empty : "",
+        max_assets);
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_assets);
+    for (int32_t i = 0; i < n; ++i) {
+        const auto& m = list[static_cast<size_t>(i)];
+        PrezentMediaAssetInfo info{};
+        write_cstr(info.id, sizeof(info.id), m.id);
+        write_cstr(info.file_path, sizeof(info.file_path), m.file_path);
+        write_cstr(info.folder_id, sizeof(info.folder_id), m.folder_id);
+        write_cstr(info.title, sizeof(info.title), m.title);
+        write_cstr(info.media_kind, sizeof(info.media_kind), m.media_kind);
+        write_cstr(info.tag, sizeof(info.tag), m.tag);
+        info.file_size_bytes = m.file_size_bytes;
+        info.mtime_sec = m.mtime_sec;
+        out_assets[i] = info;
+    }
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_set_media_asset_tag(
+    PrezentEngine* engine,
+    const char* asset_id,
+    const char* tag) try {
+    if (!engine || !engine->impl || !asset_id || !tag) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_media_asset_tag(asset_id, tag);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+bool prezent_can_undo(const PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return false;
+    return engine->impl->can_undo();
+} catch (...) { prezent_log_caught(__func__); return false; }
+
+bool prezent_can_redo(const PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return false;
+    return engine->impl->can_redo();
+} catch (...) { prezent_log_caught(__func__); return false; }
+
+PrezentStatus prezent_get_undo_label(
+    const PrezentEngine* engine,
+    char* out_label,
+    size_t label_cap) try {
+    if (!engine || !engine->impl || !out_label || label_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_label, label_cap, engine->impl->undo_label());
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_redo_label(
+    const PrezentEngine* engine,
+    char* out_label,
+    size_t label_cap) try {
+    if (!engine || !engine->impl || !out_label || label_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_label, label_cap, engine->impl->redo_label());
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_undo(
+    PrezentEngine* engine,
+    char* out_label,
+    size_t label_cap) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    std::string lbl;
+    const PrezentStatus rc = engine->impl->undo(&lbl);
+    if (rc == PREZENT_OK && out_label && label_cap > 0) write_cstr(out_label, label_cap, lbl);
+    return rc;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_redo(
+    PrezentEngine* engine,
+    char* out_label,
+    size_t label_cap) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    std::string lbl;
+    const PrezentStatus rc = engine->impl->redo(&lbl);
+    if (rc == PREZENT_OK && out_label && label_cap > 0) write_cstr(out_label, label_cap, lbl);
+    return rc;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_active_stage_layout(
+    const PrezentEngine* engine,
+    PrezentStageLayoutConfig* out_layout) try {
+    if (!engine || !engine->impl || !out_layout) return PREZENT_ERR_INVALID_ARG;
+    *out_layout = engine->impl->active_stage_layout();
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_save_stage_layout(
+    PrezentEngine* engine,
+    const PrezentStageLayoutConfig* layout) try {
+    if (!engine || !engine->impl || !layout) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->save_stage_layout(*layout);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_reset_stage_layout_default(PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->reset_stage_layout_default();
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_set_transition_kind(
+    PrezentEngine* engine,
+    PrezentTransitionKind kind) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_transition_kind(kind);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentTransitionKind prezent_get_transition_kind(const PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return PREZENT_TRANSITION_DISSOLVE;
+    return engine->impl->transition_kind();
+} catch (...) { prezent_log_caught(__func__); return PREZENT_TRANSITION_DISSOLVE; }
+
+PrezentStatus prezent_set_slide_transition(
+    PrezentEngine* engine,
+    const char* item_id,
+    int32_t master_slide_index,
+    bool has_override,
+    PrezentTransitionKind kind,
+    uint32_t duration_ms) try {
+    if (!engine || !engine->impl || !item_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_slide_transition(item_id, master_slide_index, has_override, kind, duration_ms);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_sync_get_config(
+    const PrezentEngine* engine,
+    PrezentSyncConfig* out_config) try {
+    if (!engine || !engine->impl || !out_config) return PREZENT_ERR_INVALID_ARG;
+    *out_config = engine->impl->sync_get_config();
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_sync_set_config(
+    PrezentEngine* engine,
+    const PrezentSyncConfig* config) try {
+    if (!engine || !engine->impl || !config) return PREZENT_ERR_INVALID_ARG;
+    PrezentSyncConfig clean = *config;
+    terminate(clean.leader_url);
+    terminate(clean.access_token);
+    terminate(clean.last_status);
+    return engine->impl->sync_set_config(clean);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_sync_export_leader_state_json(
+    const PrezentEngine* engine,
+    char* out_json,
+    size_t out_cap) try {
+    if (!engine || !engine->impl || !out_json || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_json, out_cap, engine->impl->sync_export_leader_state_json());
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_sync_apply_leader_state_json(
+    PrezentEngine* engine,
+    const char* json,
+    size_t json_len) try {
+    if (!engine || !engine->impl || !json || json_len == 0) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->sync_apply_leader_state_json(std::string_view(json, json_len));
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_sync_export_delta_json(
+    const PrezentEngine* engine,
+    const char* since_iso_or_empty,
+    char* out_json,
+    size_t out_cap) try {
+    if (!engine || !engine->impl || !out_json || out_cap == 0) return PREZENT_ERR_INVALID_ARG;
+    write_cstr(out_json, out_cap, engine->impl->sync_export_delta_json(since_iso_or_empty ? since_iso_or_empty : ""));
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_sync_import_delta_json(
+    PrezentEngine* engine,
+    const char* json,
+    size_t json_len,
+    PrezentSyncDeltaResult* out_result) try {
+    if (!engine || !engine->impl || !json || json_len == 0) return PREZENT_ERR_INVALID_ARG;
+    const auto res = engine->impl->sync_import_delta_json(std::string_view(json, json_len));
+    if (out_result) *out_result = res;
+    return res.ok ? PREZENT_OK : PREZENT_ERR_PARSE;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_set_booth_lock(
+    PrezentEngine* engine,
+    bool locked,
+    const char* optional_pin_or_empty) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_booth_lock(locked, optional_pin_or_empty ? optional_pin_or_empty : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_get_booth_lock_status(
+    const PrezentEngine* engine,
+    uint8_t* out_locked,
+    uint8_t* out_has_pin) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    bool locked = false, has_pin = false;
+    engine->impl->get_booth_lock_status(locked, has_pin);
+    if (out_locked) *out_locked = locked ? 1 : 0;
+    if (out_has_pin) *out_has_pin = has_pin ? 1 : 0;
+    return PREZENT_OK;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_unlock_booth(
+    PrezentEngine* engine,
+    const char* pin_or_empty) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->unlock_booth(pin_or_empty ? pin_or_empty : "");
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_run_preflight_check(
+    const PrezentEngine* engine,
+    PrezentPreflightCheckItem* out_checks,
+    int32_t max_checks) try {
+    if (!engine || !engine->impl || !out_checks || max_checks <= 0) return 0;
+    const auto list = engine->impl->run_preflight_check();
+    const int32_t n = std::min(static_cast<int32_t>(list.size()), max_checks);
+    for (int32_t i = 0; i < n; ++i) {
+        out_checks[i] = list[static_cast<size_t>(i)];
+    }
+    return n;
+} catch (...) { prezent_log_caught(__func__); return 0; }
 
 } // extern "C"

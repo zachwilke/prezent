@@ -152,6 +152,9 @@ internal sealed class DisplayArrangementStagePanel : UserControl
     private readonly Border _primaryConfirmBar;
     private readonly Border _pendingApplyBar;
     private readonly TextBlock _footerHintText;
+    private readonly StackPanel _multiOutputRowsHost;
+    private readonly ComboBox _ndiSourceCombo;
+    private bool _syncingMultiOutput;
 
     private List<PhysicalDisplayInfo> _displays = new();
     private readonly Dictionary<uint, Point2D> _draftOrigins = new();
@@ -413,12 +416,130 @@ internal sealed class DisplayArrangementStagePanel : UserControl
             TextWrapping = TextWrapping.Wrap
         };
 
+        // Tier 1.3: Simultaneous Multi-Output Routing Matrix (Physical HDMI + Native Stage HDMI + NDI Alpha)
+        var enableAllBtn = new Button
+        {
+            Content = "Enable All Assigned",
+            Padding = new Thickness(9, 4, 9, 4),
+            FontSize = 11,
+            CornerRadius = new CornerRadius(6),
+            Background = StudioBrushes.AccentCyan,
+            Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 11, 13, 18)),
+            FontWeight = FontWeights.SemiBold
+        };
+        enableAllBtn.Click += (_, _) =>
+        {
+            int n = _vm.OpenAllAssignedScreenOutputs();
+            if (n > 0) _showNotice($"Enabled {n} physical screen output{(n == 1 ? "" : "s")}");
+            RefreshDisplays(forceRedraw: true);
+        };
+
+        var closeAllBtn = new Button
+        {
+            Content = "Close All",
+            Padding = new Thickness(9, 4, 9, 4),
+            FontSize = 11,
+            CornerRadius = new CornerRadius(6)
+        };
+        closeAllBtn.Click += (_, _) =>
+        {
+            _vm.CloseAllScreenOutputs();
+            _showNotice("Closed all physical screen outputs");
+            RefreshDisplays(forceRedraw: true);
+        };
+
+        var matrixHeaderLeft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, VerticalAlignment = VerticalAlignment.Center };
+        matrixHeaderLeft.Children.Add(new FontIcon { Glyph = "\uE7F8", FontSize = 12, Foreground = StudioBrushes.AccentCyan });
+        matrixHeaderLeft.Children.Add(new TextBlock
+        {
+            Text = "Simultaneous Multi-Output Routing",
+            FontSize = 12,
+            FontWeight = FontWeights.Bold,
+            Foreground = StudioBrushes.TextPrimary
+        });
+
+        var matrixHeaderRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        matrixHeaderRight.Children.Add(enableAllBtn);
+        matrixHeaderRight.Children.Add(closeAllBtn);
+
+        var matrixHeader = new Grid();
+        matrixHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        matrixHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(matrixHeaderLeft, 0);
+        Grid.SetColumn(matrixHeaderRight, 1);
+        matrixHeader.Children.Add(matrixHeaderLeft);
+        matrixHeader.Children.Add(matrixHeaderRight);
+
+        _multiOutputRowsHost = new StackPanel { Spacing = 6 };
+
+        _ndiSourceCombo = new ComboBox { Width = 240 };
+        _ndiSourceCombo.Items.Add("Livestream Lower-Third (Alpha)");
+        _ndiSourceCombo.Items.Add("Main Sanctuary (Full Output)");
+        _ndiSourceCombo.Items.Add("Native Stage Display");
+        _ndiSourceCombo.Items.Add("Lobby Announcements");
+        _ndiSourceCombo.SelectionChanged += (_, _) =>
+        {
+            if (_syncingMultiOutput) return;
+            var screenId = _ndiSourceCombo.SelectedIndex switch
+            {
+                1 => "screen_main",
+                2 => "screen_stage",
+                3 => "screen_lobby",
+                _ => "screen_livestream"
+            };
+            if (_vm.SetNdiSourceScreen(screenId))
+            {
+                var defName = EngineViewModel.LogicalOutputDefinitions.FirstOrDefault(x => x.Id == screenId)?.Name ?? screenId;
+                _showNotice($"NDI / DeckLink broadcast source set to {defName}");
+            }
+        };
+
+        var ndiLeft = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        ndiLeft.Children.Add(new TextBlock
+        {
+            Text = "Simultaneous Broadcast Feed (NDI / DeckLink)",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = StudioBrushes.TextPrimary
+        });
+        ndiLeft.Children.Add(new TextBlock
+        {
+            Text = "Streams transparently alongside all open physical HDMI / DisplayPort outputs",
+            FontSize = 10.5,
+            Foreground = StudioBrushes.TextSecondary
+        });
+
+        var ndiRow = new Grid { ColumnSpacing = 10 };
+        ndiRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        ndiRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(ndiLeft, 0);
+        Grid.SetColumn(_ndiSourceCombo, 1);
+        ndiRow.Children.Add(ndiLeft);
+        ndiRow.Children.Add(_ndiSourceCombo);
+
+        var ndiCard = new Border
+        {
+            Background = StudioBrushes.Canvas,
+            BorderBrush = StudioBrushes.Border,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(10, 7, 10, 7),
+            Child = ndiRow
+        };
+
+        var matrixContainer = new StackPanel { Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+        matrixContainer.Children.Add(new Border { Height = 1, Background = StudioBrushes.Border, Opacity = 0.7 });
+        matrixContainer.Children.Add(matrixHeader);
+        matrixContainer.Children.Add(_multiOutputRowsHost);
+        matrixContainer.Children.Add(ndiCard);
+
         var root = new StackPanel { Spacing = 10 };
         root.Children.Add(headerGrid);
         root.Children.Add(stageBorder);
         root.Children.Add(_primaryConfirmBar);
         root.Children.Add(_pendingApplyBar);
         root.Children.Add(_footerHintText);
+        root.Children.Add(matrixContainer);
         Content = new Border
         {
             Background = StudioBrushes.Elevated,
@@ -482,6 +603,9 @@ internal sealed class DisplayArrangementStagePanel : UserControl
         string sig = string.Join("|", enumerated.Select(d => $"{d.Id}:{d.FriendlyName}:{d.Bounds.Left},{d.Bounds.Top},{d.Width}x{d.Height}@{d.RefreshRateHz}:{d.IsPrimary}"))
             + $"#choice={choice?.Name}:{choice?.Width}x{choice?.Height}:{choice?.IsPrimary}"
             + $"#live={_vm.IsAudienceOutputOpen}:{_vm.AudienceOutputDisplayConnected}:{_vm.AudienceOutputDisplayId}"
+            + $"#outs={string.Join(",", _vm.ActiveScreenOutputs.Select(o => $"{o.ScreenId}:{o.DisplayId}:{o.IsOpen}:{o.DisplayConnected}"))}"
+            + $"#assign={string.Join(",", _vm.ScreenDisplayAssignments.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}"))}"
+            + $"#ndi={_vm.NdiSourceScreenId}"
             + $"#id={_identifyManager.IsIdentifying}";
 
         if (!forceRedraw && sig == _lastSignature) return;
@@ -493,8 +617,153 @@ internal sealed class DisplayArrangementStagePanel : UserControl
             _draftOrigins.Remove(stale);
 
         UpdateHeaderControls();
+        UpdateMultiOutputMatrix();
         UpdatePendingApplyVisibility();
         RedrawStage(rebuildBackdrop: false);
+    }
+
+    private void UpdateMultiOutputMatrix()
+    {
+        _syncingMultiOutput = true;
+        try
+        {
+            _ndiSourceCombo.SelectedIndex = _vm.NdiSourceScreenId switch
+            {
+                "screen_main" => 1,
+                "screen_stage" => 2,
+                "screen_lobby" => 3,
+                _ => 0
+            };
+
+            _multiOutputRowsHost.Children.Clear();
+            foreach (var def in EngineViewModel.LogicalOutputDefinitions)
+            {
+                var defId = def.Id;
+                var activeOut = _vm.ActiveScreenOutputs.FirstOrDefault(o => o.ScreenId == defId && o.IsOpen);
+                bool isLive = activeOut is not null && activeOut.DisplayConnected;
+                bool isParked = activeOut is not null && !activeOut.DisplayConnected;
+                int assignedIdx = _vm.GetScreenDisplayAssignment(defId);
+
+                var glyph = def.Role switch
+                {
+                    "stage" => "\uE7F4",
+                    "livestream" => "\uE701",
+                    "lobby" => "\uE789",
+                    _ => "\uE7F8"
+                };
+
+                var icon = new FontIcon
+                {
+                    Glyph = glyph,
+                    FontSize = 13,
+                    Foreground = isLive ? StudioBrushes.TallyPreview : StudioBrushes.AccentCyan,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+
+                var labelStack = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+                labelStack.Children.Add(new TextBlock
+                {
+                    Text = def.Name,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioBrushes.TextPrimary
+                });
+                labelStack.Children.Add(new TextBlock
+                {
+                    Text = isLive && !string.IsNullOrEmpty(activeOut!.DisplayName)
+                        ? $"Live on {activeOut.DisplayName} ({activeOut.Width}×{activeOut.Height})"
+                        : (isParked ? "Display disconnected — parked" : def.Subtitle),
+                    FontSize = 10,
+                    Foreground = isLive ? StudioBrushes.TallyPreview : (isParked ? StudioBrushes.Amber : StudioBrushes.TextSecondary),
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+
+                // Display assignment picker: [-1 Auto External, -2 Unassigned, 0..N-1 Connected Displays]
+                var combo = new ComboBox { Width = 215, VerticalAlignment = VerticalAlignment.Center };
+                var indexValues = new List<int>();
+                combo.Items.Add("Auto External");
+                indexValues.Add(-1);
+                combo.Items.Add("Unassigned (Off)");
+                indexValues.Add(-2);
+                for (int i = 0; i < _displays.Count; ++i)
+                {
+                    var d = _displays[i];
+                    combo.Items.Add($"{i + 1}: {d.FriendlyName} ({d.Width}×{d.Height}){(d.IsPrimary ? " · Console" : "")}");
+                    indexValues.Add(i);
+                }
+
+                int selIdx = indexValues.IndexOf(assignedIdx);
+                combo.SelectedIndex = selIdx >= 0 ? selIdx : 0;
+                combo.SelectionChanged += (_, _) =>
+                {
+                    if (_syncingMultiOutput) return;
+                    int pos = combo.SelectedIndex;
+                    if (pos >= 0 && pos < indexValues.Count)
+                    {
+                        int chosenDisplayIdx = indexValues[pos];
+                        _vm.AssignScreenToDisplay(defId, chosenDisplayIdx, reopenIfLive: true);
+                        RefreshDisplays(forceRedraw: true);
+                    }
+                };
+
+                var toggleDot = new Ellipse
+                {
+                    Width = 6.5,
+                    Height = 6.5,
+                    Fill = isLive ? StudioBrushes.TallyPreview : (isParked ? StudioBrushes.Amber : StudioBrushes.TextSecondary)
+                };
+                var toggleContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+                toggleContent.Children.Add(toggleDot);
+                toggleContent.Children.Add(new TextBlock
+                {
+                    Text = isLive ? "Live" : (isParked ? "Parked" : "Off"),
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold
+                });
+
+                var toggleBtn = new Button
+                {
+                    Content = toggleContent,
+                    Width = 74,
+                    Padding = new Thickness(8, 4, 8, 4),
+                    CornerRadius = new CornerRadius(6),
+                    BorderBrush = isLive ? StudioBrushes.TallyPreview : StudioBrushes.Border
+                };
+                toggleBtn.Click += (_, _) =>
+                {
+                    _vm.ToggleScreenOutput(defId);
+                    RefreshDisplays(forceRedraw: true);
+                };
+
+                var row = new Grid { ColumnSpacing = 10 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                Grid.SetColumn(icon, 0);
+                Grid.SetColumn(labelStack, 1);
+                Grid.SetColumn(combo, 2);
+                Grid.SetColumn(toggleBtn, 3);
+                row.Children.Add(icon);
+                row.Children.Add(labelStack);
+                row.Children.Add(combo);
+                row.Children.Add(toggleBtn);
+
+                _multiOutputRowsHost.Children.Add(new Border
+                {
+                    Background = StudioBrushes.Canvas,
+                    BorderBrush = isLive ? StudioBrushes.TallyPreview : StudioBrushes.Border,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(10, 6, 10, 6),
+                    Child = row
+                });
+            }
+        }
+        finally
+        {
+            _syncingMultiOutput = false;
+        }
     }
 
     private void UpdateHeaderControls()
@@ -642,13 +911,40 @@ internal sealed class DisplayArrangementStagePanel : UserControl
         double h = Math.Max(54, height);
         bool compact = w < 136 || h < 86;
 
-        bool isLiveHere = _vm.IsAudienceOutputOpen && _vm.AudienceOutputDisplayConnected && _vm.AudienceOutputDisplayId == d.Id && d.Id != 0;
+        var activeOnTile = _vm.ActiveScreenOutputs
+            .Where(o => o.IsOpen && o.DisplayConnected && o.DisplayId == d.Id && d.Id != 0)
+            .ToList();
+        bool isLiveHere = activeOnTile.Count > 0 || (_vm.IsAudienceOutputOpen && _vm.AudienceOutputDisplayConnected && _vm.AudienceOutputDisplayId == d.Id && d.Id != 0);
         bool isTargeted = d.Id != 0 && d.Id == targetId;
         bool isDragging = _draggingDisplayId == d.Id;
 
         global::Windows.UI.Color roleColor;
         string roleText;
-        if (isLiveHere)
+        if (activeOnTile.Count > 0)
+        {
+            var primary = activeOnTile[0];
+            if (primary.Role == "stage" || primary.ScreenId == "screen_stage")
+            {
+                roleColor = ColorHelper.FromArgb(255, 245, 158, 11);
+                roleText = activeOnTile.Count > 1 ? $"STAGE +{activeOnTile.Count - 1}" : "STAGE HDMI";
+            }
+            else if (primary.ScreenId == "screen_livestream")
+            {
+                roleColor = StudioBrushes.AccentCyanColor;
+                roleText = "STREAM LIVE";
+            }
+            else if (primary.ScreenId == "screen_lobby")
+            {
+                roleColor = ColorHelper.FromArgb(255, 168, 85, 247);
+                roleText = "LOBBY LIVE";
+            }
+            else
+            {
+                roleColor = StudioBrushes.TallyPreviewColor;
+                roleText = activeOnTile.Count > 1 ? $"SANCTUARY +{activeOnTile.Count - 1}" : "SANCTUARY LIVE";
+            }
+        }
+        else if (isLiveHere)
         {
             roleColor = StudioBrushes.TallyPreviewColor;
             roleText = "LIVE";

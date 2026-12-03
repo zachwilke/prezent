@@ -272,6 +272,8 @@ public struct DisplayArrangementStageView: View {
             .frame(height: 214)
 
             footerBar
+
+            multiOutputRoutingMatrix
         }
         .padding(14)
         .background(palette.surfaceElevated.swiftUIColor)
@@ -408,32 +410,49 @@ public struct DisplayArrangementStageView: View {
 
     @ViewBuilder
     private func physicalDisplayTile(display: EngineStore.AttachedDisplay, size: CGSize, isDragging: Bool) -> some View {
-        let isLiveHere = store.audienceOutputStatus.isOpen
+        let activeHere = store.activeScreenOutputs.first(where: { $0.isOpen && $0.displayConnected && $0.displayID == display.id && display.id != 0 })
+        let isLiveHere = (activeHere != nil) || (store.audienceOutputStatus.isOpen
             && store.audienceOutputStatus.displayConnected
             && store.audienceOutputStatus.displayID == display.id
-            && display.id != 0
+            && display.id != 0)
         let isTargeted = (display.id != 0 && display.id == effectiveTargetDisplayID)
         let isHovered = hoveredDisplayId == display.id
         let isCompact = size.width < 130 || size.height < 84
 
-        let borderColor: Color = {
-            if isLiveHere { return BrandTokens.Semantic.tallyPreview.swiftUIColor }
-            if isTargeted { return palette.accentPrimary.swiftUIColor }
-            if isDragging || isHovered { return palette.borderStrong.swiftUIColor }
-            return palette.borderSubtle.swiftUIColor
-        }()
-
         let roleTitle: String = {
+            if let active = activeHere {
+                switch active.role {
+                case "stage": return "STAGE HDMI"
+                case "livestream": return "STREAM LIVE"
+                case "lobby": return "LOBBY LIVE"
+                default: return "SANCTUARY LIVE"
+                }
+            }
             if isLiveHere { return "LIVE" }
             if isTargeted { return store.audienceDisplayID == 0 ? "AUTO TARGET" : "TARGET" }
             return display.isPrimary ? "CONSOLE" : "EXTERNAL"
         }()
 
         let roleTint: Color = {
+            if let active = activeHere {
+                switch active.role {
+                case "stage": return BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                case "livestream": return BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                case "lobby": return BrandTokens.BrandAccents.prismCoral.swiftUIColor
+                default: return BrandTokens.Semantic.tallyPreview.swiftUIColor
+                }
+            }
             if isLiveHere { return BrandTokens.Semantic.tallyPreview.swiftUIColor }
             if isTargeted { return palette.accentPrimary.swiftUIColor }
             if display.isPrimary { return BrandTokens.BrandAccents.prismIndigo.swiftUIColor }
             return palette.textSecondary.swiftUIColor
+        }()
+
+        let borderColor: Color = {
+            if isLiveHere { return roleTint }
+            if isTargeted { return palette.accentPrimary.swiftUIColor }
+            if isDragging || isHovered { return palette.borderStrong.swiftUIColor }
+            return palette.borderSubtle.swiftUIColor
         }()
 
         VStack(spacing: 0) {
@@ -717,6 +736,169 @@ public struct DisplayArrangementStageView: View {
                 Spacer()
             }
         }
+    }
+
+    // MARK: Simultaneous Multi-Output Physical + Native Stage HDMI + NDI Alpha Routing Matrix
+
+    private var multiOutputRoutingMatrix: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().overlay(palette.borderSubtle.swiftUIColor)
+
+            HStack(spacing: 8) {
+                Image(systemName: "square.stack.3d.forward.dottedline")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(palette.accentPrimary.swiftUIColor)
+                Text("Simultaneous Multi-Output Routing")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundColor(palette.textPrimary.swiftUIColor)
+                Text("\(store.activeScreenOutputs.count) active")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(store.activeScreenOutputs.isEmpty ? palette.textMuted.swiftUIColor : BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(palette.surfaceCanvas.swiftUIColor)
+                    .clipShape(Capsule())
+                Spacer()
+                Button("Enable All Assigned") {
+                    store.openAllAssignedScreenOutputs()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(palette.onProminentText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(palette.accentPrimary.swiftUIColor)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .help("Open all logical screens assigned to external HDMI displays simultaneously")
+
+                if !store.activeScreenOutputs.isEmpty {
+                    Button("Close All") {
+                        store.closeAllScreenOutputs()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(BrandTokens.Semantic.tallyLive.swiftUIColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(BrandTokens.Semantic.tallyLive.swiftUIColor.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
+
+            VStack(spacing: 5) {
+                ForEach(EngineStore.logicalOutputDefinitions) { def in
+                    let active = store.activeScreenOutputs.first(where: { $0.screenId == def.id && $0.isOpen })
+                    let isLive = active != nil && (active?.displayConnected ?? false)
+                    let assignedIdx = store.screenDisplayAssignments[def.id] ?? -1
+                    let accent: Color = {
+                        switch def.role {
+                        case "stage": return BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                        case "livestream": return BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                        case "lobby": return BrandTokens.BrandAccents.prismCoral.swiftUIColor
+                        default: return BrandTokens.Semantic.tallyPreview.swiftUIColor
+                        }
+                    }()
+
+                    HStack(spacing: 10) {
+                        Image(systemName: def.icon)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(isLive ? accent : palette.textSecondary.swiftUIColor)
+                            .frame(width: 18)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(def.name)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(palette.textPrimary.swiftUIColor)
+                            Text(active != nil ? "\(def.subtitle) · \(active!.displayName)" : def.subtitle)
+                                .font(.system(size: 9.5))
+                                .foregroundColor(palette.textMuted.swiftUIColor)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        Picker("", selection: Binding(
+                            get: { assignedIdx },
+                            set: { newIdx in store.assignScreen(def.id, toDisplayIndex: newIdx) }
+                        )) {
+                            Text("Auto External").tag(-1)
+                            ForEach(displays) { d in
+                                Text("Display \(d.index + 1): \(d.localizedName)\(d.isPrimary ? " (Console)" : "")")
+                                    .tag(d.index)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 210)
+
+                        Button {
+                            store.toggleScreenOutput(screenId: def.id)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(isLive ? accent : palette.textMuted.swiftUIColor)
+                                    .frame(width: 6, height: 6)
+                                Text(isLive ? "Live" : (active != nil ? "Lost" : "Off"))
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundColor(isLive ? accent : palette.textSecondary.swiftUIColor)
+                            .frame(width: 58, height: 22)
+                            .background(isLive ? accent.opacity(0.14) : palette.surfaceCanvas.swiftUIColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .stroke(isLive ? accent.opacity(0.45) : palette.borderSubtle.swiftUIColor, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(palette.surfacePanel.swiftUIColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(isLive ? accent.opacity(0.35) : palette.borderSubtle.swiftUIColor, lineWidth: 1)
+                    )
+                }
+            }
+
+            // Simultaneous Virtual NDI / DeckLink Alpha Output Source
+            HStack(spacing: 10) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Simultaneous NDI / DeckLink Broadcast Feed")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(palette.textPrimary.swiftUIColor)
+                    Text("Streams alpha lower-thirds or stage feed concurrently alongside physical HDMI displays.")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(palette.textMuted.swiftUIColor)
+                }
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { store.ndiSourceScreenId },
+                    set: { store.setNdiSourceScreen($0) }
+                )) {
+                    ForEach(EngineStore.logicalOutputDefinitions) { def in
+                        Text(def.name).tag(def.id)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 190)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.28), lineWidth: 1)
+            )
+        }
+        .padding(.top, 4)
     }
 }
 

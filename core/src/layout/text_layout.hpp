@@ -40,6 +40,7 @@ public:
 
     bool is_available() const;
     std::string active_font_path() const;
+    std::vector<std::string> available_font_families() const;
 
     // Cross-platform deterministic HarfBuzz + FreeType slide text rasterizer.
     // Produces pixel-identical RGBA8 buffers on macOS and Windows for a given font file.
@@ -51,9 +52,29 @@ public:
         std::string_view reference_footer,
         const SlideRenderStyle& style);
 
-    // Phase 2 full 8-layer overlay rasterizer (Slide w/ Theme or Lower-Third Scrim + Announcements + Props + Messages + Mask)
+    // Phase 2+ full 8-layer overlay rasterizer (Slide w/ Full Theme Style + Copyright Footer + Announcements + Props + Messages + Mask)
     RenderedBitmap render_styled_overlay(
         const PrezentRenderSnapshot& snap,
+        uint32_t width,
+        uint32_t height);
+
+    // WYSIWYG Theme Designer live preview using the exact same HarfBuzz + FreeType pipeline as live output.
+    RenderedBitmap render_theme_preview(
+        const PrezentThemeConfig& theme,
+        std::string_view sample_text,
+        std::string_view copyright_text,
+        uint32_t width,
+        uint32_t height);
+
+    // Deterministic Native HDMI Stage Confidence Display (Current Slide, Next Slide, Timer, Clock, Notes, Stage Message, Progress Bar).
+    RenderedBitmap render_stage_display(
+        const PrezentStageSnapshot& stage,
+        uint32_t width,
+        uint32_t height);
+
+    RenderedBitmap render_stage_display(
+        const PrezentStageSnapshot& stage,
+        const PrezentStageLayoutConfig* custom_layout,
         uint32_t width,
         uint32_t height);
 

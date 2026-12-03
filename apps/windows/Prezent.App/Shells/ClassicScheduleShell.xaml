@@ -104,16 +104,32 @@
             </Grid.RowDefinitions>
             <Grid>
                 <TextBlock Text="PREVIEW" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyPreviewBrush}" VerticalAlignment="Center" />
-                <Button Content="Go Live" Click="OnGoLive" HorizontalAlignment="Right" Background="{StaticResource TallyPreviewBrush}" />
+                <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Right">
+                    <Button Content="Arrange" Padding="6,3" FontSize="11" Click="OnEditArrangementClick" ToolTipService.ToolTip="Edit Song Arrangements" />
+                    <Button Content="Edit" Padding="6,3" FontSize="11" Click="OnQuickEditPreviewClick" ToolTipService.ToolTip="Quick Edit Preview Slide (Ctrl+E)" />
+                    <Button Content="Go Live" Click="OnGoLive" Background="{StaticResource TallyPreviewBrush}" />
+                </StackPanel>
             </Grid>
-            <Border Grid.Row="1" Background="{StaticResource StageMonitorBgBrush}" BorderBrush="{StaticResource TallyPreviewBrush}" BorderThickness="2" CornerRadius="6" Padding="12">
-                <TextBlock x:Name="PreviewMonitorText" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" />
+            <Border Grid.Row="1" Background="{StaticResource StageMonitorBgBrush}" BorderBrush="{StaticResource TallyPreviewBrush}" BorderThickness="2" CornerRadius="6" Padding="2">
+                <Grid>
+                    <Image x:Name="PreviewMonitorImage" Stretch="Uniform" Visibility="Collapsed" />
+                    <TextBlock x:Name="PreviewMonitorText" Margin="10" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" />
+                </Grid>
             </Border>
             <Border x:Name="PreviewMonitorSplitter" Grid.Row="2" ToolTipService.ToolTip="Drag to resize monitor · Double-click to reset" />
             <ListView x:Name="PreviewSlidesList" Grid.Row="3" IsItemClickEnabled="True" ItemClick="OnPreviewSlideClicked">
                 <ListView.ItemTemplate>
                     <DataTemplate>
                         <StackPanel Spacing="2" Padding="0,4">
+                            <StackPanel.ContextFlyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem Text="Fire Slide Live" Click="OnSlideContextFireLive" />
+                                    <MenuFlyoutItem Text="Quick Edit Slide…" Click="OnSlideContextQuickEdit" />
+                                    <MenuFlyoutSeparator />
+                                    <MenuFlyoutItem Text="Insert Blank Slide After" Click="OnSlideContextInsertAfter" />
+                                    <MenuFlyoutItem Text="Delete Slide" Click="OnSlideContextDelete" />
+                                </MenuFlyout>
+                            </StackPanel.ContextFlyout>
                             <TextBlock Text="{Binding GroupLabel}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TallyPreviewBrush}" />
                             <TextBlock Text="{Binding Text}" FontSize="12" TextWrapping="Wrap" MaxLines="2" />
                         </StackPanel>
@@ -125,16 +141,20 @@
         <!-- Vertical Splitter: Preview / Live -->
         <Border x:Name="DeckSplitter" Grid.Row="0" Grid.Column="3" ToolTipService.ToolTip="Drag to resize · Double-click to reset" />
 
-        <!-- Right: Live Deck + text of the live slide (not a picture of the output: the app embeds no rendered preview) -->
+        <!-- Right: Live Deck + Live Rendered Program Output Monitor -->
         <Grid Grid.Row="0" Grid.Column="4" Background="{StaticResource BoothPanelBrush}" Padding="10" RowSpacing="4">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition x:Name="LiveMonitorRow" Height="170" MinHeight="96" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="6" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock Text="LIVE • SLIDE TEXT" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" />
+            <Grid Grid.Row="0">
+                <TextBlock Text="LIVE • PROGRAM OUTPUT" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="AutoAdvanceBadge" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource PrismCyanBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" />
+            </Grid>
             <Border
                 x:Name="LiveMonitorBorder"
                 Grid.Row="1"
@@ -142,20 +162,25 @@
                 BorderBrush="{StaticResource TallyLiveBrush}"
                 BorderThickness="2"
                 CornerRadius="6"
-                Padding="12"
+                Padding="2"
                 AllowDrop="True"
                 DragOver="OnMonitorDragOver"
                 DragLeave="OnMonitorDragLeave"
                 Drop="OnMonitorDrop">
-                <TextBlock x:Name="LiveMonitorText" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold" />
+                <Grid>
+                    <Image x:Name="LiveMonitorImage" Stretch="Uniform" Visibility="Collapsed" />
+                    <TextBlock x:Name="LiveMonitorText" Margin="10" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold" />
+                </Grid>
             </Border>
-            <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6" Margin="0,4,0,0">
+            <ContentPresenter x:Name="MediaTransportHost" Grid.Row="2" Margin="0,4,0,0" />
+            <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="6" Margin="0,4,0,0">
                 <Button Content="Clear" Click="OnClearSlide" />
                 <Button Content="Black" Click="OnToggleBlackout" />
                 <Button Content="Logo" Click="OnToggleLogo" />
+                <Button Content="FG Video…" Click="OnPickForegroundVideo" Background="{StaticResource PrismCoralBrush}" Foreground="#080A0F" />
             </StackPanel>
-            <Border x:Name="LiveMonitorSplitter" Grid.Row="3" ToolTipService.ToolTip="Drag to resize monitor · Double-click to reset" />
-            <ListView x:Name="LiveSlidesList" Grid.Row="4" IsItemClickEnabled="True" ItemClick="OnLiveSlideClicked">
+            <Border x:Name="LiveMonitorSplitter" Grid.Row="4" ToolTipService.ToolTip="Drag to resize monitor · Double-click to reset" />
+            <ListView x:Name="LiveSlidesList" Grid.Row="5" IsItemClickEnabled="True" ItemClick="OnLiveSlideClicked">
                 <ListView.ItemTemplate>
                     <DataTemplate>
                         <StackPanel Spacing="2" Padding="0,4">

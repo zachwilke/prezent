@@ -42,7 +42,21 @@ struct NdiVideoFrameV2 {
     int64_t timestamp;             // filled in by the receiver; ignored when sending
 };
 
+// NDIlib_audio_frame_v3_t (planar 32-bit float PCM)
+struct NdiAudioFrameV3 {
+    int32_t sample_rate;
+    int32_t no_channels;
+    int32_t no_samples;
+    int64_t timecode;
+    uint32_t FourCC;               // NDIlib_FourCC_audio_type_FLTP = 'FLTp'
+    uint8_t* p_data;
+    int32_t channel_stride_in_bytes;
+    const char* p_metadata;
+    int64_t timestamp;
+};
+
 constexpr uint32_t kNdiFourccRgba = 0x41424752u;       // NDI_LIB_FOURCC('R','G','B','A')
+constexpr uint32_t kNdiFourccFltp = 0x70544C46u;       // NDI_LIB_FOURCC('F','L','T','p')
 constexpr int32_t kNdiFrameFormatProgressive = 1;      // NDIlib_frame_format_type_progressive
 constexpr int64_t kNdiSendTimecodeSynthesize = INT64_MAX; // NDIlib_send_timecode_synthesize
 
@@ -57,6 +71,9 @@ static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, p_data) == 40, "ND
 static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, line_stride_in_bytes) == 48, "NDIlib_video_frame_v2_t layout");
 static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, p_metadata) == 56, "NDIlib_video_frame_v2_t layout");
 static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, timestamp) == 64, "NDIlib_video_frame_v2_t layout");
+static_assert(sizeof(void*) != 8 || sizeof(NdiAudioFrameV3) == 64, "NDIlib_audio_frame_v3_t layout");
+static_assert(sizeof(void*) != 8 || offsetof(NdiAudioFrameV3, p_data) == 32, "NDIlib_audio_frame_v3_t layout");
+static_assert(sizeof(void*) != 8 || offsetof(NdiAudioFrameV3, channel_stride_in_bytes) == 40, "NDIlib_audio_frame_v3_t layout");
 
 constexpr uint32_t kMaxFrameDim = 16384; // keeps xres / yres / stride comfortably inside int32
 
@@ -98,6 +115,7 @@ struct NdiDynamicBridge::Api {
     void* (*send_create)(const NdiSendCreate*) = nullptr;            // NDIlib_send_create
     void (*send_destroy)(void*) = nullptr;                           // NDIlib_send_destroy
     void (*send_send_video_v2)(void*, const NdiVideoFrameV2*) = nullptr; // NDIlib_send_send_video_v2
+    void (*send_send_audio_v3)(void*, const NdiAudioFrameV3*) = nullptr; // optional: NDIlib_send_send_audio_v3
 };
 
 NdiDynamicBridge::~NdiDynamicBridge() {
@@ -141,6 +159,7 @@ bool NdiDynamicBridge::probe(bool force) {
         api.send_create = reinterpret_cast<decltype(api.send_create)>(lookup_sym(h, "NDIlib_send_create"));
         api.send_destroy = reinterpret_cast<decltype(api.send_destroy)>(lookup_sym(h, "NDIlib_send_destroy"));
         api.send_send_video_v2 = reinterpret_cast<decltype(api.send_send_video_v2)>(lookup_sym(h, "NDIlib_send_send_video_v2"));
+        api.send_send_audio_v3 = reinterpret_cast<decltype(api.send_send_audio_v3)>(lookup_sym(h, "NDIlib_send_send_audio_v3"));
         // All or nothing: a library missing any entry point is not a usable NDI runtime, and
         // nothing in it is called. NDIlib_initialize itself returns false on an unsupported CPU.
         if (api.initialize && api.destroy && api.send_create && api.send_destroy && api.send_send_video_v2 &&
@@ -197,6 +216,36 @@ bool NdiDynamicBridge::send_rgba_frame(const uint8_t* rgba, uint32_t width, uint
     frame.p_data = const_cast<uint8_t*>(rgba);
     frame.line_stride_in_bytes = static_cast<int32_t>(width * 4);
     api_->send_send_video_v2(sender_, &frame);
+    return true;
+}
+
+bool NdiDynamicBridge::send_audio_f32_interleaved(
+    const float* interleaved,
+    int32_t sample_rate,
+    int32_t channels,
+    int32_t num_samples) {
+    if (!sender_ || !api_ || !api_->send_send_audio_v3 || !interleaved) return false;
+    if (sample_rate < 8000 || sample_rate > 192000 || channels <= 0 || channels > 16 || num_samples <= 0 || num_samples > 65536) {
+        return false;
+    }
+    std::vector<float> planar(static_cast<size_t>(channels) * static_cast<size_t>(num_samples));
+    for (int32_t ch = 0; ch < channels; ++ch) {
+        float* dst = planar.data() + static_cast<size_t>(ch) * static_cast<size_t>(num_samples);
+        for (int32_t i = 0; i < num_samples; ++i) {
+            dst[i] = interleaved[static_cast<size_t>(i) * static_cast<size_t>(channels) + static_cast<size_t>(ch)];
+        }
+    }
+    NdiAudioFrameV3 af{};
+    af.sample_rate = sample_rate;
+    af.no_channels = channels;
+    af.no_samples = num_samples;
+    af.timecode = kNdiSendTimecodeSynthesize;
+    af.FourCC = kNdiFourccFltp;
+    af.p_data = reinterpret_cast<uint8_t*>(planar.data());
+    af.channel_stride_in_bytes = num_samples * static_cast<int32_t>(sizeof(float));
+    af.p_metadata = nullptr;
+    af.timestamp = 0;
+    api_->send_send_audio_v3(sender_, &af);
     return true;
 }
 

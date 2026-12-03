@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Prezent.App.Controls;
+using Prezent.App.Dialogs;
 using Prezent.App.Screens;
 using Prezent.App.Shells;
 using Prezent.CoreInterop;
@@ -59,6 +60,8 @@ public sealed partial class MainWindow : Window
     private bool _checkingFirewall;
     private bool _fixingFirewall;
     private readonly ScreenIdentifyOverlayManager _identifyManager = new();
+    private readonly WindowsLiveCaptionsBridge _liveCaptionsBridge = new();
+    private bool _lanSyncPollInFlight;
     private int _watchTicks;
 
     // The library is opened by App (which also handles a library that will not open); `vm` is ready to use.
@@ -122,6 +125,7 @@ public sealed partial class MainWindow : Window
         {
             _closed = true;
             _identifyManager.DismissAll();
+            _liveCaptionsBridge.Dispose();
             _watchTimer.Stop();
             _frameTimer.Stop();
             _vm.PropertyChanged -= OnViewModelPropertyChanged;
@@ -172,8 +176,18 @@ public sealed partial class MainWindow : Window
         try
         {
             _vm.WatchCoreState();
+            UpdateUndoRedoAndLockUi();
             // The display picker in Settings follows displays being plugged in and out, at the status poll's rate.
             if (++_watchTicks % 10 == 0) _refreshDisplayPicker?.Invoke();
+            if (_watchTicks % 2 == 0 && !_lanSyncPollInFlight && _vm.SyncConfig.Role == PrezentSyncRole.Follower && _vm.SyncConfig.MirrorLiveCues)
+            {
+                _lanSyncPollInFlight = true;
+                RunGuarded("lan sync poll", async () =>
+                {
+                    try { await _vm.PollLeaderStateOnceAsync(); }
+                    finally { _lanSyncPollInFlight = false; }
+                });
+            }
             if (!_frameArmed && _vm.NeedsContinuousGpuPresent)
             {
                 _frameArmed = true;
@@ -319,7 +333,10 @@ public sealed partial class MainWindow : Window
                     ExportScheduleBundleRequested = () => RunGuarded("export schedule bundle", ExportScheduleBundleAsync),
                     OpenScheduleRequested = () => RunGuarded("open schedule", OpenScheduleFileAsync),
                     ImportScheduleRequested = () => RunGuarded("import schedule", ImportScheduleFileAsync),
-                    ClearScheduleRequested = ClearActiveSchedule
+                    ClearScheduleRequested = ClearActiveSchedule,
+                    QuickEditSlideRequested = sl => RunGuarded("quick edit slide", () => ShowQuickEditSlideAsync(sl)),
+                    EditArrangementRequested = (itemId, existing) => RunGuarded("edit arrangement", () => ShowArrangementEditorAsync(itemId, existing)),
+                    PickForegroundVideoRequested = () => RunGuarded("foreground video", () => PickAndPlayMediaAsync(isForeground: true))
                 };
             }
             else
@@ -337,7 +354,12 @@ public sealed partial class MainWindow : Window
                 ExportScheduleBundleRequested = () => RunGuarded("export schedule bundle", ExportScheduleBundleAsync),
                 OpenScheduleRequested = () => RunGuarded("open schedule", OpenScheduleFileAsync),
                 ImportScheduleRequested = () => RunGuarded("import schedule", ImportScheduleFileAsync),
-                ClearScheduleRequested = ClearActiveSchedule
+                ClearScheduleRequested = ClearActiveSchedule,
+                OpenThemeDesignerRequested = () => RunGuarded("theme designer", ShowThemeDesignerAsync),
+                QuickEditSlideRequested = sl => RunGuarded("quick edit slide", () => ShowQuickEditSlideAsync(sl)),
+                EditArrangementRequested = (itemId, existing) => RunGuarded("edit arrangement", () => ShowArrangementEditorAsync(itemId, existing)),
+                PickBackgroundMediaRequested = () => RunGuarded("background media", () => PickAndPlayMediaAsync(isForeground: false)),
+                PickForegroundVideoRequested = () => RunGuarded("foreground video", () => PickAndPlayMediaAsync(isForeground: true))
             };
             WorkspaceShellHost.Content = _studioShell;
         }
@@ -758,7 +780,7 @@ public sealed partial class MainWindow : Window
         var elevatedBr = Application.Current.Resources.TryGetValue("BoothElevatedBrush", out var eb) && eb is Brush elevBrush ? elevBrush : null;
         var borderBr = Application.Current.Resources.TryGetValue("BoothBorderBrush", out var bb) && bb is Brush borderBrush ? borderBrush : null;
 
-        bool showStageTarget = false;
+        int qrTargetMode = 0; // 0 = Remote, 1 = Stage, 2 = Musician Chords, 3 = Live Captions
 
         var statusDot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center };
         var statusLabel = new TextBlock { FontSize = 11.5, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), Opacity = 0.85, VerticalAlignment = VerticalAlignment.Center };
@@ -787,11 +809,15 @@ public sealed partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap
         };
 
-        var remoteModeBtn = new Button { Content = "Phone Remote" };
-        var stageModeBtn = new Button { Content = "Stage Display" };
-        var modeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var remoteModeBtn = new Button { Content = "Remote", Padding = new Thickness(8, 4, 8, 4), FontSize = 11 };
+        var stageModeBtn = new Button { Content = "Stage", Padding = new Thickness(8, 4, 8, 4), FontSize = 11 };
+        var chordsModeBtn = new Button { Content = "Chords", Padding = new Thickness(8, 4, 8, 4), FontSize = 11 };
+        var captionsModeBtn = new Button { Content = "Captions", Padding = new Thickness(8, 4, 8, 4), FontSize = 11 };
+        var modeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
         modeRow.Children.Add(remoteModeBtn);
         modeRow.Children.Add(stageModeBtn);
+        modeRow.Children.Add(chordsModeBtn);
+        modeRow.Children.Add(captionsModeBtn);
 
         var qrControl = new QrCodeControl(compact ? 184 : 164);
         var instructionsText = new TextBlock { FontSize = 11.5, Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
@@ -945,25 +971,40 @@ public sealed partial class MainWindow : Window
             }
 
             var host = LocalNetworkAddress();
-            var url = showStageTarget
-                ? $"http://{host}:{_stageServerPort}/stage"
-                : _vm.BuildRemoteUrl(host, _stageServerPort);
+            var url = qrTargetMode switch
+            {
+                1 => $"http://{host}:{_stageServerPort}/stage",
+                2 => _vm.BuildMusicianChordsUrl(host, _stageServerPort),
+                3 => _vm.BuildCaptionsUrl(host, _stageServerPort),
+                _ => _vm.BuildRemoteUrl(host, _stageServerPort)
+            };
             urlBox.Text = url;
             qrControl.SetPayload(url);
-            instructionsText.Text = showStageTarget
-                ? "Scan on a stage tablet or phone to open the live confidence display (current slide, next slide, timer & notes)."
-                : "Point your phone's camera at this QR code while on the same Wi-Fi network to open the touch remote control.";
+            instructionsText.Text = qrTargetMode switch
+            {
+                1 => "Scan on a stage tablet to open the live confidence display (current slide, next slide, timer & notes).",
+                2 => "Scan on band iPads for live ChordPro charts with per-device transpose (-6..+6) & Nashville numbers.",
+                3 => "Scan on congregant phones for WCAG AAA high-contrast live captions & adjustable text size.",
+                _ => "Point your phone's camera at this QR code while on the same Wi-Fi network to open the touch remote control."
+            };
 
-            remoteModeBtn.Background = !showStageTarget ? cyanBr : null;
-            remoteModeBtn.Foreground = !showStageTarget ? new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15)) : null;
-            stageModeBtn.Background = showStageTarget ? cyanBr : null;
-            stageModeBtn.Foreground = showStageTarget ? new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15)) : null;
-            regenBtn.Visibility = showStageTarget ? Visibility.Collapsed : Visibility.Visible;
+            var darkFg = new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15));
+            remoteModeBtn.Background = qrTargetMode == 0 ? cyanBr : null;
+            remoteModeBtn.Foreground = qrTargetMode == 0 ? darkFg : null;
+            stageModeBtn.Background = qrTargetMode == 1 ? cyanBr : null;
+            stageModeBtn.Foreground = qrTargetMode == 1 ? darkFg : null;
+            chordsModeBtn.Background = qrTargetMode == 2 ? cyanBr : null;
+            chordsModeBtn.Foreground = qrTargetMode == 2 ? darkFg : null;
+            captionsModeBtn.Background = qrTargetMode == 3 ? cyanBr : null;
+            captionsModeBtn.Foreground = qrTargetMode == 3 ? darkFg : null;
+            regenBtn.Visibility = qrTargetMode == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         toggleBtn.Click += (_, _) => OnToggleStageServer(this, new RoutedEventArgs());
-        remoteModeBtn.Click += (_, _) => { showStageTarget = false; RefreshLocal(); };
-        stageModeBtn.Click += (_, _) => { showStageTarget = true; RefreshLocal(); };
+        remoteModeBtn.Click += (_, _) => { qrTargetMode = 0; RefreshLocal(); };
+        stageModeBtn.Click += (_, _) => { qrTargetMode = 1; RefreshLocal(); };
+        chordsModeBtn.Click += (_, _) => { qrTargetMode = 2; RefreshLocal(); };
+        captionsModeBtn.Click += (_, _) => { qrTargetMode = 3; RefreshLocal(); };
         copyBtn.Click += (_, _) =>
         {
             if (string.IsNullOrEmpty(urlBox.Text)) return;
@@ -1130,6 +1171,19 @@ public sealed partial class MainWindow : Window
         WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
         var file = await picker.PickSingleFileAsync();
         return file?.Path;
+    }
+
+    private async Task<string?> PickFolderAsync()
+    {
+        var picker = new global::Windows.Storage.Pickers.FolderPicker
+        {
+            SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.VideosLibrary
+        };
+        picker.FileTypeFilter.Add("*");
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+        var folder = await picker.PickSingleFolderAsync();
+        return folder?.Path;
     }
 
     private void OnSaveScheduleFile(object sender, RoutedEventArgs e) => RunGuarded("save schedule", SaveCurrentScheduleOrPromptAsync);
@@ -1373,6 +1427,52 @@ public sealed partial class MainWindow : Window
 
     private void OnOpenSettings(object sender, RoutedEventArgs e) => RunGuarded("settings", () => ShowSettingsDialogAsync(0));
     private void OnOpenSettingsScreens(object sender, RoutedEventArgs e) => RunGuarded("settings", () => ShowSettingsDialogAsync(1));
+    private void OnOpenThemeDesigner(object sender, RoutedEventArgs e) => RunGuarded("theme designer", ShowThemeDesignerAsync);
+    private void OnOpenQuickSearch(object sender, RoutedEventArgs e) => RunGuarded("quick search", ShowQuickSearchAsync);
+    private void OnOpenSongSelect(object sender, RoutedEventArgs e) => RunGuarded("songselect", ShowSongSelectAsync);
+
+    private void OnQuickEditCurrentSlide(object sender, RoutedEventArgs e)
+    {
+        SlideDto? target = null;
+        if (_vm.LiveItemId == _vm.SelectedItemId && _vm.LiveSlideIndex >= 0 && _vm.LiveSlideIndex < _vm.SelectedSlides.Count)
+            target = _vm.SelectedSlides[_vm.LiveSlideIndex];
+        else if (_vm.SelectedSlides.Count > 0)
+            target = _vm.SelectedSlides[0];
+        if (target is not null)
+        {
+            RunGuarded("quick edit slide", () => ShowQuickEditSlideAsync(target));
+        }
+    }
+
+    private async Task ShowThemeDesignerAsync()
+    {
+        var dlg = ThemeDesignerDialog.Create(_vm, ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
+
+    private async Task ShowQuickSearchAsync()
+    {
+        var dlg = QuickSearchDialog.Create(_vm, ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
+
+    private async Task ShowSongSelectAsync()
+    {
+        var dlg = SongSelectDialog.Create(_vm, ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
+
+    private async Task ShowQuickEditSlideAsync(SlideDto slide)
+    {
+        var dlg = QuickSlideEditDialog.CreateSlideEditor(_vm, slide, ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
+
+    private async Task ShowArrangementEditorAsync(string itemId, SongArrangementDto? existing)
+    {
+        var dlg = QuickSlideEditDialog.CreateArrangementEditor(_vm, itemId, existing, ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
 
     private async Task ShowSettingsDialogAsync(int initialPivotIndex)
     {
@@ -1411,8 +1511,113 @@ public sealed partial class MainWindow : Window
             if (localeBox.SelectedIndex >= 0) _vm.SetLocale(locales[localeBox.SelectedIndex]);
         };
 
+        var cc = _vm.GetCopyrightConfig();
+        if (!string.IsNullOrEmpty(cc.CcliLicenseNumber)) _ccliLicenseNumber = cc.CcliLicenseNumber;
+        bool suppressCopyrightSync = false;
+
+        var copyrightEnableToggle = new ToggleSwitch
+        {
+            Header = "Render Legal Copyright & CCLI Footer on Song Slides",
+            OnContent = "Active on live output",
+            OffContent = "Hidden",
+            IsOn = cc.Mode != PrezentCopyrightDisplayMode.Off
+        };
+
+        var copyrightModeCombo = new ComboBox { Header = "Show Copyright Overlay On", Width = 220 };
+        copyrightModeCombo.Items.Add("First Slide Only");
+        copyrightModeCombo.Items.Add("Last Slide Only");
+        copyrightModeCombo.Items.Add("First & Last Slides");
+        copyrightModeCombo.Items.Add("All Slides");
+        copyrightModeCombo.SelectedIndex = cc.Mode switch
+        {
+            PrezentCopyrightDisplayMode.LastSlide => 1,
+            PrezentCopyrightDisplayMode.FirstAndLast => 2,
+            PrezentCopyrightDisplayMode.AllSlides => 3,
+            _ => 0
+        };
+        copyrightModeCombo.IsEnabled = copyrightEnableToggle.IsOn;
+
         var ccliBox = new TextBox { Header = "Organization CCLI License #", Text = _ccliLicenseNumber, PlaceholderText = "e.g. 1234567", Width = 220 };
-        ccliBox.TextChanged += (_, _) => _ccliLicenseNumber = ccliBox.Text;
+        var showTitleChk = new CheckBox { Content = "Song Title", IsChecked = cc.ShowTitle };
+        var showAuthorChk = new CheckBox { Content = "Author", IsChecked = cc.ShowAuthor };
+        var showCopyrightChk = new CheckBox { Content = "Copyright", IsChecked = cc.ShowCopyright };
+        var showCcliChk = new CheckBox { Content = "CCLI Numbers", IsChecked = cc.ShowCcli };
+
+        void PushCopyrightConfig()
+        {
+            if (suppressCopyrightSync) return;
+            _ccliLicenseNumber = ccliBox.Text.Trim();
+            copyrightModeCombo.IsEnabled = copyrightEnableToggle.IsOn;
+            var mode = !copyrightEnableToggle.IsOn
+                ? PrezentCopyrightDisplayMode.Off
+                : copyrightModeCombo.SelectedIndex switch
+                {
+                    1 => PrezentCopyrightDisplayMode.LastSlide,
+                    2 => PrezentCopyrightDisplayMode.FirstAndLast,
+                    3 => PrezentCopyrightDisplayMode.AllSlides,
+                    _ => PrezentCopyrightDisplayMode.FirstSlide
+                };
+            _vm.SetCopyrightConfig(new CopyrightConfigDto(
+                mode,
+                cc.FontSizeRatio,
+                showTitleChk.IsChecked == true,
+                showAuthorChk.IsChecked == true,
+                showCopyrightChk.IsChecked == true,
+                showCcliChk.IsChecked == true,
+                _ccliLicenseNumber));
+        }
+
+        copyrightEnableToggle.Toggled += (_, _) => PushCopyrightConfig();
+        copyrightModeCombo.SelectionChanged += (_, _) => PushCopyrightConfig();
+        ccliBox.TextChanged += (_, _) => PushCopyrightConfig();
+        showTitleChk.Checked += (_, _) => PushCopyrightConfig();
+        showTitleChk.Unchecked += (_, _) => PushCopyrightConfig();
+        showAuthorChk.Checked += (_, _) => PushCopyrightConfig();
+        showAuthorChk.Unchecked += (_, _) => PushCopyrightConfig();
+        showCopyrightChk.Checked += (_, _) => PushCopyrightConfig();
+        showCopyrightChk.Unchecked += (_, _) => PushCopyrightConfig();
+        showCcliChk.Checked += (_, _) => PushCopyrightConfig();
+        showCcliChk.Unchecked += (_, _) => PushCopyrightConfig();
+        _ = suppressCopyrightSync;
+
+        var copyrightFlagsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        copyrightFlagsRow.Children.Add(showTitleChk);
+        copyrightFlagsRow.Children.Add(showAuthorChk);
+        copyrightFlagsRow.Children.Add(showCopyrightChk);
+        copyrightFlagsRow.Children.Add(showCcliChk);
+
+        bool launchThemeDesignerAfterSettings = false;
+        bool launchStageLayoutAfterSettings = false;
+        bool launchWatchFoldersAfterSettings = false;
+        ContentDialog? settingsDialogRef = null;
+        var openThemeDesignerBtn = new Button { Content = "Open Visual Theme & Slide Designer…" };
+        openThemeDesignerBtn.Click += (_, _) =>
+        {
+            launchThemeDesignerAfterSettings = true;
+            settingsDialogRef?.Hide();
+        };
+        var openStageLayoutBtn = new Button { Content = "Open Custom Stage Display Layout Editor…" };
+        openStageLayoutBtn.Click += (_, _) =>
+        {
+            launchStageLayoutAfterSettings = true;
+            settingsDialogRef?.Hide();
+        };
+        var openWatchFoldersBtn = new Button { Content = "Open Watch Folders & Smart Media Library…" };
+        openWatchFoldersBtn.Click += (_, _) =>
+        {
+            launchWatchFoldersAfterSettings = true;
+            settingsDialogRef?.Hide();
+        };
+
+        var transitionKindCombo = new ComboBox { Header = "Global Slide Transition Effect", Width = 280 };
+        foreach (var lbl in new[] { "Cut (Instant)", "Dissolve", "Fade Through Black", "Slide Left", "Slide Right", "Push Up" })
+            transitionKindCombo.Items.Add(lbl);
+        transitionKindCombo.SelectedIndex = Math.Clamp((int)_vm.TransitionKind, 0, 5);
+        transitionKindCombo.SelectionChanged += (_, _) =>
+        {
+            if (transitionKindCombo.SelectedIndex >= 0)
+                _vm.SetTransitionKind((PrezentTransitionKind)transitionKindCombo.SelectedIndex);
+        };
 
         var appearanceCombo = new ComboBox { Header = "Console Appearance (Booth Dark / Light / Low Light Crowd)", Width = 360 };
         appearanceCombo.Items.Add("Booth Dark (Default)");
@@ -1476,7 +1681,14 @@ public sealed partial class MainWindow : Window
         generalPanel.Children.Add(advGoLiveToggle);
         generalPanel.Children.Add(howToggle);
         generalPanel.Children.Add(localeBox);
+        generalPanel.Children.Add(transitionKindCombo);
+        generalPanel.Children.Add(openThemeDesignerBtn);
+        generalPanel.Children.Add(openStageLayoutBtn);
+        generalPanel.Children.Add(openWatchFoldersBtn);
+        generalPanel.Children.Add(copyrightEnableToggle);
+        generalPanel.Children.Add(copyrightModeCombo);
         generalPanel.Children.Add(ccliBox);
+        generalPanel.Children.Add(copyrightFlagsRow);
         // Loaded plugins. One that failed is disabled by the core but stays listed, with the reason.
         var plugins = _vm.ListPlugins();
         if (plugins.Count != 0)
@@ -1535,21 +1747,314 @@ public sealed partial class MainWindow : Window
         screensPanel.Children.Add(inputsCard);
         pivot.Items.Add(new PivotItem { Header = "Screens & Inputs", Content = new ScrollViewer { Content = screensPanel } });
 
-        // 3. Audio & Network (includes Wi-Fi Phone Remote QR Code Pairing — Off by default)
+        // 3. Audio, Worship Pads & Network (Multi-Bus Routing, A/V Sync Delay, NDI Audio, 12-Key Pads, Wi-Fi Phone Remote)
         var phoneRemoteSettingsCard = BuildPhoneRemoteQrPanel(compact: false, out var refreshNetQr);
-        var netPanel = new StackPanel { Spacing = 12, Padding = new Thickness(0, 10, 12, 10) };
-        netPanel.Children.Add(phoneRemoteSettingsCard);
-        netPanel.Children.Add(new TextBlock
+        var audioElevatedBr = Application.Current.Resources.TryGetValue("BoothElevatedBrush", out var aEb) && aEb is Brush audioElevBrush ? audioElevBrush : null;
+        var audioBorderBr = Application.Current.Resources.TryGetValue("BoothBorderBrush", out var aBb) && aBb is Brush audioBorderBrush ? audioBorderBrush : null;
+        var audioCyanBr = Application.Current.Resources.TryGetValue("PrismCyanBrush", out var aCy) && aCy is Brush audioCyanBrush ? audioCyanBrush : null;
+
+        Border MakeAudioCard(UIElement child) => new()
+        {
+            Background = audioElevatedBr,
+            BorderBrush = audioBorderBr,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14),
+            Child = child
+        };
+
+        var busListStack = new StackPanel { Spacing = 8 };
+        busListStack.Children.Add(new TextBlock
+        {
+            Text = "MULTI-BUS AUDIO ROUTING (WASAPI + MEDIA FOUNDATION)",
+            FontSize = 11.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+            Opacity = 0.85
+        });
+        busListStack.Children.Add(new TextBlock
         {
             Text = _vm.IsAudioPlaybackSupported
-                ? "Internal Audio Engine: 16-Channel Multi-Bus Routing (FOH / Stream / Stage)"
+                ? "Route audio playlists & worship pads to dedicated stereo pairs (FOH, Livestream, Stage) with per-bus gain and mute."
                 : EngineViewModel.AudioUnsupportedNotice,
-            FontSize = 12
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.85
         });
-        netPanel.Children.Add(new TextBlock { Text = "Endpoints: /remote (Phone Control) • /stage (Confidence Display) • /v1/* (Companion / Stream Deck)", FontSize = 11, Opacity = 0.78 });
+
+        foreach (var busSnapshot in _vm.AudioBuses.ToList())
+        {
+            var busId = busSnapshot.Id;
+            int curChanStart = busSnapshot.ChannelStart;
+            int curChanCount = Math.Max(1, busSnapshot.ChannelCount);
+            float curGainDb = busSnapshot.GainDb;
+            bool curMuted = busSnapshot.Muted;
+
+            var row = new Grid { ColumnSpacing = 10 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(140) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var nameCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            nameCol.Children.Add(new TextBlock { Text = busSnapshot.Name, FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+            nameCol.Children.Add(new TextBlock { Text = busId, FontSize = 10.5, Opacity = 0.65 });
+            Grid.SetColumn(nameCol, 0);
+
+            var chBox = new NumberBox
+            {
+                Header = "Ch Start",
+                Minimum = 1,
+                Maximum = 15,
+                Value = curChanStart,
+                SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact
+            };
+            Grid.SetColumn(chBox, 1);
+
+            var gainSlider = new Slider
+            {
+                Header = $"Gain ({curGainDb:0.0} dB)",
+                Minimum = -24,
+                Maximum = 12,
+                StepFrequency = 0.5,
+                Value = curGainDb
+            };
+            Grid.SetColumn(gainSlider, 2);
+
+            var muteToggle = new ToggleSwitch
+            {
+                Header = "Mute",
+                IsOn = curMuted,
+                OnContent = "Muted",
+                OffContent = "Active",
+                VerticalAlignment = VerticalAlignment.Bottom
+            };
+            Grid.SetColumn(muteToggle, 3);
+
+            void SaveBus()
+            {
+                curChanStart = Math.Clamp((int)Math.Round(double.IsNaN(chBox.Value) ? curChanStart : chBox.Value), 1, 15);
+                curGainDb = (float)gainSlider.Value;
+                curMuted = muteToggle.IsOn;
+                gainSlider.Header = $"Gain ({curGainDb:0.0} dB)";
+                _vm.UpdateAudioBus(busId, curChanStart, curChanCount, curGainDb, curMuted);
+            }
+            chBox.ValueChanged += (_, _) => SaveBus();
+            gainSlider.ValueChanged += (_, _) => SaveBus();
+            muteToggle.Toggled += (_, _) => SaveBus();
+
+            row.Children.Add(nameCol);
+            row.Children.Add(chBox);
+            row.Children.Add(gainSlider);
+            row.Children.Add(muteToggle);
+            busListStack.Children.Add(row);
+        }
+
+        var delayBox = new NumberBox
+        {
+            Header = "A/V Lip-Sync Output Delay (0–500 ms)",
+            Minimum = 0,
+            Maximum = 500,
+            Value = _vm.AudioOutputDelayMs,
+            Width = 240,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+        };
+        delayBox.ValueChanged += (_, _) =>
+        {
+            if (!double.IsNaN(delayBox.Value))
+                _vm.SetAudioOutputDelayMs((int)Math.Round(delayBox.Value));
+        };
+
+        var ndiAudioToggle = new ToggleSwitch
+        {
+            Header = "Embed Audio into Active NDI Broadcast Stream",
+            IsOn = _vm.AudioNdiEmbed,
+            OnContent = "Embedded",
+            OffContent = "Video Only"
+        };
+        ndiAudioToggle.Toggled += (_, _) => _vm.SetAudioNdiEmbed(ndiAudioToggle.IsOn);
+
+        var syncRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        syncRow.Children.Add(delayBox);
+        syncRow.Children.Add(ndiAudioToggle);
+        busListStack.Children.Add(syncRow);
+
+        // 12-Key Ambient Worship Pads Card
+        var padStatusText = new TextBlock { FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        var padBusCombo = new ComboBox { Header = "Pad Output Bus", Width = 200 };
+        var padBusIds = new List<string>();
+        foreach (var b in _vm.AudioBuses)
+        {
+            padBusIds.Add(b.Id);
+            padBusCombo.Items.Add($"{b.Name} (Ch {b.ChannelStart}–{b.ChannelStart + b.ChannelCount - 1})");
+        }
+        if (padBusIds.Count == 0)
+        {
+            padBusIds.Add("bus_foh");
+            padBusCombo.Items.Add("FOH Main (Ch 1–2)");
+        }
+        padBusCombo.SelectedIndex = Math.Max(0, padBusIds.IndexOf(_vm.WorshipPad.BusId));
+
+        var padVolSlider = new Slider
+        {
+            Header = $"Pad Volume ({Math.Round(_vm.WorshipPad.Volume * 100)}%)",
+            Minimum = 0,
+            Maximum = 100,
+            Value = Math.Round(_vm.WorshipPad.Volume * 100),
+            Width = 220
+        };
+        var padStopBtn = new Button { Content = "Fade Out / Stop Pad", VerticalAlignment = VerticalAlignment.Bottom };
+        var padKeyButtons = new List<(string Key, Button Btn)>();
+
+        void RefreshPadUi()
+        {
+            var p = _vm.WorshipPad;
+            padStatusText.Text = p.Active
+                ? $"LIVE PAD: Key of {p.KeyName} • {Math.Round(p.Volume * 100)}% • Bus {p.BusId}"
+                : "Worship Pad idle — tap any key below for a warm, crossfading ambient pad.";
+            foreach (var (k, b) in padKeyButtons)
+            {
+                bool active = p.Active && string.Equals(p.KeyName, k, StringComparison.OrdinalIgnoreCase);
+                b.Background = active ? audioCyanBr : null;
+                b.Foreground = active ? new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15)) : null;
+            }
+        }
+
+        var padGrid = new Grid { ColumnSpacing = 6, RowSpacing = 6 };
+        for (int c = 0; c < 6; c++) padGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int r = 0; r < 2; r++) padGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        for (int i = 0; i < WorshipPadDto.AllKeys.Count; i++)
+        {
+            var keyName = WorshipPadDto.AllKeys[i];
+            var btn = new Button
+            {
+                Content = keyName,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+            };
+            btn.Click += (_, _) =>
+            {
+                var targetBus = padBusCombo.SelectedIndex >= 0 && padBusCombo.SelectedIndex < padBusIds.Count
+                    ? padBusIds[padBusCombo.SelectedIndex]
+                    : "bus_foh";
+                _vm.StartWorshipPad(keyName, (float)(padVolSlider.Value / 100.0), 2000, targetBus);
+                RefreshPadUi();
+            };
+            Grid.SetRow(btn, i / 6);
+            Grid.SetColumn(btn, i % 6);
+            padGrid.Children.Add(btn);
+            padKeyButtons.Add((keyName, btn));
+        }
+
+        padVolSlider.ValueChanged += (_, _) =>
+        {
+            padVolSlider.Header = $"Pad Volume ({Math.Round(padVolSlider.Value)}%)";
+            _vm.SetWorshipPadVolume((float)(padVolSlider.Value / 100.0));
+            RefreshPadUi();
+        };
+        padStopBtn.Click += (_, _) =>
+        {
+            _vm.StopWorshipPad(1500);
+            RefreshPadUi();
+        };
+        RefreshPadUi();
+
+        var padControlsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        padControlsRow.Children.Add(padBusCombo);
+        padControlsRow.Children.Add(padVolSlider);
+        padControlsRow.Children.Add(padStopBtn);
+
+        var padCardStack = new StackPanel { Spacing = 8 };
+        padCardStack.Children.Add(new TextBlock { Text = "AMBIENT WORSHIP PADS (12 KEYS • EQUAL-POWER CROSSFADE)", FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Opacity = 0.85 });
+        padCardStack.Children.Add(padStatusText);
+        padCardStack.Children.Add(padGrid);
+        padCardStack.Children.Add(padControlsRow);
+
+        // Network Link (Zero-Config LAN Multi-Machine Sync) Card
+        _vm.RefreshSyncConfig();
+        var syncRoleCombo = new ComboBox { Header = "LAN Multi-Machine Sync Role", Width = 320 };
+        syncRoleCombo.Items.Add("Off (Standalone)");
+        syncRoleCombo.Items.Add("Leader (Broadcast Cues & Library)");
+        syncRoleCombo.Items.Add("Follower (Mirror Leader)");
+        syncRoleCombo.SelectedIndex = Math.Clamp((int)_vm.SyncConfig.Role, 0, 2);
+
+        var syncLeaderUrlBox = new TextBox
+        {
+            Header = "Leader URL (Follower Mode)",
+            Text = _vm.SyncConfig.LeaderUrl,
+            PlaceholderText = "http://192.168.1.25:48720",
+            Width = 340
+        };
+        var syncTokenBox = new PasswordBox
+        {
+            Header = "Leader 128-bit Access Token",
+            Password = _vm.SyncConfig.AccessToken,
+            Width = 340
+        };
+        var syncCuesToggle = new ToggleSwitch { Header = "Follow Leader Live Cues (slide, blackout, timers)", IsOn = _vm.SyncConfig.MirrorLiveCues };
+        var syncDeltasToggle = new ToggleSwitch { Header = "Sync SQLite Library & Schedule Deltas", IsOn = _vm.SyncConfig.SyncLibraryDeltas };
+        var syncStatusLabel = new TextBlock { Text = _vm.SyncConfig.LastStatus, FontSize = 11, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
+        var syncSaveBtn = new Button { Content = "Save Network Link", Background = audioCyanBr, Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15)) };
+        var syncPullBtn = new Button { Content = "Sync Library & Schedule Now" };
+
+        void UpdateSyncFieldVisibility()
+        {
+            bool isFollower = syncRoleCombo.SelectedIndex == 2;
+            syncLeaderUrlBox.Visibility = isFollower ? Visibility.Visible : Visibility.Collapsed;
+            syncTokenBox.Visibility = isFollower ? Visibility.Visible : Visibility.Collapsed;
+            syncCuesToggle.Visibility = isFollower ? Visibility.Visible : Visibility.Collapsed;
+            syncDeltasToggle.Visibility = isFollower ? Visibility.Visible : Visibility.Collapsed;
+            syncPullBtn.Visibility = isFollower ? Visibility.Visible : Visibility.Collapsed;
+        }
+        UpdateSyncFieldVisibility();
+        syncRoleCombo.SelectionChanged += (_, _) => UpdateSyncFieldVisibility();
+
+        syncSaveBtn.Click += (_, _) =>
+        {
+            var role = (PrezentSyncRole)Math.Clamp(syncRoleCombo.SelectedIndex, 0, 2);
+            _vm.SaveSyncConfig(new SyncConfigDto(role, syncCuesToggle.IsOn, syncDeltasToggle.IsOn, syncLeaderUrlBox.Text.Trim(), syncTokenBox.Password.Trim(), "Configured"));
+            syncStatusLabel.Text = _vm.SyncConfig.LastStatus;
+            if (role == PrezentSyncRole.Leader && _stageServerPort == 0)
+            {
+                OnToggleStageServer(this, new RoutedEventArgs());
+            }
+            ShowNotice($"Network Link role saved: {role}");
+        };
+        syncPullBtn.Click += async (_, _) =>
+        {
+            syncPullBtn.IsEnabled = false;
+            try
+            {
+                var res = await _vm.SyncLibraryDeltaFromLeaderNowAsync();
+                syncStatusLabel.Text = res.Message;
+                ShowNotice(res.Message);
+            }
+            finally { syncPullBtn.IsEnabled = true; }
+        };
+
+        var syncBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        syncBtnRow.Children.Add(syncSaveBtn);
+        syncBtnRow.Children.Add(syncPullBtn);
+
+        var syncCardStack = new StackPanel { Spacing = 8 };
+        syncCardStack.Children.Add(new TextBlock { Text = "NETWORK LINK (ZERO-CONFIG LAN MULTI-MACHINE SYNC)", FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Opacity = 0.85 });
+        syncCardStack.Children.Add(syncRoleCombo);
+        syncCardStack.Children.Add(syncLeaderUrlBox);
+        syncCardStack.Children.Add(syncTokenBox);
+        syncCardStack.Children.Add(syncCuesToggle);
+        syncCardStack.Children.Add(syncDeltasToggle);
+        syncCardStack.Children.Add(syncBtnRow);
+        syncCardStack.Children.Add(syncStatusLabel);
+
+        var netPanel = new StackPanel { Spacing = 12, Padding = new Thickness(0, 10, 12, 10) };
+        netPanel.Children.Add(phoneRemoteSettingsCard);
+        netPanel.Children.Add(MakeAudioCard(syncCardStack));
+        netPanel.Children.Add(MakeAudioCard(busListStack));
+        netPanel.Children.Add(MakeAudioCard(padCardStack));
+        netPanel.Children.Add(new TextBlock { Text = "Endpoints: /remote • /stage • /stage?mode=chords • /captions • /v1/sync/* • /v1/*", FontSize = 11, Opacity = 0.78 });
         pivot.Items.Add(new PivotItem { Header = "Audio & Network", Content = new ScrollViewer { Content = netPanel } });
 
-        // 4. MIDI & Blackmagic Design (ProPresenter-Compatible MIDI + DeckLink SDI Key&Fill + ATEM)
+        // 4. MIDI & Blackmagic Design (ProPresenter-Compatible MIDI + Hardware DeckLink SDI Key&Fill + Live ATEM UDP)
         var midiCfg = _vm.GetMidiConfig();
         var midiEnableToggle = new ToggleSwitch { Header = "Enable MIDI Engine (WinMM / loopMIDI / rtpMIDI)", IsOn = midiCfg.Enabled != 0 };
         var midiChanBox = new ComboBox { Header = "MIDI Input Channel (0 = Omni / All)", Width = 220 };
@@ -1578,49 +2083,144 @@ public sealed partial class MainWindow : Window
         var midiTestBtn = new Button { Content = "Send Outbound Test Cue (Ch 1 · Note 60)" };
         midiTestBtn.Click += (_, _) => _vm.SendMidiMessage(0, 1, 60, 127);
 
+        var dlDevices = _vm.ListDeckLinkDevices();
         var dlCfg = _vm.GetDeckLinkConfig();
-        var bmNotice = new TextBlock
+        var dlStatusText = new TextBlock
         {
-            Text = "Blackmagic DeckLink hardware SDI output and ATEM switcher session handshake are not yet implemented. Use MIDI or NDI for live broadcast integration.",
-            FontSize = 11,
-            TextWrapping = TextWrapping.Wrap
+            Text = dlCfg.RuntimeAvailable != 0
+                ? $"Blackmagic Desktop Video detected ({dlDevices.Count} SDI device(s)). Frames submitted: {dlCfg.FramesSubmitted}."
+                : "Blackmagic Desktop Video driver not detected on this PC. Install Desktop Video to enable hardware SDI Key+Fill.",
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.85
         };
         var dlToggle = new ToggleSwitch
         {
-            Header = $"Blackmagic DeckLink / UltraStudio SDI Output ({(dlCfg.RuntimeAvailable != 0 ? "Driver Detected — Output Not Yet Implemented" : "Not Yet Implemented")})",
-            IsOn = false,
-            IsEnabled = false
+            Header = "Enable Blackmagic DeckLink / UltraStudio SDI Output",
+            IsOn = dlCfg.Enabled != 0
         };
-        var dlModeBox = new ComboBox { Header = "SDI Video Mode", Width = 220, IsEnabled = false };
+        var dlDeviceBox = new ComboBox { Header = "DeckLink SDI Output Device", Width = 320 };
+        if (dlDevices.Count == 0)
+        {
+            dlDeviceBox.Items.Add("No DeckLink / UltraStudio hardware detected");
+            dlDeviceBox.SelectedIndex = 0;
+        }
+        else
+        {
+            foreach (var d in dlDevices)
+                dlDeviceBox.Items.Add($"[{d.DeviceIndex}] {d.GetDisplayName()} ({(d.SupportsExternalKeying != 0 ? "Ext Key+Fill" : "SDI")})");
+            dlDeviceBox.SelectedIndex = Math.Clamp(dlCfg.OutputDeviceIndex, 0, dlDevices.Count - 1);
+        }
+
+        var dlModeBox = new ComboBox { Header = "SDI Video Mode", Width = 220 };
         string[] sdiModes = { "1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p30", "2160p59.94", "2160p60" };
         foreach (var sm in sdiModes) dlModeBox.Items.Add(sm);
         dlModeBox.SelectedIndex = Math.Max(0, Array.IndexOf(sdiModes, dlCfg.GetVideoMode()));
 
-        var dlKeyBox = new ComboBox { Header = "Alpha Keying Mode", Width = 340, IsEnabled = false };
+        var dlKeyBox = new ComboBox { Header = "Alpha Keying Mode", Width = 340 };
         dlKeyBox.Items.Add("Standard Single-Link SDI Program");
         dlKeyBox.Items.Add("External Key + Fill (Dual-Link SDI for ATEM)");
         dlKeyBox.Items.Add("Internal Hardware Keyer (DSK over SDI In)");
         dlKeyBox.SelectedIndex = Math.Clamp((int)dlCfg.KeyingMode, 0, 2);
 
-        var atemCfg = _vm.GetAtemConfig();
-        var atemIpBox = new TextBox { Header = "Blackmagic ATEM Switcher IP (Not Yet Implemented)", Text = atemCfg.GetIpAddress(), Width = 260, IsEnabled = false };
-        var atemCutBtn = new Button { Content = "ATEM Cut", IsEnabled = false };
-        var atemDskBtn = new Button { Content = "Toggle ATEM DSK 1", IsEnabled = false };
-        var atemBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        atemBtns.Children.Add(atemCutBtn);
-        atemBtns.Children.Add(atemDskBtn);
+        void ApplyDeckLink()
+        {
+            var c = _vm.GetDeckLinkConfig();
+            c.Enabled = (byte)(dlToggle.IsOn ? 1 : 0);
+            if (dlDevices.Count > 0 && dlDeviceBox.SelectedIndex >= 0 && dlDeviceBox.SelectedIndex < dlDevices.Count)
+                c.OutputDeviceIndex = dlDevices[dlDeviceBox.SelectedIndex].DeviceIndex;
+            if (dlModeBox.SelectedIndex >= 0 && dlModeBox.SelectedIndex < sdiModes.Length)
+                c.SetVideoMode(sdiModes[dlModeBox.SelectedIndex]);
+            c.KeyingMode = (byte)Math.Clamp(dlKeyBox.SelectedIndex, 0, 2);
+            _vm.SetDeckLinkConfig(c);
+            var updated = _vm.GetDeckLinkConfig();
+            dlStatusText.Text = updated.RuntimeAvailable != 0
+                ? $"Blackmagic Desktop Video ready ({dlDevices.Count} device(s)). Output {(updated.Enabled != 0 ? "ENABLED" : "off")} • Mode {updated.GetVideoMode()}."
+                : "Blackmagic Desktop Video driver not installed (configuration saved for when hardware is attached).";
+        }
+        dlToggle.Toggled += (_, _) => ApplyDeckLink();
+        dlDeviceBox.SelectionChanged += (_, _) => ApplyDeckLink();
+        dlModeBox.SelectionChanged += (_, _) => ApplyDeckLink();
+        dlKeyBox.SelectionChanged += (_, _) => ApplyDeckLink();
 
-        var devicesPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        // Live Blackmagic ATEM Switcher (3-way UDP Session Handshake + Reliable Commands)
+        var atemCfg = _vm.GetAtemConfig();
+        var atemIpBox = new TextBox { Header = "Blackmagic ATEM Switcher IP (UDP 9910)", Text = atemCfg.GetIpAddress(), Width = 240 };
+        var atemStatusText = new TextBlock { FontSize = 11.5, TextWrapping = TextWrapping.Wrap };
+        var atemConnectBtn = new Button { Content = "Connect ATEM" };
+        var atemDisconnectBtn = new Button { Content = "Disconnect" };
+        var atemCutBtn = new Button { Content = "Cut" };
+        var atemAutoBtn = new Button { Content = "Auto" };
+        var atemDskBtn = new Button { Content = "Toggle DSK 1" };
+
+        void RefreshAtemUi()
+        {
+            var c = _vm.GetAtemConfig();
+            atemStatusText.Text = c.Connected != 0
+                ? $"CONNECTED (Session 0x{c.SessionId:X4}) • PGM Cam {c.LastProgramInput} • PVW Cam {c.LastPreviewInput} • DSK1 {(c.Dsk1OnAir != 0 ? "ON AIR" : "Off")} • {c.GetLastStatus()}"
+                : $"Disconnected • {c.GetLastStatus()}";
+            atemDskBtn.Content = c.Dsk1OnAir != 0 ? "DSK 1: ON AIR" : "Toggle DSK 1";
+        }
+        RefreshAtemUi();
+
+        void SaveAtemIp()
+        {
+            var c = _vm.GetAtemConfig();
+            c.Enabled = 1;
+            c.SetIpAddress(atemIpBox.Text?.Trim() ?? "192.168.10.240");
+            _vm.SetAtemConfig(c);
+        }
+        atemIpBox.LostFocus += (_, _) => SaveAtemIp();
+        atemConnectBtn.Click += (_, _) =>
+        {
+            SaveAtemIp();
+            _vm.ConnectAtem();
+            RefreshAtemUi();
+        };
+        atemDisconnectBtn.Click += (_, _) =>
+        {
+            _vm.DisconnectAtem();
+            RefreshAtemUi();
+        };
+        atemCutBtn.Click += (_, _) => { _vm.SendAtemCommand("cut", 0); RefreshAtemUi(); };
+        atemAutoBtn.Click += (_, _) => { _vm.SendAtemCommand("auto", 0); RefreshAtemUi(); };
+        atemDskBtn.Click += (_, _) =>
+        {
+            var c = _vm.GetAtemConfig();
+            _vm.SendAtemCommand("dsk1", c.Dsk1OnAir != 0 ? 0 : 1);
+            RefreshAtemUi();
+        };
+
+        var atemConnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        atemConnRow.Children.Add(atemConnectBtn);
+        atemConnRow.Children.Add(atemDisconnectBtn);
+        atemConnRow.Children.Add(atemCutBtn);
+        atemConnRow.Children.Add(atemAutoBtn);
+        atemConnRow.Children.Add(atemDskBtn);
+
+        var atemCamRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        for (int cam = 1; cam <= 4; cam++)
+        {
+            int camNum = cam;
+            var camBtn = new Button { Content = $"PGM Cam {camNum}" };
+            camBtn.Click += (_, _) => { _vm.SendAtemCommand("program", camNum); RefreshAtemUi(); };
+            atemCamRow.Children.Add(camBtn);
+        }
+
+        var devicesPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 12, 10) };
         devicesPanel.Children.Add(midiEnableToggle);
         devicesPanel.Children.Add(midiChanBox);
         devicesPanel.Children.Add(midiOffsetBox);
         devicesPanel.Children.Add(midiTestBtn);
-        devicesPanel.Children.Add(bmNotice);
+        devicesPanel.Children.Add(dlStatusText);
         devicesPanel.Children.Add(dlToggle);
+        devicesPanel.Children.Add(dlDeviceBox);
         devicesPanel.Children.Add(dlModeBox);
         devicesPanel.Children.Add(dlKeyBox);
         devicesPanel.Children.Add(atemIpBox);
-        devicesPanel.Children.Add(atemBtns);
+        devicesPanel.Children.Add(atemStatusText);
+        devicesPanel.Children.Add(atemConnRow);
+        devicesPanel.Children.Add(atemCamRow);
         pivot.Items.Add(new PivotItem { Header = "MIDI & Blackmagic", Content = new ScrollViewer { Content = devicesPanel } });
 
         // 5. GPU & High-Refresh Video Engine
@@ -1673,7 +2273,7 @@ public sealed partial class MainWindow : Window
         advPanel.Children.Add(hdr10Toggle);
         advPanel.Children.Add(vsyncToggle);
         advPanel.Children.Add(new TextBlock { Text = $"Live Pipeline: {vtel.GetPixelFormat()} • {vtel.GetPacerMode()} • Dropped: {vtel.DroppedFrames}", FontSize = 11 });
-        advPanel.Children.Add(new TextBlock { Text = $"Prezent v1.4 • Core ABI v{EngineViewModel.ExpectedAbiVersion} • Direct3D 11.1 + CoreMIDI/WinMM + Blackmagic DeckLink/ATEM", FontSize = 11 });
+        advPanel.Children.Add(new TextBlock { Text = $"Prezent v1.6 • Core ABI v{EngineViewModel.ExpectedAbiVersion} • Direct3D 11.1 + WASAPI/MF + CoreMIDI/WinMM + Blackmagic DeckLink/ATEM + LAN Sync", FontSize = 11 });
         pivot.Items.Add(new PivotItem { Header = "GPU & Video", Content = new ScrollViewer { Content = advPanel } });
 
         // 6. Backups & Schedules (.pztbackup full config snapshots + .pztsched / .pztpkg schedule files)
@@ -1961,6 +2561,280 @@ public sealed partial class MainWindow : Window
         backupsPanel.Children.Add(MakeSettingsCard(scheduleCardStack));
         pivot.Items.Add(new PivotItem { Header = "Backups & Schedules", Content = new ScrollViewer { Content = backupsPanel } });
 
+        // 7. Planning Center Online (Services v2 OAuth2 PKCE) & Automated Service Intervals
+        var pcoOAuthCts = new CancellationTokenSource();
+        var pcoClientIdBox = new TextBox
+        {
+            Header = "Planning Center OAuth Application Client ID",
+            PlaceholderText = "Paste your Planning Center Developer App Client ID…",
+            Width = 420
+        };
+        var pcoStatusText = new TextBlock
+        {
+            Text = _vm.PcoStatusMessage,
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.88
+        };
+        var pcoSignInBtn = new Button
+        {
+            Content = "Sign In with Planning Center",
+            Background = cyanBr,
+            Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15))
+        };
+        var pcoRefreshBtn = new Button { Content = "Refresh Plans" };
+        var pcoDisconnectBtn = new Button { Content = "Disconnect" };
+
+        var pcoServiceTypeCombo = new ComboBox { Header = "Service Type", Width = 320 };
+        var pcoPlanList = new ListView { Height = 150, SelectionMode = ListViewSelectionMode.Single };
+        var pcoImportPlanBtn = new Button { Content = "Import Selected Plan into Schedule", IsEnabled = false };
+
+        void RefreshPcoLists()
+        {
+            pcoStatusText.Text = _vm.PcoStatusMessage;
+            pcoDisconnectBtn.IsEnabled = _vm.IsPcoConnected;
+            pcoRefreshBtn.IsEnabled = _vm.IsPcoConnected;
+
+            var prevStIdx = pcoServiceTypeCombo.SelectedIndex;
+            pcoServiceTypeCombo.Items.Clear();
+            foreach (var st in _vm.PcoServiceTypes) pcoServiceTypeCombo.Items.Add(st.Name);
+            if (_vm.PcoServiceTypes.Count > 0)
+                pcoServiceTypeCombo.SelectedIndex = Math.Clamp(prevStIdx < 0 ? 0 : prevStIdx, 0, _vm.PcoServiceTypes.Count - 1);
+
+            pcoPlanList.Items.Clear();
+            foreach (var pl in _vm.PcoUpcomingPlans)
+                pcoPlanList.Items.Add($"{pl.Dates} — {(string.IsNullOrWhiteSpace(pl.Title) ? "Untitled Plan" : pl.Title)}");
+            pcoImportPlanBtn.IsEnabled = false;
+        }
+
+        pcoPlanList.SelectionChanged += (_, _) =>
+            pcoImportPlanBtn.IsEnabled = pcoPlanList.SelectedIndex >= 0 && pcoPlanList.SelectedIndex < _vm.PcoUpcomingPlans.Count;
+
+        pcoServiceTypeCombo.SelectionChanged += async (_, _) =>
+        {
+            int idx = pcoServiceTypeCombo.SelectedIndex;
+            if (idx >= 0 && idx < _vm.PcoServiceTypes.Count)
+            {
+                await _vm.FetchPcoPlansAsync(_vm.PcoServiceTypes[idx].Id);
+                RefreshPcoLists();
+            }
+        };
+
+        pcoSignInBtn.Click += async (_, _) =>
+        {
+            var clientId = pcoClientIdBox.Text?.Trim() ?? "";
+            if (string.IsNullOrEmpty(clientId))
+            {
+                pcoStatusText.Text = "Enter your Planning Center OAuth Client ID first (Redirect URI: http://127.0.0.1:<port>/pco/callback).";
+                return;
+            }
+            var pkce = _vm.GeneratePcoPkce();
+            if (pkce is null || !_vm.StartPcoOAuthListener(pkce.State, out ushort port) || port == 0)
+            {
+                pcoStatusText.Text = "Could not start local OAuth callback listener.";
+                return;
+            }
+            var redirectUri = $"http://127.0.0.1:{port}/pco/callback";
+            var authUrl = _vm.BuildPcoOAuthUrl(clientId, redirectUri, pkce.Challenge, pkce.State);
+            pcoStatusText.Text = $"Waiting for Planning Center sign-in on {redirectUri}…";
+            pcoSignInBtn.IsEnabled = false;
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(authUrl) { UseShellExecute = true });
+                var deadline = DateTime.UtcNow.AddMinutes(3);
+                string? authCode = null;
+                while (DateTime.UtcNow < deadline && !pcoOAuthCts.IsCancellationRequested)
+                {
+                    if (_vm.PollPcoOAuthCode(out var code))
+                    {
+                        authCode = code;
+                        break;
+                    }
+                    await Task.Delay(250, pcoOAuthCts.Token);
+                }
+                _vm.StopPcoOAuthListener();
+                if (!string.IsNullOrEmpty(authCode))
+                {
+                    await _vm.ExchangePcoAuthorizationCodeAsync(clientId, authCode, pkce.Verifier, redirectUri);
+                    RefreshPcoLists();
+                }
+                else if (!pcoOAuthCts.IsCancellationRequested)
+                {
+                    pcoStatusText.Text = "Planning Center sign-in timed out. Try again.";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _vm.StopPcoOAuthListener();
+            }
+            catch (Exception ex)
+            {
+                _vm.StopPcoOAuthListener();
+                pcoStatusText.Text = $"Planning Center sign-in failed: {ex.Message}";
+            }
+            finally
+            {
+                pcoSignInBtn.IsEnabled = true;
+            }
+        };
+
+        pcoRefreshBtn.Click += async (_, _) =>
+        {
+            await _vm.FetchPcoServiceTypesAsync();
+            RefreshPcoLists();
+        };
+
+        pcoDisconnectBtn.Click += (_, _) =>
+        {
+            _vm.DisconnectPco();
+            RefreshPcoLists();
+        };
+
+        pcoImportPlanBtn.Click += async (_, _) =>
+        {
+            int idx = pcoPlanList.SelectedIndex;
+            if (idx < 0 || idx >= _vm.PcoUpcomingPlans.Count) return;
+            var plan = _vm.PcoUpcomingPlans[idx];
+            pcoImportPlanBtn.IsEnabled = false;
+            try
+            {
+                var res = await _vm.ImportPcoPlanAsync(plan.ServiceTypeId, plan.Id);
+                pcoStatusText.Text = _vm.PcoStatusMessage;
+                if (res.Ok != 0) ShowNotice(_vm.PcoStatusMessage);
+            }
+            finally
+            {
+                pcoImportPlanBtn.IsEnabled = pcoPlanList.SelectedIndex >= 0;
+            }
+        };
+
+        RefreshPcoLists();
+
+        var pcoBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        pcoBtnRow.Children.Add(pcoSignInBtn);
+        pcoBtnRow.Children.Add(pcoRefreshBtn);
+        pcoBtnRow.Children.Add(pcoDisconnectBtn);
+
+        var pcoCardStack = new StackPanel { Spacing = 10 };
+        pcoCardStack.Children.Add(new TextBlock { Text = "PLANNING CENTER ONLINE (SERVICES v2 • OAUTH2 PKCE + DPAPI)", FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Opacity = 0.85 });
+        pcoCardStack.Children.Add(pcoClientIdBox);
+        pcoCardStack.Children.Add(pcoBtnRow);
+        pcoCardStack.Children.Add(pcoStatusText);
+        pcoCardStack.Children.Add(pcoServiceTypeCombo);
+        pcoCardStack.Children.Add(pcoPlanList);
+        pcoCardStack.Children.Add(pcoImportPlanBtn);
+
+        // Automated Wall-Clock Service Intervals Card
+        var intervalsRowsHost = new StackPanel { Spacing = 6 };
+        var intNameBox = new TextBox { Header = "Interval Name", PlaceholderText = "e.g. Sunday Countdown", Width = 190 };
+        var intDayCombo = new ComboBox { Header = "Day", Width = 120 };
+        intDayCombo.Items.Add("Every Day");
+        intDayCombo.Items.Add("Sunday");
+        intDayCombo.Items.Add("Monday");
+        intDayCombo.Items.Add("Tuesday");
+        intDayCombo.Items.Add("Wednesday");
+        intDayCombo.Items.Add("Thursday");
+        intDayCombo.Items.Add("Friday");
+        intDayCombo.Items.Add("Saturday");
+        intDayCombo.SelectedIndex = 1;
+
+        var intHourBox = new NumberBox { Header = "Hour (0–23)", Minimum = 0, Maximum = 23, Value = 9, Width = 96, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+        var intMinBox = new NumberBox { Header = "Min", Minimum = 0, Maximum = 59, Value = 55, Width = 86, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+        var intActionCombo = new ComboBox { Header = "Action", Width = 145 };
+        string[] intervalActions = { "timer_start", "timer_reset", "macro", "worship_pad" };
+        intActionCombo.Items.Add("Start Timer");
+        intActionCombo.Items.Add("Reset Timer");
+        intActionCombo.Items.Add("Trigger Macro");
+        intActionCombo.Items.Add("Start Worship Pad");
+        intActionCombo.SelectedIndex = 0;
+
+        var intTargetBox = new TextBox { Header = "Target ID / Key", Text = "timer_countdown", Width = 145 };
+        var intAddBtn = new Button { Content = "Add Interval", VerticalAlignment = VerticalAlignment.Bottom };
+
+        void RefreshIntervalsUi()
+        {
+            _vm.RefreshServiceIntervals();
+            intervalsRowsHost.Children.Clear();
+            if (_vm.ServiceIntervals.Count == 0)
+            {
+                intervalsRowsHost.Children.Add(new TextBlock
+                {
+                    Text = "No automated service intervals configured yet. Add one below to trigger countdowns, macros, or worship pads automatically at service time.",
+                    FontSize = 12,
+                    TextWrapping = TextWrapping.Wrap,
+                    Opacity = 0.75
+                });
+                return;
+            }
+            foreach (var iv in _vm.ServiceIntervals.ToList())
+            {
+                var ivId = iv.Id;
+                var row = new Grid { ColumnSpacing = 8 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var info = new TextBlock
+                {
+                    Text = $"{iv.WeekdayLabel} {iv.FormattedTime}  •  {iv.Name}  ({iv.ActionKind} → {iv.TargetId})",
+                    FontSize = 12.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                Grid.SetColumn(info, 0);
+
+                var delBtn = new Button { Content = "Remove", Padding = new Thickness(8, 3, 8, 3) };
+                delBtn.Click += (_, _) =>
+                {
+                    _vm.DeleteServiceInterval(ivId);
+                    RefreshIntervalsUi();
+                };
+                Grid.SetColumn(delBtn, 1);
+
+                row.Children.Add(info);
+                row.Children.Add(delBtn);
+                intervalsRowsHost.Children.Add(row);
+            }
+        }
+
+        intAddBtn.Click += (_, _) =>
+        {
+            var name = string.IsNullOrWhiteSpace(intNameBox.Text) ? "Service Trigger" : intNameBox.Text.Trim();
+            int weekday = intDayCombo.SelectedIndex <= 0 ? -1 : intDayCombo.SelectedIndex - 1;
+            int hr = Math.Clamp((int)Math.Round(double.IsNaN(intHourBox.Value) ? 9 : intHourBox.Value), 0, 23);
+            int mn = Math.Clamp((int)Math.Round(double.IsNaN(intMinBox.Value) ? 0 : intMinBox.Value), 0, 59);
+            var action = intActionCombo.SelectedIndex >= 0 && intActionCombo.SelectedIndex < intervalActions.Length
+                ? intervalActions[intActionCombo.SelectedIndex]
+                : "timer_start";
+            var target = string.IsNullOrWhiteSpace(intTargetBox.Text) ? "timer_countdown" : intTargetBox.Text.Trim();
+            _vm.SaveServiceInterval(new ServiceIntervalDto("", name, weekday, hr, mn, true, action, target));
+            intNameBox.Text = "";
+            RefreshIntervalsUi();
+        };
+
+        RefreshIntervalsUi();
+
+        var intFormRow1 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        intFormRow1.Children.Add(intNameBox);
+        intFormRow1.Children.Add(intDayCombo);
+        intFormRow1.Children.Add(intHourBox);
+        intFormRow1.Children.Add(intMinBox);
+
+        var intFormRow2 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        intFormRow2.Children.Add(intActionCombo);
+        intFormRow2.Children.Add(intTargetBox);
+        intFormRow2.Children.Add(intAddBtn);
+
+        var intervalsCardStack = new StackPanel { Spacing = 10 };
+        intervalsCardStack.Children.Add(new TextBlock { Text = "AUTOMATED SERVICE INTERVALS (WALL-CLOCK SCHEDULER)", FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Opacity = 0.85 });
+        intervalsCardStack.Children.Add(intervalsRowsHost);
+        intervalsCardStack.Children.Add(intFormRow1);
+        intervalsCardStack.Children.Add(intFormRow2);
+
+        var pcoIntervalsPanel = new StackPanel { Spacing = 14, Padding = new Thickness(0, 10, 12, 10) };
+        pcoIntervalsPanel.Children.Add(MakeSettingsCard(pcoCardStack));
+        pcoIntervalsPanel.Children.Add(MakeSettingsCard(intervalsCardStack));
+        pivot.Items.Add(new PivotItem { Header = "PCO & Intervals", Content = new ScrollViewer { Content = pcoIntervalsPanel } });
+
         var dlg = new ContentDialog
         {
             Title = "Prezent Settings",
@@ -1970,17 +2844,37 @@ public sealed partial class MainWindow : Window
         dlg.Resources["ContentDialogMaxWidth"] = pivotW + 64;
         dlg.Resources["ContentDialogMaxHeight"] = pivotH + 140;
         // Another dialog is up, so this one will not be shown: the hook belongs to the Settings already open.
-        if (_dialogOpen) return;
+        if (_dialogOpen)
+        {
+            pcoOAuthCts.Dispose();
+            return;
+        }
         _refreshDisplayPicker = screenStudio.RefreshExternalState;
         _refreshPhoneRemoteSettings = refreshNetQr;
+        settingsDialogRef = dlg;
         try
         {
             await ShowDialogAsync(dlg);
         }
         finally
         {
+            pcoOAuthCts.Cancel();
+            pcoOAuthCts.Dispose();
+            _vm.StopPcoOAuthListener();
             _refreshDisplayPicker = null;
             _refreshPhoneRemoteSettings = null;
+        }
+        if (launchThemeDesignerAfterSettings)
+        {
+            await ShowThemeDesignerAsync();
+        }
+        else if (launchStageLayoutAfterSettings)
+        {
+            await ShowStageLayoutEditorAsync();
+        }
+        else if (launchWatchFoldersAfterSettings)
+        {
+            await ShowWatchFoldersDialogAsync();
         }
     }
 
@@ -2128,6 +3022,40 @@ public sealed partial class MainWindow : Window
     private void OnToggleAudienceOutput(object sender, RoutedEventArgs e) =>
         _vm.ToggleAudienceOutput(_vm.IsAudienceOutputOpen ? -1 : ResolveAudienceDisplayIndex(_vm.ListDisplays()));
 
+    private void OnToggleStageDisplayOutput(object sender, RoutedEventArgs e)
+    {
+        _vm.ToggleScreenOutput("screen_stage");
+        _refreshDisplayPicker?.Invoke();
+    }
+
+    private void OnEnableAllAssignedScreens(object sender, RoutedEventArgs e)
+    {
+        int n = _vm.OpenAllAssignedScreenOutputs();
+        if (n > 0) ShowNotice($"Enabled {n} physical screen output{(n == 1 ? "" : "s")}");
+        _refreshDisplayPicker?.Invoke();
+    }
+
+    private void OnPlayForegroundVideo(object sender, RoutedEventArgs e) =>
+        RunGuarded("foreground video", () => PickAndPlayMediaAsync(isForeground: true));
+
+    private void OnPlayBackgroundMedia(object sender, RoutedEventArgs e) =>
+        RunGuarded("background media", () => PickAndPlayMediaAsync(isForeground: false));
+
+    private async Task PickAndPlayMediaAsync(bool isForeground)
+    {
+        var path = isForeground
+            ? await PickOpenFileAsync(".mp4", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".m4v")
+            : await PickOpenFileAsync(".mp4", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".m4v", ".png", ".jpg", ".jpeg", ".bmp", ".webp");
+        if (string.IsNullOrEmpty(path)) return;
+        var endAction = isForeground ? PrezentMediaEndAction.Clear : PrezentMediaEndAction.Hold;
+        if (_vm.SetActiveMedia(path, isForeground, endAction))
+        {
+            ShowNotice(isForeground
+                ? $"Playing foreground video “{Path.GetFileName(path)}”"
+                : $"Set background media “{Path.GetFileName(path)}”");
+        }
+    }
+
     private void OnOpenUrlLyricEditor(object sender, RoutedEventArgs e) => RunGuarded("lyric editor", ShowUrlLyricEditorDialogAsync);
 
     private async Task ShowUrlLyricEditorDialogAsync()
@@ -2244,5 +3172,121 @@ public sealed partial class MainWindow : Window
                 GetMaxLines(),
                 addToSchedule: result == ContentDialogResult.Primary);
         }
+    }
+
+    // ---- Phase D (ABI v16) Command Handlers: Undo/Redo, Pre-Flight Check, Watch Folders, Stage Layout, Live Captions & Volunteer Booth Lock ----
+
+    private void UpdateUndoRedoAndLockUi()
+    {
+        bool locked = _vm.IsBoothLocked;
+        UndoMenuItem.IsEnabled = !locked && _vm.CanUndo;
+        UndoMenuItem.Text = string.IsNullOrEmpty(_vm.UndoLabel) ? "Undo" : $"Undo {_vm.UndoLabel}";
+        RedoMenuItem.IsEnabled = !locked && _vm.CanRedo;
+        RedoMenuItem.Text = string.IsNullOrEmpty(_vm.RedoLabel) ? "Redo" : $"Redo {_vm.RedoLabel}";
+
+        ClearScheduleMenuItem.IsEnabled = !locked;
+        CreateBackupMenuItem.IsEnabled = !locked;
+        RestoreBackupMenuItem.IsEnabled = !locked;
+        ThemeDesignerMenuItem.IsEnabled = !locked;
+        StageLayoutMenuItem.IsEnabled = !locked;
+        SettingsMenuItem.IsEnabled = !locked;
+        ThemesToolbarButton.IsEnabled = !locked;
+        ReflowToolbarButton.IsEnabled = !locked;
+        SettingsToolbarButton.IsEnabled = !locked;
+
+        BoothLockLabel.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
+        BoothLockGlyph.Glyph = locked ? "\uE72E" : "\uE785";
+        BoothLockMenuItem.Text = locked ? "Unlock Volunteer Booth Mode…" : "Enable Volunteer Booth Lock…";
+    }
+
+    private void OnUndo(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBoothLocked) return;
+        var lbl = _vm.PerformUndo();
+        if (lbl is not null) ShowNotice(string.IsNullOrEmpty(lbl) ? "Undid last edit" : $"Undo: {lbl}");
+        UpdateUndoRedoAndLockUi();
+    }
+
+    private void OnRedo(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBoothLocked) return;
+        var lbl = _vm.PerformRedo();
+        if (lbl is not null) ShowNotice(string.IsNullOrEmpty(lbl) ? "Redid edit" : $"Redo: {lbl}");
+        UpdateUndoRedoAndLockUi();
+    }
+
+    private void OnOpenPreflightCheck(object sender, RoutedEventArgs e) =>
+        RunGuarded("preflight check", ShowPreflightCheckAsync);
+
+    private async Task ShowPreflightCheckAsync()
+    {
+        string? pendingHint = null;
+        var dlg = PreflightCheckDialog.CreatePreflightDialog(
+            _vm,
+            _vm.ListDisplays(),
+            hint => pendingHint = hint);
+        await ShowDialogAsync(dlg);
+        if (!string.IsNullOrEmpty(pendingHint))
+        {
+            switch (pendingHint)
+            {
+                case "open_screens":
+                    await ShowSettingsDialogAsync(1);
+                    break;
+                case "open_settings_general":
+                    await ShowSettingsDialogAsync(0);
+                    break;
+                case "open_network":
+                    await ShowSettingsDialogAsync(2);
+                    break;
+            }
+        }
+    }
+
+    private void OnOpenWatchFolders(object sender, RoutedEventArgs e) =>
+        RunGuarded("watch folders", ShowWatchFoldersDialogAsync);
+
+    private async Task ShowWatchFoldersDialogAsync()
+    {
+        var dlg = MediaWatchFoldersDialog.Create(_vm, PickFolderAsync, ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
+
+    private void OnOpenStageLayoutEditor(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBoothLocked) return;
+        RunGuarded("stage layout editor", ShowStageLayoutEditorAsync);
+    }
+
+    private async Task ShowStageLayoutEditorAsync()
+    {
+        var dlg = StageLayoutEditorDialog.Create(_vm, ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
+
+    private void OnOpenLiveCaptions(object sender, RoutedEventArgs e) =>
+        RunGuarded("live captions", ShowLiveCaptionsDialogAsync);
+
+    private async Task ShowLiveCaptionsDialogAsync()
+    {
+        var dlg = WindowsLiveCaptionsBridge.CreateDialog(
+            _vm,
+            _liveCaptionsBridge,
+            LocalNetworkAddress(),
+            _stageServerPort,
+            _stageServerPort != 0,
+            () => OnToggleStageServer(this, new RoutedEventArgs()),
+            ShowNotice);
+        await ShowDialogAsync(dlg);
+    }
+
+    private void OnOpenBoothLock(object sender, RoutedEventArgs e) =>
+        RunGuarded("booth lock", ShowBoothLockDialogAsync);
+
+    private async Task ShowBoothLockDialogAsync()
+    {
+        var dlg = PreflightCheckDialog.CreateBoothLockDialog(_vm, ShowNotice, UpdateUndoRedoAndLockUi);
+        await ShowDialogAsync(dlg);
+        UpdateUndoRedoAndLockUi();
     }
 }

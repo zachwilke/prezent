@@ -718,6 +718,44 @@ int main() {
     EXPECT_TRUE(last_notice(renderer).serial == rec_serial);  // a normal recording reports no problem
 #endif
 
+    // ---- Phase B (Tier 1.3 + Tier 1.4): Multi-Output NDI Routing & Media Transport Controls ----
+    {
+        char ndi_scr[64]{};
+        EXPECT_TRUE(prezent_render_get_ndi_screen_id(renderer, ndi_scr, sizeof(ndi_scr)) == PREZENT_OK);
+        EXPECT_TRUE(std::string(ndi_scr) == "screen_livestream");
+        EXPECT_TRUE(prezent_render_set_ndi_screen_id(renderer, "screen_stage") == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_ndi_screen_id(renderer, ndi_scr, sizeof(ndi_scr)) == PREZENT_OK);
+        EXPECT_TRUE(std::string(ndi_scr) == "screen_stage");
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_set_ndi_screen_id(renderer, "screen_livestream") == PREZENT_OK);
+
+        PrezentScreenOutputInfo outputs[8]{};
+        EXPECT_TRUE(prezent_render_list_active_outputs(renderer, outputs, 8) == 0);
+        EXPECT_TRUE(prezent_render_open_screen_output(renderer, "", 0, nullptr) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_close_screen_output(renderer, "screen_stage") == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_close_all_screen_outputs(renderer) == PREZENT_OK);
+
+        // Media transport state & control calls (even when idle, never crash and persist volume/trim/end_action)
+        PrezentMediaTransportState mt{};
+        EXPECT_TRUE(prezent_render_get_media_transport_state(renderer, &mt) == PREZENT_OK);
+        EXPECT_TRUE(mt.is_video == 0);
+        EXPECT_TRUE(prezent_render_media_set_volume(renderer, 0.72f) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_media_set_muted(renderer, false) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_media_set_loop(renderer, false) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_media_set_trim(renderer, 1.0, 10.0) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_media_set_end_action(renderer, PREZENT_MEDIA_END_NEXT_SLIDE) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_media_pause(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_media_seek(renderer, 2.0) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_media_play(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_media_transport_state(renderer, &mt) == PREZENT_OK);
+        EXPECT_TRUE(mt.volume > 0.70f && mt.volume < 0.74f);
+        // Remote media command drained cleanly inside present_frame
+        EXPECT_TRUE(prezent_enqueue_media_command(core, PREZENT_MEDIA_CMD_SET_VOLUME, 0.55, false) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_media_transport_state(renderer, &mt) == PREZENT_OK);
+        EXPECT_TRUE(mt.volume > 0.53f && mt.volume < 0.57f);
+    }
+
     prezent_render_destroy(renderer);
     prezent_engine_destroy(core);
 

@@ -33,6 +33,8 @@ public enum PrezentQRCodeGenerator {
 public enum PhoneRemoteQRTarget: String, CaseIterable, Identifiable {
     case remote = "Phone Remote"
     case stage = "Stage Display"
+    case chords = "Chords"
+    case captions = "Captions"
 
     public var id: String { rawValue }
 }
@@ -53,8 +55,10 @@ public struct PhoneRemoteQRPanelView: View {
 
     private var activeURL: String {
         switch target {
-        case .remote: return store.remoteControlURL
-        case .stage:  return store.stageDisplayURL
+        case .remote:   return store.remoteControlURL
+        case .stage:    return store.stageDisplayURL
+        case .chords:   return store.musicianChordsURL
+        case .captions: return store.liveCaptionsURL
         }
     }
 

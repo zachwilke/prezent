@@ -1,0 +1,226 @@
+name: Prezent Signed Release Pipeline
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.6.0)'
+        required: false
+        default: '1.6.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build & Package macOS (.dmg + Sparkle appcast.xml)
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ github.event.inputs.version || '1.6.0' }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install native build dependencies
+        run: brew install sqlite cmake pkg-config harfbuzz freetype
+
+      - name: Verify brand assets
+        run: python3 assets/brand/generate_assets.py
+
+      - name: Import Apple Developer ID signing certificate (if configured)
+        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || 'prezent-temp-keychain' }}
+        run: |
+          CERT_PATH="$RUNNER_TEMP/prezent_signing.p12"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security import "$CERT_PATH" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          rm -f "$CERT_PATH"
+
+      - name: Configure Apple Notarization profile (if configured)
+        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '' }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials "prezent-notary" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --keychain build.keychain
+          echo "APPLE_NOTARY_PROFILE=prezent-notary" >> "$GITHUB_ENV"
+
+      - name: Build self-contained Prezent.app & DMG
+        env:
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+        run: |
+          chmod +x packaging/macos/build_dmg.sh
+          ./packaging/macos/build_dmg.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Generate Sparkle 2 appcast.xml & SHA-256 checksum
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          DMG="dist/macos/Prezent-${VER}-macOS.dmg"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          python3 packaging/macos/generate_appcast.py \
+            --version "${VER}" \
+            --dmg "${DMG}" \
+            --download-url "${BASE_URL}/Prezent-${VER}-macOS.dmg" \
+            --channel-link "https://github.com/${GITHUB_REPOSITORY}/releases" \
+            --output "dist/macos/appcast.xml"
+          (cd dist/macos && shasum -a 256 "Prezent-${VER}-macOS.dmg" > "Prezent-${VER}-macOS.dmg.sha256")
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/macos/Prezent-*.dmg
+            dist/macos/Prezent-*.dmg.sha256
+            dist/macos/appcast.xml
+
+  release-windows:
+    name: Build & Package Windows x64 (MSIX + .appinstaller + Portable ZIP)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $ver = "${{ github.event.inputs.version }}"
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.6.0" }
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install SQLite3, HarfBuzz & FreeType via vcpkg
+        shell: pwsh
+        run: vcpkg install sqlite3:x64-windows harfbuzz:x64-windows freetype:x64-windows
+
+      - name: Decode Windows Authenticode PFX (if configured)
+        if: ${{ secrets.WIN_CODESIGN_PFX_BASE64 != '' }}
+        shell: pwsh
+        env:
+          WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "prezent_codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CODESIGN_PFX_BASE64))
+          "WIN_CODESIGN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Package Windows MSIX & portable release
+        shell: pwsh
+        env:
+          WIN_CODESIGN_PASSWORD: ${{ secrets.WIN_CODESIGN_PASSWORD }}
+        run: |
+          pwsh -File packaging/windows/package_msix.ps1 -Version "${{ steps.meta.outputs.version }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $outDir = "dist/windows-release"
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+
+          $msix = Get-ChildItem "dist/windows-msix" -Recurse -Filter *.msix | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $msixDest = Join-Path $outDir "Prezent-$ver-win-x64.msix"
+          Copy-Item $msix.FullName $msixDest -Force
+
+          $zipDest = Join-Path $outDir "Prezent-$ver-win-x64-portable.zip"
+          Compress-Archive -Path "dist/windows/*" -DestinationPath $zipDest -Force
+
+          $publisher = "CN=Prezent"
+          if ($env:WIN_CODESIGN_PFX -and (Test-Path $env:WIN_CODESIGN_PFX)) {
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($env:WIN_CODESIGN_PFX, $env:WIN_CODESIGN_PASSWORD)
+            $publisher = $cert.Subject
+          }
+          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
+          python packaging/windows/generate_appinstaller.py `
+            --version $ver `
+            --publisher "$publisher" `
+            --appinstaller-uri "$baseUrl/Prezent.appinstaller" `
+            --msix-uri "$baseUrl/Prezent-$ver-win-x64.msix" `
+            --output (Join-Path $outDir "Prezent.appinstaller")
+
+          foreach ($f in @($msixDest, $zipDest)) {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $f -Leaf)" | Out-File -FilePath "$f.sha256" -Encoding ascii
+          }
+
+          if ($env:WIN_CODESIGN_PFX -and (Test-Path $env:WIN_CODESIGN_PFX)) {
+            Remove-Item $env:WIN_CODESIGN_PFX -Force
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/windows-release/Prezent-*.msix
+            dist/windows-release/Prezent-*.msix.sha256
+            dist/windows-release/Prezent-*-portable.zip
+            dist/windows-release/Prezent-*-portable.zip.sha256
+            dist/windows-release/Prezent.appinstaller
+
+  publish-release:
+    name: Publish GitHub Release & Auto-Update Manifests
+    needs: [ release-macos, release-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 > SHA256SUMS.txt
+          ls -la
+
+      - name: Publish GitHub Release
+        if: ${{ github.ref_type == 'tag' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/Prezent-*.dmg
+            release-assets/Prezent-*.msix
+            release-assets/Prezent-*-portable.zip
+            release-assets/appcast.xml
+            release-assets/Prezent.appinstaller
+            release-assets/SHA256SUMS.txt

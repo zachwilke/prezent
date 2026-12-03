@@ -78,6 +78,12 @@ void LiveCaptionBuffer::push(std::string_view text, bool is_final) {
     if (is_final) {
         last_final_ = cleaned;
         current_partial_.clear();
+        if (history_.empty() || history_.back() != cleaned) {
+            history_.push_back(cleaned);
+            if (history_.size() > 12) {
+                history_.erase(history_.begin(), history_.begin() + static_cast<ptrdiff_t>(history_.size() - 12));
+            }
+        }
     } else {
         current_partial_ = cleaned;
     }
@@ -86,6 +92,15 @@ void LiveCaptionBuffer::push(std::string_view text, bool is_final) {
 void LiveCaptionBuffer::clear() {
     last_final_.clear();
     current_partial_.clear();
+    history_.clear();
+}
+
+std::vector<std::string> LiveCaptionBuffer::recent_transcript_lines() const {
+    std::vector<std::string> out = history_;
+    if (!current_partial_.empty()) {
+        out.push_back(current_partial_);
+    }
+    return out;
 }
 
 std::string LiveCaptionBuffer::formatted_two_line_window() const {

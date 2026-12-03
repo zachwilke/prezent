@@ -140,6 +140,49 @@ public struct ShowControlPanel: View {
                 }
             }
 
+            // Ambient Worship Pads (12-key zero-dependency synth with 2-second equal-power crossfade)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("WORSHIP PADS")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                    if store.worshipPad.active {
+                        Text("KEY OF \(store.worshipPad.keyName)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                    }
+                    Spacer()
+                    if store.worshipPad.active {
+                        BoothIconButton(systemImage: "stop.fill", label: "Fade", tooltip: "Smooth 2s Pad Fade Out", tint: BrandTokens.Semantic.tallyLive.swiftUIColor, isProminent: true) {
+                            store.stopWorshipPad()
+                        }
+                    }
+                }
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 6), spacing: 4) {
+                    ForEach(WorshipPadModel.allKeys, id: \.self) { key in
+                        let active = store.worshipPad.active && store.worshipPad.keyName == key
+                        Button(action: {
+                            if active { store.stopWorshipPad() } else { store.startWorshipPad(key: key, busId: selectedAudioBusId) }
+                        }) {
+                            Text(key)
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                                .foregroundColor(active ? Color.black : BrandTokens.Surface.textPrimary.swiftUIColor)
+                                .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(6)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor.opacity(0.6))
+            .cornerRadius(6)
+
+            Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
+
             if store.audioTracks.isEmpty {
                 Text("Drop WAV, MP3, or M4A tracks from Finder here (or click +) to route to your audio buses.")
                     .font(.system(size: 11))

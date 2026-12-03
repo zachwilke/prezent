@@ -31,6 +31,7 @@ public:
     bool start_sender(const std::string& source_name);
     void stop_sender();
     bool send_rgba_frame(const uint8_t* rgba, uint32_t width, uint32_t height, int32_t fps_n = 60, int32_t fps_d = 1);
+    bool send_audio_f32_interleaved(const float* interleaved, int32_t sample_rate, int32_t channels, int32_t num_samples);
 
     bool is_runtime_available() const { return loaded_; }
     bool is_sender_active() const { return sender_ != nullptr; }

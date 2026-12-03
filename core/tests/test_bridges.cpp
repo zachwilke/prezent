@@ -5,6 +5,7 @@
 // CoreMIDI endpoints). MidiEngine is driven directly through its byte-level entry points.
 #include "prezent/prezent_c.h"
 
+#include "audio/worship_pad_synth.hpp"
 #include "broadcast/decklink_engine.hpp"
 #include "broadcast/ndi_dynamic.hpp"
 #include "db/database.hpp"
@@ -33,8 +34,15 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <arpa/inet.h>
 #include <dlfcn.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#else
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #endif
 
 namespace {
@@ -780,6 +788,134 @@ void test_osc_artnet_and_midi_stage_only() {
     EXPECT_EQ(fired, "toggle_stage_only");
 }
 
+void test_phaseC_atem_udp_handshake_and_worship_pad_dsp() {
+    // 1. Real Blackmagic ATEM 3-way UDP handshake + reliable command + PrgI feedback against mock loopback responder
+#ifndef _WIN32
+    int srv = socket(AF_INET, SOCK_DGRAM, 0);
+    EXPECT_TRUE(srv >= 0);
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = htons(0);
+    EXPECT_EQ(bind(srv, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)), 0);
+    socklen_t alen = sizeof(bind_addr);
+    EXPECT_EQ(getsockname(srv, reinterpret_cast<sockaddr*>(&bind_addr), &alen), 0);
+    const uint16_t mock_port = ntohs(bind_addr.sin_port);
+
+    std::atomic<bool> saw_syn{false};
+    std::atomic<bool> saw_ack{false};
+    std::atomic<bool> saw_cpgi{false};
+    std::atomic<int> prog_input_received{0};
+
+    std::thread responder([&]() {
+        uint8_t buf[512]{};
+        for (int step = 0; step < 6; ++step) {
+            pollfd pfd{srv, POLLIN, 0};
+            if (poll(&pfd, 1, 800) <= 0) break;
+            sockaddr_in peer{};
+            socklen_t plen = sizeof(peer);
+            const ssize_t n = recvfrom(srv, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&peer), &plen);
+            if (n < 12) continue;
+            const uint8_t flags = static_cast<uint8_t>(buf[0] & 0xF8u);
+            if (flags == 0x10) {
+                saw_syn.store(true);
+                // Reply with Hello assigning session_id 0x1234
+                uint8_t reply[20]{};
+                reply[0] = 0x10;
+                reply[1] = 20;
+                reply[2] = 0x12;
+                reply[3] = 0x34;
+                reply[12] = 0x02;
+                (void)sendto(srv, reply, sizeof(reply), 0, reinterpret_cast<const sockaddr*>(&peer), plen);
+            } else if (flags == 0x80) {
+                saw_ack.store(true);
+            } else if ((flags & 0x08) != 0 && n >= 24) {
+                if (std::memcmp(&buf[16], "CPgI", 4) == 0) {
+                    saw_cpgi.store(true);
+                    const int in_num = (static_cast<int>(buf[22]) << 8) | buf[23];
+                    prog_input_received.store(in_num);
+                    // Send ACK + PrgI confirmation back
+                    uint8_t fb[24]{};
+                    fb[0] = 0x08;
+                    fb[1] = 24;
+                    fb[2] = 0x12;
+                    fb[3] = 0x34;
+                    fb[11] = 1;
+                    fb[12] = 0x00;
+                    fb[13] = 0x0C;
+                    std::memcpy(&fb[16], "PrgI", 4);
+                    fb[22] = buf[22];
+                    fb[23] = buf[23];
+                    (void)sendto(srv, fb, sizeof(fb), 0, reinterpret_cast<const sockaddr*>(&peer), plen);
+                }
+            }
+        }
+    });
+
+    prezent::broadcast::DeckLinkEngine dl;
+    prezent::broadcast::AtemSwitcherConfig acfg;
+    acfg.enabled = true;
+    acfg.ip_address = "127.0.0.1";
+    acfg.port = mock_port;
+    dl.set_atem_config(acfg);
+    EXPECT_TRUE(dl.connect_atem());
+    auto live_cfg = dl.atem_config();
+    EXPECT_TRUE(live_cfg.connected);
+    EXPECT_EQ(live_cfg.session_id, static_cast<uint16_t>(0x1234));
+    EXPECT_TRUE(dl.send_atem_command("program", 3));
+    live_cfg = dl.atem_config();
+    EXPECT_EQ(live_cfg.last_program_input, 3);
+    dl.disconnect_atem();
+    EXPECT_TRUE(!dl.atem_config().connected);
+
+    responder.join();
+    close(srv);
+    EXPECT_TRUE(saw_syn.load() && saw_ack.load() && saw_cpgi.load());
+    EXPECT_EQ(prog_input_received.load(), 3);
+#endif
+
+    // 2. Worship Pad Synthesizer + Key Normalization + Crossfade + Stereo Delay + Multi-Channel Bus Map
+    EXPECT_EQ(prezent::audio::WorshipPadSynth::normalize_key_name("gb"), "F#");
+    EXPECT_EQ(prezent::audio::WorshipPadSynth::normalize_key_name("d#"), "Eb");
+    EXPECT_EQ(prezent::audio::WorshipPadSynth::normalize_key_name("invalid"), "");
+
+    prezent::audio::WorshipPadSynth pad;
+    EXPECT_TRUE(pad.start("G", 0.7f, 100, "bus_foh"));
+    EXPECT_TRUE(pad.is_audible());
+    std::vector<float> pcm(2048 * 2, 0.0f);
+    pad.render_interleaved_stereo(pcm.data(), 2048, 48000);
+    float max_amp = 0.0f;
+    for (float s : pcm) {
+        EXPECT_TRUE(std::isfinite(s) && std::fabs(s) <= 1.0f);
+        max_amp = std::max(max_amp, std::fabs(s));
+    }
+    EXPECT_TRUE(max_amp > 0.05f);
+
+    // Crossfade smoothly to Key of A -> stays bounded & non-silent
+    EXPECT_TRUE(pad.start("A", 0.7f, 100, "bus_stream"));
+    EXPECT_EQ(pad.status().key_name, "A");
+    pad.render_interleaved_stereo(pcm.data(), 2048, 48000);
+    for (float s : pcm) EXPECT_TRUE(std::isfinite(s) && std::fabs(s) <= 1.0f);
+
+    // Stereo Delay Line (10 ms @ 48kHz = 480 frames) delays impulse accurately
+    prezent::audio::StereoDelayLine dl_line;
+    dl_line.configure(48000, 10);
+    std::vector<float> imp(600 * 2, 0.0f);
+    imp[0] = 1.0f; imp[1] = -1.0f;
+    dl_line.process_in_place(imp.data(), 600);
+    EXPECT_TRUE(std::fabs(imp[0]) < 1e-6f);
+    EXPECT_TRUE(std::fabs(imp[480 * 2] - 1.0f) < 1e-5f);
+    EXPECT_TRUE(std::fabs(imp[480 * 2 + 1] + 1.0f) < 1e-5f);
+
+    // Multi-channel bus router routes onto Ch 3-4 leaving Ch 1-2 untouched!
+    std::vector<float> src = {0.5f, -0.5f, 0.25f, -0.25f};
+    std::vector<float> multi(2 * 6, 0.0f);
+    prezent::audio::mix_stereo_to_multichannel_bus(src.data(), multi.data(), 2, 6, 3, 2, 0.0f, false);
+    EXPECT_TRUE(std::fabs(multi[0]) < 1e-6f && std::fabs(multi[1]) < 1e-6f);
+    EXPECT_TRUE(std::fabs(multi[2] - 0.5f) < 1e-5f && std::fabs(multi[3] + 0.5f) < 1e-5f);
+    EXPECT_TRUE(std::fabs(multi[4]) < 1e-6f && std::fabs(multi[5]) < 1e-6f);
+}
+
 } // namespace
 
 int main() {
@@ -798,5 +934,6 @@ int main() {
     test_edge_blend_hostile_numbers();
     test_broadcast_bridges_without_runtime();
     test_osc_artnet_and_midi_stage_only();
+    test_phaseC_atem_udp_handshake_and_worship_pad_dsp();
     return PREZENT_TEST_MAIN_RESULT();
 }

@@ -3,6 +3,7 @@ import Foundation
 public enum PrezentSettingsTab: String, CaseIterable, Identifiable {
     case general      = "General"
     case screens      = "Screens"
+    case stageLayout  = "Stage Layout"
     case inputs       = "Inputs"
     case audio        = "Audio"
     case importPresets = "Import"
@@ -20,6 +21,7 @@ public enum PrezentSettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .general:       return "gearshape.fill"
         case .screens:       return "display.2"
+        case .stageLayout:   return "rectangle.3.group.fill"
         case .inputs:        return "video.fill"
         case .audio:         return "speaker.wave.2.fill"
         case .importPresets: return "square.and.arrow.down.on.square"

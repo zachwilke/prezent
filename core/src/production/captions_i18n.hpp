@@ -12,10 +12,12 @@ public:
     void push(std::string_view text, bool is_final);
     void clear();
     std::string formatted_two_line_window() const;
+    std::vector<std::string> recent_transcript_lines() const;
 
 private:
     std::string last_final_;
     std::string current_partial_;
+    std::vector<std::string> history_;
 };
 
 // Detects UTF-8 RTL scripts (Hebrew, Arabic, Syriac, Thaana) for automatic HarfBuzz RTL shaping

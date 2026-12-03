@@ -163,6 +163,85 @@ PREZENT_ENGINE_API bool prezent_render_needs_continuous_present(
 /* Render one composited frame from prezent-core's current RenderSnapshot */
 PREZENT_ENGINE_API PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer);
 
+/* ---- Tier 1.3: True Multi-Output Physical & Virtual Screens Simultaneously + Native HDMI Stage Display ---- */
+
+typedef struct PrezentScreenOutputInfo {
+    char screen_id[64];
+    char role[32];              /* "audience", "stage", "livestream", "lobby" */
+    int32_t display_index;      /* index in prezent_render_list_displays, or -1 if disconnected */
+    uint32_t display_id;        /* platform display id (0 if disconnected) */
+    int32_t width;              /* drawable pixel width */
+    int32_t height;             /* drawable pixel height */
+    uint8_t is_open;            /* 1 = output window is logically open */
+    uint8_t display_connected;  /* 1 = target physical display is attached */
+    uint8_t is_on_primary;      /* 1 = rendered onto primary console display */
+    uint8_t reserved;
+    char display_name[128];
+} PrezentScreenOutputInfo;
+
+/* Opens (or moves) a physical fullscreen output window for `screen_id` ("screen_main", "screen_stage",
+ * "screen_livestream", "screen_lobby") on `display_index` (-1 = auto first free external display).
+ * `role` may be NULL (inferred from screen_id: "screen_stage" -> "stage", else "audience"). */
+PREZENT_ENGINE_API PrezentStatus prezent_render_open_screen_output(
+    PrezentRenderer* renderer,
+    const char* screen_id,
+    int32_t display_index,
+    const char* role);
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_close_screen_output(
+    PrezentRenderer* renderer,
+    const char* screen_id);
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_close_all_screen_outputs(
+    PrezentRenderer* renderer);
+
+PREZENT_ENGINE_API int32_t prezent_render_list_active_outputs(
+    const PrezentRenderer* renderer,
+    PrezentScreenOutputInfo* out_outputs,
+    int32_t max_outputs);
+
+/* Selects which logical screen feeds NDI / DeckLink broadcast output (default: "screen_livestream").
+ * Supports "screen_livestream" (transparent Alpha Lower-Third), "screen_main", "screen_lobby", or "screen_stage". */
+PREZENT_ENGINE_API PrezentStatus prezent_render_set_ndi_screen_id(
+    PrezentRenderer* renderer,
+    const char* screen_id);
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_ndi_screen_id(
+    const PrezentRenderer* renderer,
+    char* out_screen_id,
+    size_t cap);
+
+/* ---- Tier 1.4: Foreground Video & Media Playback Transport Controls ---- */
+
+typedef struct PrezentMediaTransportState {
+    uint8_t has_media;
+    uint8_t is_video;
+    uint8_t is_playing;
+    uint8_t is_foreground;
+    uint8_t is_looping;
+    uint8_t is_muted;
+    uint8_t end_action;         /* PrezentMediaEndAction: 0=Clear, 1=Hold, 2=NextSlide */
+    uint8_t reserved;
+    double position_sec;
+    double duration_sec;
+    double trim_in_sec;
+    double trim_out_sec;        /* 0.0 = full clip duration */
+    float volume;               /* 0.0 .. 1.0 */
+    char media_path[512];
+} PrezentMediaTransportState;
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_play(PrezentRenderer* renderer);
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_pause(PrezentRenderer* renderer);
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_seek(PrezentRenderer* renderer, double seconds);
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_set_volume(PrezentRenderer* renderer, float volume_0_to_1);
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_set_muted(PrezentRenderer* renderer, bool muted);
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_set_loop(PrezentRenderer* renderer, bool loop_enabled);
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_set_trim(PrezentRenderer* renderer, double in_sec, double out_sec);
+PREZENT_ENGINE_API PrezentStatus prezent_render_media_set_end_action(PrezentRenderer* renderer, uint8_t end_action);
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_media_transport_state(
+    const PrezentRenderer* renderer,
+    PrezentMediaTransportState* out_state);
+
 #ifdef __cplusplus
 }
 #endif

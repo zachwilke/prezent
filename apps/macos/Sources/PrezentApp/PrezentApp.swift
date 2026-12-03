@@ -91,19 +91,32 @@ struct PrezentMacApp: App {
                 Button("Clear Active Schedule") {
                     store.clearSchedule()
                 }
-                .disabled(!store.isLibraryOpen || store.scheduleItems.isEmpty)
+                .disabled(!store.isLibraryOpen || store.scheduleItems.isEmpty || store.isBoothLocked)
+
+                Divider()
+
+                Button("Sunday Pre-Flight Check…") {
+                    store.showPreflightCheck = true
+                }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(!store.isLibraryOpen)
+
+                Button("Watch Folders & Smart Media Library…") {
+                    store.showWatchFoldersSheet = true
+                }
+                .disabled(!store.isLibraryOpen)
 
                 Divider()
 
                 Button("Back Up Full Configuration…") {
                     store.promptCreateBackup()
                 }
-                .disabled(!store.isLibraryOpen || store.isBackupInProgress)
+                .disabled(!store.isLibraryOpen || store.isBackupInProgress || store.isBoothLocked)
 
                 Button("Restore Configuration Backup…") {
                     store.promptRestoreBackup()
                 }
-                .disabled(!store.isLibraryOpen || store.isBackupInProgress)
+                .disabled(!store.isLibraryOpen || store.isBackupInProgress || store.isBoothLocked)
 
                 if store.showHouseOfWorshipIntegrations {
                     Divider()
@@ -116,6 +129,20 @@ struct PrezentMacApp: App {
                     }
                     .disabled(!store.isLibraryOpen)
                 }
+            }
+
+            CommandGroup(replacing: .undoRedo) {
+                Button(store.undoLabel.isEmpty ? "Undo" : "Undo \(store.undoLabel)") {
+                    store.performUndo()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(!store.isLibraryOpen || !store.canUndo || store.isBoothLocked)
+
+                Button(store.redoLabel.isEmpty ? "Redo" : "Redo \(store.redoLabel)") {
+                    store.performRedo()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!store.isLibraryOpen || !store.canRedo || store.isBoothLocked)
             }
 
             CommandGroup(after: .textEditing) {
@@ -137,6 +164,21 @@ struct PrezentMacApp: App {
                         .keyboardShortcut(.pageDown, modifiers: [])
                     Button("Next Schedule Item") { store.selectNextScheduleItem() }
                     Button("Previous Schedule Item") { store.selectPreviousScheduleItem() }
+
+                    Divider()
+
+                    Button("Quick Edit Slide…") { store.openQuickEditForCurrentSlide() }
+                        .keyboardShortcut("e", modifiers: .command)
+                        .disabled(store.isBoothLocked)
+                    Button("Visual Theme & Slide Designer…") { store.showThemeDesigner = true }
+                        .keyboardShortcut("t", modifiers: [.command, .shift])
+                        .disabled(store.isBoothLocked)
+                    Button("Stage Display Layout Editor…") { store.showStageLayoutEditor = true }
+                        .disabled(store.isBoothLocked)
+                    Button("Live Captions & /captions QR…") { store.showLiveCaptionsSheet = true }
+                    Button(store.isBoothLocked ? "Unlock Volunteer Booth Mode…" : "Enable Volunteer Booth Lock…") {
+                        store.showBoothLockSheet = true
+                    }
 
                     Divider()
 
@@ -414,11 +456,21 @@ struct PrezentMainWindowContent: View {
                     }
 
                     BoothIconButton(
+                        systemImage: "paintbrush.pointed.fill",
+                        label: "Themes",
+                        tooltip: "Visual Theme & Slide Designer (⇧⌘T)",
+                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        disabled: !store.isLibraryOpen || store.isBoothLocked
+                    ) {
+                        store.showThemeDesigner = true
+                    }
+
+                    BoothIconButton(
                         systemImage: "globe",
                         label: "Reflow",
                         tooltip: "Reflow / Public URL Lyric Importer & Editor (⌃R)",
                         tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor,
-                        disabled: !store.isLibraryOpen
+                        disabled: !store.isLibraryOpen || store.isBoothLocked
                     ) {
                         store.openLyricEditor()
                     }
@@ -434,6 +486,42 @@ struct PrezentMainWindowContent: View {
                         ) {
                             store.showSongSelect = true
                         }
+                    }
+
+                    BoothIconButton(
+                        systemImage: "checkmark.shield.fill",
+                        tooltip: "Sunday Pre-Flight Check (⇧⌘K)",
+                        tint: BrandTokens.Semantic.tallyPreview.swiftUIColor,
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.showPreflightCheck = true
+                    }
+
+                    BoothIconButton(
+                        systemImage: "captions.bubble.fill",
+                        tooltip: "On-Device Live Captions & Congregational /captions Phone Reader",
+                        tint: (store.productionStatus.liveCaptionsEnabled || store.liveCaptionsEngine.isListening)
+                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                            : BrandTokens.Surface.textSecondary.swiftUIColor,
+                        isActive: store.productionStatus.liveCaptionsEnabled || store.liveCaptionsEngine.isListening,
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.showLiveCaptionsSheet = true
+                    }
+
+                    BoothIconButton(
+                        systemImage: store.isBoothLocked ? "lock.fill" : "lock.open",
+                        label: store.isBoothLocked ? "Locked" : nil,
+                        tooltip: store.isBoothLocked
+                            ? "Volunteer Booth Lock ACTIVE — click to unlock destructive actions"
+                            : "Enable Volunteer Booth Lock (Safe Operate Mode)",
+                        tint: store.isBoothLocked
+                            ? BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                            : BrandTokens.Surface.textSecondary.swiftUIColor,
+                        isActive: store.isBoothLocked,
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.showBoothLockSheet = true
                     }
 
                     BoothIconButton(
@@ -460,6 +548,8 @@ struct PrezentMainWindowContent: View {
 
                     Menu {
                         Button("Configure Screens… (⌥⌘1)") { store.showConfigureScreens = true }
+                        Button("Stage Display Layout Editor…") { store.showStageLayoutEditor = true }
+                            .disabled(store.isBoothLocked)
                         Button("Edit Looks… (⇧⌘1)") { store.showEditLooks = true }
                         Button("Test Patterns…") { store.showTestPatterns = true }
                         Divider()
@@ -489,7 +579,8 @@ struct PrezentMainWindowContent: View {
 
                     BoothIconButton(
                         systemImage: "gearshape.fill",
-                        tooltip: "Prezent Settings (⌘,)"
+                        tooltip: store.isBoothLocked ? "Settings locked in Volunteer Booth Mode" : "Prezent Settings (⌘,)",
+                        disabled: store.isBoothLocked
                     ) {
                         store.openSettings(tab: .general)
                     }
@@ -559,6 +650,29 @@ struct PrezentMainWindowContent: View {
         }
         .sheet(isPresented: $store.showClassicAlerts) {
             ClassicAlertsView(store: store)
+        }
+        .sheet(isPresented: $store.showThemeDesigner) {
+            ThemeDesignerView(store: store)
+        }
+        .sheet(isPresented: $store.showPreflightCheck) {
+            PreflightCheckView(store: store)
+        }
+        .sheet(isPresented: $store.showStageLayoutEditor) {
+            StageLayoutEditorView(store: store)
+                .prezentAppearance(store: store)
+        }
+        .sheet(isPresented: $store.showWatchFoldersSheet) {
+            WatchFoldersMediaView(store: store)
+                .prezentAppearance(store: store)
+        }
+        .sheet(isPresented: $store.showBoothLockSheet) {
+            BoothLockSheetView(store: store)
+        }
+        .sheet(isPresented: $store.showLiveCaptionsSheet) {
+            LiveCaptionsSheetView(store: store, captions: store.liveCaptionsEngine)
+        }
+        .sheet(item: $store.quickEditSlide) { slide in
+            QuickSlideEditSheet(store: store, slide: slide)
         }
     }
 }

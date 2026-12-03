@@ -311,7 +311,8 @@ constexpr const char* kRequiredTables[] = {
     "bibles", "bible_verses", "bible_verses_fts", "live_state_journal", "themes", "screens",
     "audience_looks", "look_screen_rules", "timers", "props", "stage_layouts", "macros",
     "macro_actions", "slide_actions", "audio_buses", "audio_tracks", "ccli_usage_log",
-    "ecosystem_settings", "screen_warps", "app_settings",
+    "ecosystem_settings", "screen_warps", "app_settings", "song_arrangements",
+    "media_watch_folders", "media_library_items",
 };
 
 // items_fts row(s) rebuilt from the base tables. Scripture schedule entries are not library items
@@ -337,10 +338,10 @@ INSERT INTO schedules (id, name, folder_path, service_date)
     SELECT 'sched_sunday', 'Sunday Morning Service', '2026', '2026-12-06'
     WHERE NOT EXISTS (SELECT 1 FROM schedules);
 
-INSERT OR IGNORE INTO themes (id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow) VALUES
-    ('theme_fullscreen', 'Sanctuary Full-Screen', 'fullscreen', 0.062, '#F8FAFC', '#00000000', 0, 1),
-    ('theme_lower_third', 'Livestream Lower-Third (Alpha Key)', 'lower_third', 0.044, '#F8FAFC', '#0B0D12CC', 1, 1),
-    ('theme_scripture', 'Scripture Editorial', 'scripture', 0.052, '#F8FAFC', '#0B0D1280', 0, 1);
+INSERT OR IGNORE INTO themes (id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow, box_x, box_y, box_w, box_h) VALUES
+    ('theme_fullscreen', 'Sanctuary Full-Screen', 'fullscreen', 0.062, '#F8FAFC', '#00000000', 0, 1, 0.09, 0.12, 0.82, 0.76),
+    ('theme_lower_third', 'Livestream Lower-Third (Alpha Key)', 'lower_third', 0.042, '#F8FAFC', '#0B0D12DC', 1, 1, 0.06, 0.76, 0.88, 0.20),
+    ('theme_scripture', 'Scripture Editorial', 'scripture', 0.052, '#F8FAFC', '#0B0D1280', 0, 1, 0.10, 0.14, 0.80, 0.72);
 
 INSERT OR IGNORE INTO screens (id, name, role, display_index, width, height, sort_order) VALUES
     ('screen_main', 'Main Sanctuary', 'audience', -1, 1920, 1080, 0),
@@ -1056,6 +1057,88 @@ bool Database::apply_schema_v3() {
     return ensure_v3_objects() && exec_sql("DROP TABLE IF EXISTS schema_migrations;") && rebuild_search_indexes();
 }
 
+// Idempotent part of version 4: rich visual theme designer columns + non-destructive song arrangements.
+bool Database::ensure_v4_objects() {
+    const char* kArrangementsSql = R"SQL(
+CREATE TABLE IF NOT EXISTS song_arrangements (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    group_sequence_json TEXT NOT NULL DEFAULT '[]',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_song_arrangements_item
+    ON song_arrangements(item_id, sort_order);
+)SQL";
+    return exec_sql(kArrangementsSql) &&
+           add_column_if_missing("schedule_items", "arrangement_id", "TEXT NOT NULL DEFAULT ''") &&
+           add_column_if_missing("themes", "font_family", "TEXT NOT NULL DEFAULT 'System Sans'") &&
+           add_column_if_missing("themes", "font_weight", "INTEGER NOT NULL DEFAULT 700") &&
+           add_column_if_missing("themes", "text_align", "TEXT NOT NULL DEFAULT 'center'") &&
+           add_column_if_missing("themes", "vertical_align", "TEXT NOT NULL DEFAULT 'middle'") &&
+           add_column_if_missing("themes", "line_spacing_ratio", "REAL NOT NULL DEFAULT 1.28") &&
+           add_column_if_missing("themes", "box_x", "REAL NOT NULL DEFAULT 0.09") &&
+           add_column_if_missing("themes", "box_y", "REAL NOT NULL DEFAULT 0.12") &&
+           add_column_if_missing("themes", "box_w", "REAL NOT NULL DEFAULT 0.82") &&
+           add_column_if_missing("themes", "box_h", "REAL NOT NULL DEFAULT 0.76") &&
+           add_column_if_missing("themes", "outline_color", "TEXT NOT NULL DEFAULT '#000000'") &&
+           add_column_if_missing("themes", "outline_width", "REAL NOT NULL DEFAULT 0.0") &&
+           add_column_if_missing("themes", "shadow_color", "TEXT NOT NULL DEFAULT '#000000B8'") &&
+           add_column_if_missing("themes", "shadow_offset_x", "REAL NOT NULL DEFAULT 3.0") &&
+           add_column_if_missing("themes", "shadow_offset_y", "REAL NOT NULL DEFAULT 4.0") &&
+           add_column_if_missing("themes", "background_color", "TEXT NOT NULL DEFAULT '#0B0D12'") &&
+           add_column_if_missing("themes", "background_media_path", "TEXT NOT NULL DEFAULT ''") &&
+           add_column_if_missing("themes", "uppercase", "INTEGER NOT NULL DEFAULT 0");
+}
+
+bool Database::apply_schema_v4() {
+    if (!ensure_v4_objects()) return false;
+    // Give built-in Lower-Third and Scripture themes crisp default bounding boxes when upgrading from v3.
+    exec_sql(
+        "UPDATE themes SET box_x = 0.06, box_y = 0.76, box_w = 0.88, box_h = 0.20, scrim_color = '#0B0D12DC' "
+        "WHERE id = 'theme_lower_third' AND box_y < 0.5;");
+    exec_sql(
+        "UPDATE themes SET box_x = 0.10, box_y = 0.14, box_w = 0.80, box_h = 0.72 "
+        "WHERE id = 'theme_scripture' AND box_x < 0.095;");
+    return true;
+}
+
+// Idempotent part of version 5: Media Watch Folders, Smart Media Library, Custom Stage Layout JSON & Bilingual Theme Styling.
+bool Database::ensure_v5_objects() {
+    const char* kMediaWatchSql = R"SQL(
+CREATE TABLE IF NOT EXISTS media_watch_folders (
+    id TEXT PRIMARY KEY,
+    folder_path TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    default_tag TEXT NOT NULL DEFAULT 'Motion',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS media_library_items (
+    id TEXT PRIMARY KEY,
+    file_path TEXT NOT NULL UNIQUE,
+    folder_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    media_kind TEXT NOT NULL DEFAULT 'video',
+    tag TEXT NOT NULL DEFAULT 'Motion',
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    mtime_sec INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_media_library_folder ON media_library_items(folder_id);
+CREATE INDEX IF NOT EXISTS idx_media_library_tag ON media_library_items(tag);
+)SQL";
+    return exec_sql(kMediaWatchSql) &&
+           add_column_if_missing("stage_layouts", "layout_json", "TEXT NOT NULL DEFAULT ''") &&
+           add_column_if_missing("themes", "secondary_font_size_ratio", "REAL NOT NULL DEFAULT 0.044") &&
+           add_column_if_missing("themes", "secondary_text_color", "TEXT NOT NULL DEFAULT '#67E8F9'");
+}
+
+bool Database::apply_schema_v5() {
+    return ensure_v5_objects();
+}
+
 bool Database::init_schema() {
     int32_t user_version = -1;
     {
@@ -1088,6 +1171,8 @@ bool Database::init_schema() {
     static constexpr Step kSteps[] = {
         {2, &Database::apply_schema_v2},
         {3, &Database::apply_schema_v3},
+        {4, &Database::apply_schema_v4},
+        {5, &Database::apply_schema_v5},
     };
     // Each step commits together with its version number: a crash mid-upgrade leaves the library
     // at the previous version, never half-migrated.
@@ -1127,7 +1212,7 @@ bool Database::init_schema() {
     }
     if (present != static_cast<int>(std::size(kRequiredTables))) {
         Transaction txn(*this);
-        if (!txn || !exec_sql(kBaselineSchemaSql) || !ensure_v3_objects() || !rebuild_search_indexes() || !txn.commit()) {
+        if (!txn || !exec_sql(kBaselineSchemaSql) || !ensure_v3_objects() || !ensure_v4_objects() || !ensure_v5_objects() || !rebuild_search_indexes() || !txn.commit()) {
             open_error_code_ = classify_sqlite_failure(last_error_rc_);
             open_error_ = "library '" + path_ + "' is missing tables that could not be recreated: " + last_error_;
             return false;
@@ -1454,7 +1539,7 @@ std::vector<ScheduleEntry> Database::list_schedule_entries(const std::string& sc
 
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
-        "SELECT id, schedule_id, COALESCE(item_id, ''), entry_kind, display_title, sort_order "
+        "SELECT id, schedule_id, COALESCE(item_id, ''), entry_kind, display_title, sort_order, COALESCE(arrangement_id, '') "
         "FROM schedule_items WHERE schedule_id = ?1 ORDER BY sort_order ASC;";
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return entries;
@@ -1468,6 +1553,7 @@ std::vector<ScheduleEntry> Database::list_schedule_entries(const std::string& sc
         e.entry_kind = col_text(stmt, 3);
         e.display_title = col_text(stmt, 4);
         e.sort_order = sqlite3_column_int(stmt, 5);
+        e.arrangement_id = col_text(stmt, 6);
         entries.push_back(std::move(e));
     }
     sqlite3_finalize(stmt);
@@ -1655,13 +1741,137 @@ std::vector<LibraryItemRecord> Database::search_library_items(std::string_view q
     return out;
 }
 
+namespace {
+
+std::string json_escape_rich(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c >= 0x20) out.push_back(static_cast<char>(c));
+                break;
+        }
+    }
+    return out;
+}
+
+std::string json_extract_string_field(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) return {};
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string_view::npos) return {};
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return {};
+    ++pos;
+    std::string out;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '\\' && pos < json.size()) {
+            char e = json[pos++];
+            switch (e) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                default: out.push_back(e); break;
+            }
+        } else if (c == '"') {
+            break;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+int64_t json_extract_int_field(std::string_view json, std::string_view key, int64_t def_val) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) return def_val;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string_view::npos) return def_val;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    bool neg = false;
+    if (pos < json.size() && json[pos] == '-') { neg = true; ++pos; }
+    int64_t val = 0;
+    bool any = false;
+    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+        any = true;
+        val = val * 10 + (json[pos] - '0');
+        ++pos;
+    }
+    if (!any) return def_val;
+    return neg ? -val : val;
+}
+
+void parse_slide_rich_json(std::string_view json, SlideRecord& s) {
+    s.auto_advance_seconds = static_cast<int32_t>(
+        std::clamp<int64_t>(json_extract_int_field(json, "auto_advance_sec", 0), 0, 3600));
+    s.secondary_text = json_extract_string_field(json, "secondary_text");
+    s.chords_text = json_extract_string_field(json, "chords_text");
+    s.has_transition_override = json_extract_int_field(json, "has_transition_override", 0) != 0;
+    s.transition_kind = static_cast<uint8_t>(
+        std::clamp<int64_t>(json_extract_int_field(json, "transition_kind", PREZENT_TRANSITION_DISSOLVE), 0, 5));
+    s.transition_duration_ms = static_cast<uint32_t>(
+        std::clamp<int64_t>(json_extract_int_field(json, "transition_duration_ms", 350), 0, 5000));
+}
+
+std::string serialize_slide_rich_json(
+    int32_t auto_advance_sec,
+    std::string_view secondary_text,
+    std::string_view chords_text,
+    bool has_transition_override,
+    uint8_t transition_kind,
+    uint32_t transition_duration_ms) {
+    std::string out = "{";
+    bool first = true;
+    auto sep = [&]() {
+        if (!first) out += ",";
+        first = false;
+    };
+    if (auto_advance_sec > 0) {
+        sep();
+        out += "\"auto_advance_sec\":" + std::to_string(std::clamp<int32_t>(auto_advance_sec, 0, 3600));
+    }
+    if (!secondary_text.empty()) {
+        sep();
+        out += "\"secondary_text\":\"" + json_escape_rich(secondary_text) + "\"";
+    }
+    if (!chords_text.empty()) {
+        sep();
+        out += "\"chords_text\":\"" + json_escape_rich(chords_text) + "\"";
+    }
+    if (has_transition_override) {
+        sep();
+        out += "\"has_transition_override\":1";
+        sep();
+        out += "\"transition_kind\":" + std::to_string(std::min<uint8_t>(transition_kind, 5));
+        sep();
+        out += "\"transition_duration_ms\":" + std::to_string(std::min<uint32_t>(transition_duration_ms, 5000));
+    }
+    out += "}";
+    return out;
+}
+
+} // namespace
+
 std::vector<SlideRecord> Database::list_item_slides(const std::string& item_id) const {
     std::vector<SlideRecord> slides;
     if (!db_ || item_id.empty()) return slides;
 
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
-        "SELECT id, item_id, sort_order, group_label, group_color, plain_text, notes, background_media_path "
+        "SELECT id, item_id, sort_order, group_label, group_color, plain_text, notes, background_media_path, COALESCE(rich_text_json, '') "
         "FROM slides WHERE item_id = ?1 AND disabled = 0 ORDER BY sort_order ASC;";
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return slides;
@@ -1677,6 +1887,7 @@ std::vector<SlideRecord> Database::list_item_slides(const std::string& item_id) 
         s.plain_text = col_text(stmt, 5);
         s.notes = col_text(stmt, 6);
         s.background_media_path = col_text(stmt, 7);
+        parse_slide_rich_json(col_text(stmt, 8), s);
         slides.push_back(std::move(s));
     }
     sqlite3_finalize(stmt);
@@ -1696,6 +1907,331 @@ std::optional<std::string> Database::get_item_title(const std::string& item_id) 
     }
     sqlite3_finalize(stmt);
     return title;
+}
+
+std::optional<ItemMetadataRecord> Database::get_item_metadata(const std::string& item_id) const {
+    if (!db_ || item_id.empty()) return std::nullopt;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT id, kind, title, author, copyright, ccli_number, COALESCE(default_theme_id, '') "
+        "FROM items WHERE id = ?1 LIMIT 1;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return std::nullopt;
+    }
+    sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    std::optional<ItemMetadataRecord> out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        ItemMetadataRecord m;
+        m.item_id = col_text(stmt, 0);
+        m.kind = col_text(stmt, 1);
+        m.title = col_text(stmt, 2);
+        m.author = col_text(stmt, 3);
+        m.copyright = col_text(stmt, 4);
+        m.ccli_number = col_text(stmt, 5);
+        m.default_theme_id = col_text(stmt, 6);
+        out = std::move(m);
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool Database::update_slide_details(
+    const std::string& item_id,
+    int32_t slide_index,
+    std::string_view plain_text,
+    std::string_view group_label,
+    std::string_view group_color,
+    std::string_view notes) {
+    if (!db_ || item_id.empty()) return false;
+    auto slides = list_item_slides(item_id);
+    if (slide_index < 0 || static_cast<size_t>(slide_index) >= slides.size()) return false;
+
+    const auto& cur = slides[static_cast<size_t>(slide_index)];
+    const std::string label = group_label.empty() ? cur.group_label : std::string(group_label);
+    const std::string color = group_color.empty() ? cur.group_color : std::string(group_color);
+
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write(
+            "UPDATE slides SET plain_text = ?1, group_label = ?2, group_color = ?3, notes = ?4 WHERE id = ?5;",
+            &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, plain_text.data(), static_cast<int>(plain_text.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, label.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, color.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, notes.data(), static_cast<int>(notes.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, cur.id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    ++slides_generation_;
+    return ok && refresh_item_fts(item_id) && txn.commit();
+}
+
+bool Database::set_slide_auto_advance(const std::string& item_id, int32_t slide_index, int32_t seconds) {
+    if (!db_ || item_id.empty()) return false;
+    auto slides = list_item_slides(item_id);
+    if (slide_index < 0 || static_cast<size_t>(slide_index) >= slides.size()) return false;
+
+    const auto& cur = slides[static_cast<size_t>(slide_index)];
+    const int32_t clamped = std::clamp<int32_t>(seconds, 0, 3600);
+    const std::string json = serialize_slide_rich_json(
+        clamped, cur.secondary_text, cur.chords_text,
+        cur.has_transition_override, cur.transition_kind, cur.transition_duration_ms);
+
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE slides SET rich_text_json = ?1 WHERE id = ?2;", &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, cur.id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    ++slides_generation_;
+    return ok && txn.commit();
+}
+
+bool Database::update_slide_bilingual_and_chords(
+    const std::string& item_id,
+    int32_t slide_index,
+    std::string_view secondary_text,
+    std::string_view chords_text) {
+    if (!db_ || item_id.empty()) return false;
+    auto slides = list_item_slides(item_id);
+    if (slide_index < 0 || static_cast<size_t>(slide_index) >= slides.size()) return false;
+
+    const auto& cur = slides[static_cast<size_t>(slide_index)];
+    const std::string json = serialize_slide_rich_json(
+        cur.auto_advance_seconds, secondary_text, chords_text,
+        cur.has_transition_override, cur.transition_kind, cur.transition_duration_ms);
+
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE slides SET rich_text_json = ?1 WHERE id = ?2;", &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, cur.id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    if (ok) {
+        sqlite3_stmt* ts = nullptr;
+        if (prepare_write("UPDATE items SET updated_at = datetime('now') WHERE id = ?1;", &ts)) {
+            sqlite3_bind_text(ts, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+            (void)step_done(ts);
+            sqlite3_finalize(ts);
+        }
+    }
+    ++slides_generation_;
+    return ok && txn.commit();
+}
+
+bool Database::set_slide_transition(
+    const std::string& item_id,
+    int32_t slide_index,
+    bool has_override,
+    PrezentTransitionKind kind,
+    uint32_t duration_ms) {
+    if (!db_ || item_id.empty()) return false;
+    auto slides = list_item_slides(item_id);
+    if (slide_index < 0 || static_cast<size_t>(slide_index) >= slides.size()) return false;
+
+    const auto& cur = slides[static_cast<size_t>(slide_index)];
+    const std::string json = serialize_slide_rich_json(
+        cur.auto_advance_seconds, cur.secondary_text, cur.chords_text,
+        has_override, static_cast<uint8_t>(std::clamp<int>(static_cast<int>(kind), 0, 5)),
+        std::min<uint32_t>(duration_ms, 5000));
+
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE slides SET rich_text_json = ?1 WHERE id = ?2;", &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, cur.id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    ++slides_generation_;
+    return ok && txn.commit();
+}
+
+bool Database::replace_item_slides(const std::string& item_id, const std::vector<SlideInput>& slides) {
+    if (!db_ || item_id.empty() || slides.empty()) return false;
+    if (!get_item_title(item_id)) return false;
+
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* del = nullptr;
+    if (!prepare_write("DELETE FROM slides WHERE item_id = ?1;", &del)) return false;
+    sqlite3_bind_text(del, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = step_done(del);
+    sqlite3_finalize(del);
+    if (!ok) return false;
+
+    sqlite3_stmt* ins = nullptr;
+    if (!prepare_write(
+            "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, rich_text_json, notes, background_media_path) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            &ins)) {
+        return false;
+    }
+    for (size_t i = 0; ok && i < slides.size(); ++i) {
+        const auto& sl = slides[i];
+        const std::string sid = make_uid("sl");
+        const std::string label = sl.group_label.empty() ? "Slide" : sl.group_label;
+        const std::string color = sl.group_color.empty() ? "#4F46E5" : sl.group_color;
+        const std::string rich = serialize_slide_rich_json(
+            sl.auto_advance_seconds, sl.secondary_text, sl.chords_text,
+            sl.has_transition_override, sl.transition_kind, sl.transition_duration_ms);
+        sqlite3_reset(ins);
+        sqlite3_bind_text(ins, 1, sid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(ins, 3, static_cast<int>(i));
+        sqlite3_bind_text(ins, 4, label.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 5, color.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 6, sl.plain_text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 7, rich.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 8, sl.notes.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 9, sl.background_media_path.c_str(), -1, SQLITE_TRANSIENT);
+        ok = step_done(ins);
+    }
+    sqlite3_finalize(ins);
+    if (ok) {
+        sqlite3_stmt* ts = nullptr;
+        if (prepare_write("UPDATE items SET updated_at = datetime('now') WHERE id = ?1;", &ts)) {
+            sqlite3_bind_text(ts, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+            (void)step_done(ts);
+            sqlite3_finalize(ts);
+        }
+    }
+    ++slides_generation_;
+    return ok && refresh_item_fts(item_id) && txn.commit();
+}
+
+bool Database::replace_schedule_entries(const std::string& schedule_id, const std::vector<ScheduleEntry>& entries) {
+    if (!db_ || schedule_id.empty()) return false;
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* del = nullptr;
+    if (!prepare_write("DELETE FROM schedule_items WHERE schedule_id = ?1;", &del)) return false;
+    sqlite3_bind_text(del, 1, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = step_done(del);
+    sqlite3_finalize(del);
+    if (!ok) return false;
+
+    sqlite3_stmt* ins = nullptr;
+    if (!prepare_write(
+            "INSERT INTO schedule_items (id, schedule_id, item_id, entry_kind, display_title, sort_order, arrangement_id) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            &ins)) {
+        return false;
+    }
+    for (size_t i = 0; ok && i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        const std::string row_id = e.id.empty() ? make_uid("si") : e.id;
+        sqlite3_reset(ins);
+        sqlite3_bind_text(ins, 1, row_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 2, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+        if (e.item_id.empty()) sqlite3_bind_null(ins, 3);
+        else sqlite3_bind_text(ins, 3, e.item_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 4, e.entry_kind.empty() ? "item" : e.entry_kind.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 5, e.display_title.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(ins, 6, static_cast<int>(i));
+        sqlite3_bind_text(ins, 7, e.arrangement_id.c_str(), -1, SQLITE_TRANSIENT);
+        ok = step_done(ins);
+    }
+    sqlite3_finalize(ins);
+    ++slides_generation_;
+    return ok && txn.commit();
+}
+
+bool Database::insert_slide(const std::string& item_id, int32_t insert_index, const SlideInput& slide) {
+    if (!db_ || item_id.empty()) return false;
+    if (!get_item_title(item_id)) return false;
+
+    auto slides = list_item_slides(item_id);
+    int32_t target = static_cast<int32_t>(slides.size());
+    if (insert_index >= 0 && insert_index < target) target = insert_index;
+
+    const std::string sid = make_uid("sl");
+    const std::string label = slide.group_label.empty() ? "Slide" : slide.group_label;
+    const std::string color = slide.group_color.empty() ? "#4F46E5" : slide.group_color;
+    const std::string rich = serialize_slide_rich_json(
+        slide.auto_advance_seconds, slide.secondary_text, slide.chords_text,
+        slide.has_transition_override, slide.transition_kind, slide.transition_duration_ms);
+
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write(
+            "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, rich_text_json, notes, background_media_path) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, sid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, target);
+    sqlite3_bind_text(stmt, 4, label.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, color.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, slide.plain_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, rich.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, slide.notes.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, slide.background_media_path.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    if (!ok) return false;
+
+    SlideRecord inserted;
+    inserted.id = sid;
+    slides.insert(slides.begin() + target, std::move(inserted));
+
+    sqlite3_stmt* upd = nullptr;
+    if (!prepare_write("UPDATE slides SET sort_order = ?1 WHERE id = ?2;", &upd)) return false;
+    for (int32_t i = 0; ok && i < static_cast<int32_t>(slides.size()); ++i) {
+        sqlite3_reset(upd);
+        sqlite3_bind_int(upd, 1, i);
+        sqlite3_bind_text(upd, 2, slides[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
+        ok = step_done(upd);
+    }
+    sqlite3_finalize(upd);
+    ++slides_generation_;
+    return ok && refresh_item_fts(item_id) && txn.commit();
+}
+
+bool Database::delete_slide(const std::string& item_id, int32_t slide_index) {
+    if (!db_ || item_id.empty()) return false;
+    auto slides = list_item_slides(item_id);
+    // Keep at least one slide on every item so schedule entries never become unplayable.
+    if (slides.size() <= 1 || slide_index < 0 || static_cast<size_t>(slide_index) >= slides.size()) return false;
+
+    const std::string slide_id = slides[static_cast<size_t>(slide_index)].id;
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* del = nullptr;
+    if (!prepare_write("DELETE FROM slides WHERE id = ?1;", &del)) return false;
+    sqlite3_bind_text(del, 1, slide_id.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = step_done(del);
+    sqlite3_finalize(del);
+    if (!ok) return false;
+
+    slides.erase(slides.begin() + slide_index);
+    sqlite3_stmt* upd = nullptr;
+    if (!prepare_write("UPDATE slides SET sort_order = ?1 WHERE id = ?2;", &upd)) return false;
+    for (int32_t i = 0; ok && i < static_cast<int32_t>(slides.size()); ++i) {
+        sqlite3_reset(upd);
+        sqlite3_bind_int(upd, 1, i);
+        sqlite3_bind_text(upd, 2, slides[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
+        ok = step_done(upd);
+    }
+    sqlite3_finalize(upd);
+    ++slides_generation_;
+    return ok && refresh_item_fts(item_id) && txn.commit();
 }
 
 bool Database::refresh_item_fts(const std::string& item_id) {
@@ -1771,8 +2307,8 @@ std::optional<std::string> Database::import_song_item(
 
     std::ostringstream all_lyrics;
     if (!prepare_write(
-            "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, notes, background_media_path) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, rich_text_json, notes, background_media_path) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
             &stmt)) {
         return std::nullopt;
     }
@@ -1780,6 +2316,9 @@ std::optional<std::string> Database::import_song_item(
     for (size_t i = 0; i < slides.size(); ++i) {
         const auto& sl = slides[i];
         const std::string sid = make_uid("sl");
+        const std::string rich = serialize_slide_rich_json(
+            sl.auto_advance_seconds, sl.secondary_text, sl.chords_text,
+            sl.has_transition_override, sl.transition_kind, sl.transition_duration_ms);
         sqlite3_reset(stmt);
         sqlite3_bind_text(stmt, 1, sid.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -1787,8 +2326,9 @@ std::optional<std::string> Database::import_song_item(
         sqlite3_bind_text(stmt, 4, sl.group_label.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 5, sl.group_color.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 6, sl.plain_text.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 7, sl.notes.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 8, sl.background_media_path.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 7, rich.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 8, sl.notes.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 9, sl.background_media_path.c_str(), -1, SQLITE_TRANSIENT);
         if (!step_done(stmt)) {
             sqlite3_finalize(stmt);
             return std::nullopt;
@@ -2895,28 +3435,129 @@ const char* layout_style_str(PrezentThemeLayoutStyle st) {
     return "fullscreen";
 }
 
+PrezentTextAlign parse_text_align(const std::string& s) {
+    if (s == "left") return PREZENT_TEXT_ALIGN_LEFT;
+    if (s == "right") return PREZENT_TEXT_ALIGN_RIGHT;
+    return PREZENT_TEXT_ALIGN_CENTER;
+}
+
+const char* text_align_str(PrezentTextAlign a) {
+    if (a == PREZENT_TEXT_ALIGN_LEFT) return "left";
+    if (a == PREZENT_TEXT_ALIGN_RIGHT) return "right";
+    return "center";
+}
+
+PrezentVerticalAlign parse_valign(const std::string& s) {
+    if (s == "top") return PREZENT_VALIGN_TOP;
+    if (s == "bottom") return PREZENT_VALIGN_BOTTOM;
+    return PREZENT_VALIGN_MIDDLE;
+}
+
+const char* valign_str(PrezentVerticalAlign a) {
+    if (a == PREZENT_VALIGN_TOP) return "top";
+    if (a == PREZENT_VALIGN_BOTTOM) return "bottom";
+    return "middle";
+}
+
+ThemeRecord read_theme_row(sqlite3_stmt* stmt) {
+    ThemeRecord t;
+    t.id = col_text(stmt, 0);
+    t.name = col_text(stmt, 1);
+    t.layout_style = parse_layout_style(col_text(stmt, 2));
+    t.font_size_ratio = static_cast<float>(sqlite3_column_double(stmt, 3));
+    t.text_color = col_text(stmt, 4);
+    t.scrim_color = col_text(stmt, 5);
+    t.transparent_bg = sqlite3_column_int(stmt, 6) != 0;
+    t.draw_shadow = sqlite3_column_int(stmt, 7) != 0;
+    t.source_origin = col_text(stmt, 8);
+    t.font_family = col_text(stmt, 9);
+    if (t.font_family.empty()) t.font_family = "System Sans";
+    t.font_weight = sqlite3_column_int(stmt, 10);
+    if (t.font_weight <= 0) t.font_weight = 700;
+    t.text_align = parse_text_align(col_text(stmt, 11));
+    t.vertical_align = parse_valign(col_text(stmt, 12));
+    t.line_spacing_ratio = static_cast<float>(sqlite3_column_double(stmt, 13));
+    if (t.line_spacing_ratio <= 0.1f) t.line_spacing_ratio = 1.28f;
+    t.box_x = static_cast<float>(sqlite3_column_double(stmt, 14));
+    t.box_y = static_cast<float>(sqlite3_column_double(stmt, 15));
+    t.box_w = static_cast<float>(sqlite3_column_double(stmt, 16));
+    t.box_h = static_cast<float>(sqlite3_column_double(stmt, 17));
+    if (t.box_w <= 0.05f) { t.box_x = 0.09f; t.box_w = 0.82f; }
+    if (t.box_h <= 0.05f) { t.box_y = 0.12f; t.box_h = 0.76f; }
+    t.outline_color = col_text(stmt, 18);
+    if (t.outline_color.empty()) t.outline_color = "#000000";
+    t.outline_width = static_cast<float>(sqlite3_column_double(stmt, 19));
+    t.shadow_color = col_text(stmt, 20);
+    if (t.shadow_color.empty()) t.shadow_color = "#000000B8";
+    t.shadow_offset_x = static_cast<float>(sqlite3_column_double(stmt, 21));
+    t.shadow_offset_y = static_cast<float>(sqlite3_column_double(stmt, 22));
+    t.background_color = col_text(stmt, 23);
+    if (t.background_color.empty()) t.background_color = "#0B0D12";
+    t.background_media_path = col_text(stmt, 24);
+    t.uppercase = sqlite3_column_int(stmt, 25) != 0;
+    const double sec_ratio = sqlite3_column_double(stmt, 26);
+    t.secondary_font_size_ratio = (sec_ratio >= 0.015 && sec_ratio <= 0.20)
+        ? static_cast<float>(sec_ratio)
+        : 0.044f;
+    t.secondary_text_color = col_text(stmt, 27);
+    if (t.secondary_text_color.empty()) t.secondary_text_color = "#67E8F9";
+    return t;
+}
+
+std::string serialize_group_sequence_json(const std::vector<std::string>& groups) {
+    std::string out = "[";
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (i > 0) out += ",";
+        out += "\"";
+        for (char c : groups[i]) {
+            if (c == '"' || c == '\\') out.push_back('\\');
+            if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+        }
+        out += "\"";
+    }
+    out += "]";
+    return out;
+}
+
+std::vector<std::string> parse_group_sequence_json(const std::string& json) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < json.size()) {
+        while (i < json.size() && json[i] != '"') ++i;
+        if (i >= json.size()) break;
+        ++i;
+        std::string item;
+        while (i < json.size()) {
+            char c = json[i++];
+            if (c == '\\' && i < json.size()) {
+                item.push_back(json[i++]);
+            } else if (c == '"') {
+                break;
+            } else {
+                item.push_back(c);
+            }
+        }
+        if (!item.empty()) out.push_back(std::move(item));
+    }
+    return out;
+}
+
+constexpr const char* kThemeSelectColumns =
+    "id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow, source_origin, "
+    "font_family, font_weight, text_align, vertical_align, line_spacing_ratio, box_x, box_y, box_w, box_h, "
+    "outline_color, outline_width, shadow_color, shadow_offset_x, shadow_offset_y, background_color, background_media_path, uppercase, "
+    "secondary_font_size_ratio, secondary_text_color";
+
 } // namespace
 
 std::vector<ThemeRecord> Database::list_themes() const {
     std::vector<ThemeRecord> out;
     if (!db_) return out;
     sqlite3_stmt* stmt = nullptr;
-    const char* sql =
-        "SELECT id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow, source_origin "
-        "FROM themes ORDER BY name ASC;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    const std::string sql = std::string("SELECT ") + kThemeSelectColumns + " FROM themes ORDER BY name ASC;";
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
-        ThemeRecord t;
-        t.id = col_text(stmt, 0);
-        t.name = col_text(stmt, 1);
-        t.layout_style = parse_layout_style(col_text(stmt, 2));
-        t.font_size_ratio = static_cast<float>(sqlite3_column_double(stmt, 3));
-        t.text_color = col_text(stmt, 4);
-        t.scrim_color = col_text(stmt, 5);
-        t.transparent_bg = sqlite3_column_int(stmt, 6) != 0;
-        t.draw_shadow = sqlite3_column_int(stmt, 7) != 0;
-        t.source_origin = col_text(stmt, 8);
-        out.push_back(std::move(t));
+        out.push_back(read_theme_row(stmt));
     }
     sqlite3_finalize(stmt);
     return out;
@@ -2925,52 +3566,322 @@ std::vector<ThemeRecord> Database::list_themes() const {
 std::optional<ThemeRecord> Database::get_theme(const std::string& theme_id) const {
     if (!db_ || theme_id.empty()) return std::nullopt;
     sqlite3_stmt* stmt = nullptr;
-    const char* sql =
-        "SELECT id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow, source_origin "
-        "FROM themes WHERE id = ?1;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
+    const std::string sql = std::string("SELECT ") + kThemeSelectColumns + " FROM themes WHERE id = ?1;";
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
     sqlite3_bind_text(stmt, 1, theme_id.c_str(), -1, SQLITE_TRANSIENT);
     std::optional<ThemeRecord> res;
     if (sqlite3_step(stmt) == SQLITE_ROW) {
-        ThemeRecord t;
-        t.id = col_text(stmt, 0);
-        t.name = col_text(stmt, 1);
-        t.layout_style = parse_layout_style(col_text(stmt, 2));
-        t.font_size_ratio = static_cast<float>(sqlite3_column_double(stmt, 3));
-        t.text_color = col_text(stmt, 4);
-        t.scrim_color = col_text(stmt, 5);
-        t.transparent_bg = sqlite3_column_int(stmt, 6) != 0;
-        t.draw_shadow = sqlite3_column_int(stmt, 7) != 0;
-        t.source_origin = col_text(stmt, 8);
-        res = std::move(t);
+        res = read_theme_row(stmt);
     }
     sqlite3_finalize(stmt);
     return res;
 }
 
-bool Database::upsert_theme(const ThemeRecord& theme) {
-    if (!db_ || theme.name.empty()) return false;
+std::optional<std::string> Database::upsert_theme_returning_id(const ThemeRecord& theme) {
+    if (!db_ || theme.name.empty()) return std::nullopt;
     const std::string id = theme.id.empty() ? make_uid("theme") : theme.id;
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
-        "INSERT INTO themes (id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow, source_origin) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) "
-        "ON CONFLICT(id) DO UPDATE SET name = excluded.name, layout_style = excluded.layout_style, "
-        "font_size_ratio = excluded.font_size_ratio, text_color = excluded.text_color, scrim_color = excluded.scrim_color, "
-        "transparent_bg = excluded.transparent_bg, draw_shadow = excluded.draw_shadow;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+        "INSERT INTO themes ("
+        "id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow, source_origin, "
+        "font_family, font_weight, text_align, vertical_align, line_spacing_ratio, box_x, box_y, box_w, box_h, "
+        "outline_color, outline_width, shadow_color, shadow_offset_x, shadow_offset_y, background_color, background_media_path, uppercase, "
+        "secondary_font_size_ratio, secondary_text_color"
+        ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "name=excluded.name, layout_style=excluded.layout_style, font_size_ratio=excluded.font_size_ratio, "
+        "text_color=excluded.text_color, scrim_color=excluded.scrim_color, transparent_bg=excluded.transparent_bg, "
+        "draw_shadow=excluded.draw_shadow, font_family=excluded.font_family, font_weight=excluded.font_weight, "
+        "text_align=excluded.text_align, vertical_align=excluded.vertical_align, line_spacing_ratio=excluded.line_spacing_ratio, "
+        "box_x=excluded.box_x, box_y=excluded.box_y, box_w=excluded.box_w, box_h=excluded.box_h, "
+        "outline_color=excluded.outline_color, outline_width=excluded.outline_width, shadow_color=excluded.shadow_color, "
+        "shadow_offset_x=excluded.shadow_offset_x, shadow_offset_y=excluded.shadow_offset_y, "
+        "background_color=excluded.background_color, background_media_path=excluded.background_media_path, uppercase=excluded.uppercase, "
+        "secondary_font_size_ratio=excluded.secondary_font_size_ratio, secondary_text_color=excluded.secondary_text_color;";
+    if (!prepare_write(sql, &stmt)) return std::nullopt;
+    const std::string ff = theme.font_family.empty() ? "System Sans" : theme.font_family;
+    const std::string tc = theme.text_color.empty() ? "#F8FAFC" : theme.text_color;
+    const std::string oc = theme.outline_color.empty() ? "#000000" : theme.outline_color;
+    const std::string shc = theme.shadow_color.empty() ? "#000000B8" : theme.shadow_color;
+    const std::string sc = theme.scrim_color.empty() ? "#00000000" : theme.scrim_color;
+    const std::string bgc = theme.background_color.empty() ? "#0B0D12" : theme.background_color;
+    const std::string sec_tc = theme.secondary_text_color.empty() ? "#67E8F9" : theme.secondary_text_color;
+    const float sec_ratio = (theme.secondary_font_size_ratio >= 0.015f && theme.secondary_font_size_ratio <= 0.20f)
+        ? theme.secondary_font_size_ratio
+        : 0.044f;
     sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, theme.name.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, layout_style_str(theme.layout_style), -1, SQLITE_STATIC);
-    sqlite3_bind_double(stmt, 4, static_cast<double>(theme.font_size_ratio));
-    sqlite3_bind_text(stmt, 5, theme.text_color.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 6, theme.scrim_color.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 4, static_cast<double>(std::clamp(theme.font_size_ratio, 0.015f, 0.25f)));
+    sqlite3_bind_text(stmt, 5, tc.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, sc.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 7, theme.transparent_bg ? 1 : 0);
     sqlite3_bind_int(stmt, 8, theme.draw_shadow ? 1 : 0);
     sqlite3_bind_text(stmt, 9, theme.source_origin.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 10, ff.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 11, std::clamp(theme.font_weight, 100, 900));
+    sqlite3_bind_text(stmt, 12, text_align_str(theme.text_align), -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 13, valign_str(theme.vertical_align), -1, SQLITE_STATIC);
+    sqlite3_bind_double(stmt, 14, static_cast<double>(std::clamp(theme.line_spacing_ratio, 0.8f, 2.8f)));
+    sqlite3_bind_double(stmt, 15, static_cast<double>(std::clamp(theme.box_x, 0.0f, 0.90f)));
+    sqlite3_bind_double(stmt, 16, static_cast<double>(std::clamp(theme.box_y, 0.0f, 0.90f)));
+    sqlite3_bind_double(stmt, 17, static_cast<double>(std::clamp(theme.box_w, 0.10f, 1.0f)));
+    sqlite3_bind_double(stmt, 18, static_cast<double>(std::clamp(theme.box_h, 0.08f, 1.0f)));
+    sqlite3_bind_text(stmt, 19, oc.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 20, static_cast<double>(std::clamp(theme.outline_width, 0.0f, 16.0f)));
+    sqlite3_bind_text(stmt, 21, shc.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 22, static_cast<double>(std::clamp(theme.shadow_offset_x, -24.0f, 24.0f)));
+    sqlite3_bind_double(stmt, 23, static_cast<double>(std::clamp(theme.shadow_offset_y, -24.0f, 24.0f)));
+    sqlite3_bind_text(stmt, 24, bgc.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 25, theme.background_media_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 26, theme.uppercase ? 1 : 0);
+    sqlite3_bind_double(stmt, 27, static_cast<double>(sec_ratio));
+    sqlite3_bind_text(stmt, 28, sec_tc.c_str(), -1, SQLITE_TRANSIENT);
     const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
+    if (!ok) return std::nullopt;
+    ++slides_generation_;
+    return id;
+}
+
+bool Database::upsert_theme(const ThemeRecord& theme) {
+    return upsert_theme_returning_id(theme).has_value();
+}
+
+bool Database::delete_theme(const std::string& theme_id) {
+    if (!db_ || theme_id.empty()) return false;
+    // Essential built-in themes cannot be deleted so Looks and defaults always stay valid.
+    if (theme_id == "theme_fullscreen" || theme_id == "theme_lower_third" || theme_id == "theme_scripture") {
+        return false;
+    }
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* st = nullptr;
+    if (prepare_write("UPDATE items SET default_theme_id = '' WHERE default_theme_id = ?1;", &st)) {
+        sqlite3_bind_text(st, 1, theme_id.c_str(), -1, SQLITE_TRANSIENT);
+        step_done(st);
+        sqlite3_finalize(st);
+    }
+    if (prepare_write("UPDATE look_screen_rules SET override_theme_id = 'theme_fullscreen' WHERE override_theme_id = ?1;", &st)) {
+        sqlite3_bind_text(st, 1, theme_id.c_str(), -1, SQLITE_TRANSIENT);
+        step_done(st);
+        sqlite3_finalize(st);
+    }
+    if (!prepare_write("DELETE FROM themes WHERE id = ?1;", &st)) return false;
+    sqlite3_bind_text(st, 1, theme_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(st) && sqlite3_changes(db_) > 0;
+    sqlite3_finalize(st);
+    if (!ok) return false;
+    ++slides_generation_;
+    return txn.commit();
+}
+
+bool Database::set_item_default_theme(const std::string& item_id, const std::string& theme_id) {
+    if (!db_ || item_id.empty()) return false;
+    if (!theme_id.empty() && !get_theme(theme_id).has_value()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE items SET default_theme_id = ?1, updated_at = datetime('now') WHERE id = ?2;", &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, theme_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt) && sqlite3_changes(db_) > 0;
+    sqlite3_finalize(stmt);
+    if (ok) ++slides_generation_;
     return ok;
+}
+
+bool Database::set_schedule_items_theme(const std::string& schedule_id, const std::string& theme_id) {
+    if (!db_ || schedule_id.empty()) return false;
+    if (!theme_id.empty() && !get_theme(theme_id).has_value()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "UPDATE items SET default_theme_id = ?1, updated_at = datetime('now') "
+        "WHERE id IN (SELECT item_id FROM schedule_items WHERE schedule_id = ?2 AND item_id IS NOT NULL);";
+    if (!prepare_write(sql, &stmt)) return false;
+    sqlite3_bind_text(stmt, 1, theme_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    if (ok) ++slides_generation_;
+    return ok;
+}
+
+std::vector<SongArrangementRecord> Database::list_item_arrangements(const std::string& item_id) const {
+    std::vector<SongArrangementRecord> out;
+    if (!db_ || item_id.empty()) return out;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT id, item_id, name, group_sequence_json, is_default, sort_order "
+        "FROM song_arrangements WHERE item_id = ?1 ORDER BY sort_order ASC, name ASC;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        SongArrangementRecord r;
+        r.id = col_text(stmt, 0);
+        r.item_id = col_text(stmt, 1);
+        r.name = col_text(stmt, 2);
+        r.group_sequence = parse_group_sequence_json(col_text(stmt, 3));
+        r.is_default = sqlite3_column_int(stmt, 4) != 0;
+        r.sort_order = sqlite3_column_int(stmt, 5);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+std::optional<SongArrangementRecord> Database::get_arrangement(const std::string& arrangement_id) const {
+    if (!db_ || arrangement_id.empty()) return std::nullopt;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT id, item_id, name, group_sequence_json, is_default, sort_order "
+        "FROM song_arrangements WHERE id = ?1 LIMIT 1;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
+    sqlite3_bind_text(stmt, 1, arrangement_id.c_str(), -1, SQLITE_TRANSIENT);
+    std::optional<SongArrangementRecord> out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        SongArrangementRecord r;
+        r.id = col_text(stmt, 0);
+        r.item_id = col_text(stmt, 1);
+        r.name = col_text(stmt, 2);
+        r.group_sequence = parse_group_sequence_json(col_text(stmt, 3));
+        r.is_default = sqlite3_column_int(stmt, 4) != 0;
+        r.sort_order = sqlite3_column_int(stmt, 5);
+        out = std::move(r);
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+std::optional<std::string> Database::upsert_item_arrangement(const SongArrangementRecord& arr) {
+    if (!db_ || arr.item_id.empty() || arr.name.empty()) return std::nullopt;
+    if (!get_item_title(arr.item_id)) return std::nullopt;
+    const std::string id = arr.id.empty() ? make_uid("arr") : arr.id;
+    const std::string seq_json = serialize_group_sequence_json(arr.group_sequence);
+
+    Transaction txn(*this);
+    if (!txn) return std::nullopt;
+    if (arr.is_default) {
+        sqlite3_stmt* clr = nullptr;
+        if (prepare_write("UPDATE song_arrangements SET is_default = 0 WHERE item_id = ?1;", &clr)) {
+            sqlite3_bind_text(clr, 1, arr.item_id.c_str(), -1, SQLITE_TRANSIENT);
+            step_done(clr);
+            sqlite3_finalize(clr);
+        }
+    }
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT INTO song_arrangements (id, item_id, name, group_sequence_json, is_default, sort_order) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
+        "ON CONFLICT(id) DO UPDATE SET name = excluded.name, group_sequence_json = excluded.group_sequence_json, "
+        "is_default = excluded.is_default, sort_order = excluded.sort_order;";
+    if (!prepare_write(sql, &stmt)) return std::nullopt;
+    sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, arr.item_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, arr.name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, seq_json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 5, arr.is_default ? 1 : 0);
+    sqlite3_bind_int(stmt, 6, arr.sort_order);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    if (!ok || !txn.commit()) return std::nullopt;
+    ++slides_generation_;
+    return id;
+}
+
+bool Database::delete_item_arrangement(const std::string& arrangement_id) {
+    if (!db_ || arrangement_id.empty()) return false;
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* st = nullptr;
+    if (prepare_write("UPDATE schedule_items SET arrangement_id = '' WHERE arrangement_id = ?1;", &st)) {
+        sqlite3_bind_text(st, 1, arrangement_id.c_str(), -1, SQLITE_TRANSIENT);
+        step_done(st);
+        sqlite3_finalize(st);
+    }
+    if (!prepare_write("DELETE FROM song_arrangements WHERE id = ?1;", &st)) return false;
+    sqlite3_bind_text(st, 1, arrangement_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(st) && sqlite3_changes(db_) > 0;
+    sqlite3_finalize(st);
+    if (!ok || !txn.commit()) return false;
+    ++slides_generation_;
+    return true;
+}
+
+bool Database::set_schedule_item_arrangement(
+    const std::string& schedule_id,
+    const std::string& item_id,
+    const std::string& arrangement_id) {
+    if (!db_ || item_id.empty()) return false;
+    if (!arrangement_id.empty()) {
+        auto arr = get_arrangement(arrangement_id);
+        if (!arr || arr->item_id != item_id) return false;
+    }
+    Transaction txn(*this);
+    if (!txn) return false;
+    // Update active schedule row if this item is in the schedule
+    if (!schedule_id.empty()) {
+        sqlite3_stmt* st = nullptr;
+        if (prepare_write(
+                "UPDATE schedule_items SET arrangement_id = ?1 WHERE schedule_id = ?2 AND item_id = ?3;",
+                &st)) {
+            sqlite3_bind_text(st, 1, arrangement_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, item_id.c_str(), -1, SQLITE_TRANSIENT);
+            step_done(st);
+            sqlite3_finalize(st);
+        }
+    }
+    // Also update is_default on song_arrangements so library-level previews & restarts honor the selection!
+    {
+        sqlite3_stmt* clr = nullptr;
+        if (prepare_write("UPDATE song_arrangements SET is_default = 0 WHERE item_id = ?1;", &clr)) {
+            sqlite3_bind_text(clr, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+            step_done(clr);
+            sqlite3_finalize(clr);
+        }
+        if (!arrangement_id.empty()) {
+            sqlite3_stmt* setd = nullptr;
+            if (prepare_write("UPDATE song_arrangements SET is_default = 1 WHERE id = ?1;", &setd)) {
+                sqlite3_bind_text(setd, 1, arrangement_id.c_str(), -1, SQLITE_TRANSIENT);
+                step_done(setd);
+                sqlite3_finalize(setd);
+            }
+        }
+    }
+    ++slides_generation_;
+    return txn.commit();
+}
+
+std::string Database::get_schedule_item_arrangement(const std::string& schedule_id, const std::string& item_id) const {
+    if (!db_ || item_id.empty()) return {};
+    if (!schedule_id.empty()) {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT COALESCE(arrangement_id, '') FROM schedule_items "
+                "WHERE schedule_id = ?1 AND item_id = ?2 AND arrangement_id != '' LIMIT 1;",
+                -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
+            std::string found;
+            if (sqlite3_step(stmt) == SQLITE_ROW) found = col_text(stmt, 0);
+            sqlite3_finalize(stmt);
+            if (!found.empty()) return found;
+        }
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT id FROM song_arrangements WHERE item_id = ?1 AND is_default = 1 LIMIT 1;",
+            -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+        std::string found;
+        if (sqlite3_step(stmt) == SQLITE_ROW) found = col_text(stmt, 0);
+        sqlite3_finalize(stmt);
+        return found;
+    }
+    return {};
 }
 
 std::vector<ScreenRecord> Database::list_screens() const {
@@ -2992,6 +3903,20 @@ std::vector<ScreenRecord> Database::list_screens() const {
     }
     sqlite3_finalize(stmt);
     return out;
+}
+
+bool Database::set_screen_display_index(const std::string& screen_id, int32_t display_index) {
+    if (!db_ || screen_id.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE screens SET display_index = ?1 WHERE id = ?2;", &stmt)) {
+        return false;
+    }
+    sqlite3_bind_int(stmt, 1, display_index);
+    sqlite3_bind_text(stmt, 2, screen_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    return ok && changes > 0;
 }
 
 std::vector<LookRecord> Database::list_looks() const {
@@ -3159,7 +4084,7 @@ std::vector<StageLayoutRecord> Database::list_stage_layouts() const {
     if (!db_) return out;
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
-        "SELECT id, name, show_current_slide, show_next_slide, show_notes, show_clock, show_timer, show_stage_message, is_active, source_origin "
+        "SELECT id, name, show_current_slide, show_next_slide, show_notes, show_clock, show_timer, show_stage_message, is_active, source_origin, COALESCE(layout_json, '') "
         "FROM stage_layouts ORDER BY rowid ASC;";
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -3174,6 +4099,7 @@ std::vector<StageLayoutRecord> Database::list_stage_layouts() const {
         l.show_stage_message = sqlite3_column_int(stmt, 7) != 0;
         l.is_active = sqlite3_column_int(stmt, 8) != 0;
         l.source_origin = col_text(stmt, 9);
+        l.layout_json = col_text(stmt, 10);
         out.push_back(std::move(l));
     }
     sqlite3_finalize(stmt);
@@ -3185,10 +4111,13 @@ bool Database::upsert_stage_layout(const StageLayoutRecord& layout) {
     const std::string id = layout.id.empty() ? make_uid("stage") : layout.id;
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
-        "INSERT INTO stage_layouts (id, name, show_current_slide, show_next_slide, show_notes, show_clock, show_timer, show_stage_message, is_active, source_origin) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) "
-        "ON CONFLICT(id) DO UPDATE SET name = excluded.name;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+        "INSERT INTO stage_layouts (id, name, show_current_slide, show_next_slide, show_notes, show_clock, show_timer, show_stage_message, is_active, source_origin, layout_json) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) "
+        "ON CONFLICT(id) DO UPDATE SET name = excluded.name, show_current_slide = excluded.show_current_slide, "
+        "show_next_slide = excluded.show_next_slide, show_notes = excluded.show_notes, show_clock = excluded.show_clock, "
+        "show_timer = excluded.show_timer, show_stage_message = excluded.show_stage_message, is_active = excluded.is_active, "
+        "layout_json = excluded.layout_json;";
+    if (!prepare_write(sql, &stmt)) return false;
     sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, layout.name.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 3, layout.show_current_slide ? 1 : 0);
@@ -3199,6 +4128,7 @@ bool Database::upsert_stage_layout(const StageLayoutRecord& layout) {
     sqlite3_bind_int(stmt, 8, layout.show_stage_message ? 1 : 0);
     sqlite3_bind_int(stmt, 9, layout.is_active ? 1 : 0);
     sqlite3_bind_text(stmt, 10, layout.source_origin.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 11, layout.layout_json.c_str(), -1, SQLITE_TRANSIENT);
     const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
@@ -3347,6 +4277,49 @@ std::vector<AudioBusRecord> Database::list_audio_buses() const {
     }
     sqlite3_finalize(stmt);
     return out;
+}
+
+bool Database::update_audio_bus(
+    const std::string& bus_id,
+    int32_t channel_start,
+    int32_t channel_count,
+    float gain_db,
+    bool muted) {
+    if (!db_ || bus_id.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write(
+            "UPDATE audio_buses SET channel_start = ?, channel_count = ?, gain_db = ?, muted = ? WHERE id = ?;",
+            &stmt)) {
+        return false;
+    }
+    sqlite3_bind_int(stmt, 1, std::clamp(channel_start, 1, 64));
+    sqlite3_bind_int(stmt, 2, std::clamp(channel_count, 1, 16));
+    sqlite3_bind_double(stmt, 3, static_cast<double>(std::clamp(gain_db, -60.0f, 18.0f)));
+    sqlite3_bind_int(stmt, 4, muted ? 1 : 0);
+    sqlite3_bind_text(stmt, 5, bus_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok && sqlite3_changes(db_) > 0;
+}
+
+std::optional<std::string> Database::find_item_id_by_ccli(const std::string& ccli_number) const {
+    if (!db_ || ccli_number.empty()) return std::nullopt;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT id FROM items WHERE ccli_number = ? AND ccli_number <> '' ORDER BY updated_at DESC LIMIT 1;",
+            -1,
+            &stmt,
+            nullptr) != SQLITE_OK) {
+        return std::nullopt;
+    }
+    sqlite3_bind_text(stmt, 1, ccli_number.c_str(), -1, SQLITE_TRANSIENT);
+    std::optional<std::string> found;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        found = col_text(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return found;
 }
 
 std::vector<AudioTrackRecord> Database::list_audio_tracks() const {
@@ -3926,6 +4899,308 @@ void Database::remap_missing_slide_media_paths(const std::unordered_map<std::str
     }
     sqlite3_finalize(stmt);
     txn.commit();
+}
+
+// ---- Phase D (Schema v5 / ABI v16): Watch Folders, Smart Media Library & LAN Sync Delta Helpers ----
+
+std::vector<WatchFolderRecord> Database::list_watch_folders() const {
+    std::vector<WatchFolderRecord> out;
+    if (!db_) return out;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT f.id, f.folder_path, f.label, f.default_tag, f.enabled, "
+        "(SELECT COUNT(*) FROM media_library_items m WHERE m.folder_id = f.id) "
+        "FROM media_watch_folders f ORDER BY f.created_at ASC, f.rowid ASC;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        WatchFolderRecord r;
+        r.id = col_text(stmt, 0);
+        r.folder_path = col_text(stmt, 1);
+        r.label = col_text(stmt, 2);
+        r.default_tag = col_text(stmt, 3);
+        r.enabled = sqlite3_column_int(stmt, 4) != 0;
+        r.item_count = sqlite3_column_int(stmt, 5);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+std::optional<std::string> Database::add_watch_folder(
+    const std::string& folder_path,
+    const std::string& label,
+    const std::string& default_tag) {
+    if (!db_ || folder_path.empty()) return std::nullopt;
+    // Return existing ID if path is already registered
+    {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT id FROM media_watch_folders WHERE folder_path = ?1 LIMIT 1;", -1, &chk, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(chk, 1, folder_path.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(chk) == SQLITE_ROW) {
+                std::string existing = col_text(chk, 0);
+                sqlite3_finalize(chk);
+                return existing;
+            }
+            sqlite3_finalize(chk);
+        }
+    }
+    const std::string id = make_uid("wf");
+    const std::string resolved_label = label.empty()
+        ? std::filesystem::path(utf8_path(folder_path)).filename().string()
+        : label;
+    const std::string tag = default_tag.empty() ? "Motion" : default_tag;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write(
+            "INSERT INTO media_watch_folders (id, folder_path, label, default_tag, enabled) VALUES (?1, ?2, ?3, ?4, 1);",
+            &stmt)) {
+        return std::nullopt;
+    }
+    sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, folder_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, resolved_label.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, tag.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok ? std::optional<std::string>(id) : std::nullopt;
+}
+
+bool Database::remove_watch_folder(const std::string& folder_id) {
+    if (!db_ || folder_id.empty()) return false;
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* s1 = nullptr;
+    if (!prepare_write("DELETE FROM media_library_items WHERE folder_id = ?1;", &s1)) return false;
+    sqlite3_bind_text(s1, 1, folder_id.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = step_done(s1);
+    sqlite3_finalize(s1);
+    if (!ok) return false;
+
+    sqlite3_stmt* s2 = nullptr;
+    if (!prepare_write("DELETE FROM media_watch_folders WHERE id = ?1;", &s2)) return false;
+    sqlite3_bind_text(s2, 1, folder_id.c_str(), -1, SQLITE_TRANSIENT);
+    ok = step_done(s2);
+    sqlite3_finalize(s2);
+    return ok && txn.commit();
+}
+
+bool Database::upsert_media_asset(const MediaAssetRecord& asset) {
+    if (!db_ || asset.file_path.empty()) return false;
+    const std::string id = asset.id.empty() ? make_uid("med") : asset.id;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT INTO media_library_items (id, file_path, folder_id, title, media_kind, tag, file_size_bytes, mtime_sec) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) "
+        "ON CONFLICT(file_path) DO UPDATE SET "
+        "folder_id = excluded.folder_id, title = excluded.title, media_kind = excluded.media_kind, "
+        "file_size_bytes = excluded.file_size_bytes, mtime_sec = excluded.mtime_sec;";
+    if (!prepare_write(sql, &stmt)) return false;
+    sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, asset.file_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, asset.folder_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, asset.title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, asset.media_kind.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, asset.tag.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 7, asset.file_size_bytes);
+    sqlite3_bind_int64(stmt, 8, asset.mtime_sec);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool Database::prune_missing_folder_assets(const std::string& folder_id, const std::vector<std::string>& active_paths) {
+    if (!db_ || folder_id.empty()) return false;
+    std::unordered_set<std::string> keep(active_paths.begin(), active_paths.end());
+    std::vector<std::string> to_delete;
+    {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT id, file_path FROM media_library_items WHERE folder_id = ?1;", -1, &q, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, folder_id.c_str(), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const std::string id = col_text(q, 0);
+                const std::string path = col_text(q, 1);
+                if (keep.find(path) == keep.end()) to_delete.push_back(id);
+            }
+            sqlite3_finalize(q);
+        }
+    }
+    if (to_delete.empty()) return true;
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* del = nullptr;
+    if (!prepare_write("DELETE FROM media_library_items WHERE id = ?1;", &del)) return false;
+    bool ok = true;
+    for (const auto& id : to_delete) {
+        sqlite3_reset(del);
+        sqlite3_bind_text(del, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        ok = ok && step_done(del);
+    }
+    sqlite3_finalize(del);
+    return ok && txn.commit();
+}
+
+std::vector<MediaAssetRecord> Database::list_media_assets(
+    std::string_view tag_filter,
+    std::string_view query,
+    int32_t max_assets) const {
+    std::vector<MediaAssetRecord> out;
+    if (!db_ || max_assets <= 0) return out;
+    const std::string tag_s(tag_filter);
+    const std::string like_q = query.empty() ? "" : ("%" + std::string(query) + "%");
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT id, file_path, folder_id, title, media_kind, tag, file_size_bytes, mtime_sec "
+        "FROM media_library_items "
+        "WHERE (?1 = '' OR LOWER(tag) = LOWER(?1)) "
+        "  AND (?2 = '' OR LOWER(title) LIKE LOWER(?2) OR LOWER(file_path) LIKE LOWER(?2)) "
+        "ORDER BY mtime_sec DESC, title ASC LIMIT ?3;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_text(stmt, 1, tag_s.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, like_q.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, max_assets);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        MediaAssetRecord m;
+        m.id = col_text(stmt, 0);
+        m.file_path = col_text(stmt, 1);
+        m.folder_id = col_text(stmt, 2);
+        m.title = col_text(stmt, 3);
+        m.media_kind = col_text(stmt, 4);
+        m.tag = col_text(stmt, 5);
+        m.file_size_bytes = sqlite3_column_int64(stmt, 6);
+        m.mtime_sec = sqlite3_column_int64(stmt, 7);
+        out.push_back(std::move(m));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool Database::set_media_asset_tag(const std::string& asset_id, std::string_view tag) {
+    if (!db_ || asset_id.empty() || tag.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE media_library_items SET tag = ?1 WHERE id = ?2;", &stmt)) return false;
+    sqlite3_bind_text(stmt, 1, tag.data(), static_cast<int>(tag.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, asset_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+std::vector<Database::SyncItemRow> Database::list_items_modified_since(std::string_view since_iso) const {
+    std::vector<SyncItemRow> out;
+    if (!db_) return out;
+    const std::string since_s(since_iso);
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT i.id, COALESCE(l.name, 'Worship Songs'), i.kind, i.title, i.author, i.copyright, i.ccli_number, i.updated_at "
+        "FROM items i LEFT JOIN libraries l ON l.id = i.library_id "
+        "WHERE (?1 = '' OR i.updated_at >= ?1) "
+        "ORDER BY i.updated_at ASC LIMIT 250;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_text(stmt, 1, since_s.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        SyncItemRow r;
+        r.item_id = col_text(stmt, 0);
+        r.library_name = col_text(stmt, 1);
+        r.kind = col_text(stmt, 2);
+        r.title = col_text(stmt, 3);
+        r.author = col_text(stmt, 4);
+        r.copyright = col_text(stmt, 5);
+        r.ccli_number = col_text(stmt, 6);
+        r.updated_at = col_text(stmt, 7);
+        r.slides = list_item_slides(r.item_id);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool Database::upsert_item_for_sync(
+    const std::string& item_id,
+    const std::string& library_name,
+    const std::string& kind,
+    const std::string& title,
+    const std::string& author,
+    const std::string& copyright,
+    const std::string& ccli_number,
+    const std::string& updated_at,
+    const std::vector<SlideInput>& slides) {
+    if (!db_ || item_id.empty() || title.empty() || slides.empty()) return false;
+
+    // Conflict-safe timestamp check: if local item is strictly newer, keep local version
+    if (!updated_at.empty()) {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT updated_at FROM items WHERE id = ?1 LIMIT 1;", -1, &chk, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(chk, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(chk) == SQLITE_ROW) {
+                const std::string local_ts = col_text(chk, 0);
+                sqlite3_finalize(chk);
+                if (!local_ts.empty() && local_ts > updated_at) {
+                    return true;  // Local edit is newer; skip safely
+                }
+            } else {
+                sqlite3_finalize(chk);
+            }
+        }
+    }
+
+    Transaction txn(*this);
+    if (!txn) return false;
+    const std::string lib_id = ensure_library_id(library_name.empty() ? "Worship Songs" : library_name);
+    const std::string resolved_kind = kind.empty() ? "song" : kind;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT INTO items (id, library_id, kind, title, author, copyright, ccli_number, source_origin, updated_at) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'lan_sync', COALESCE(NULLIF(?8, ''), datetime('now'))) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "title = excluded.title, author = excluded.author, copyright = excluded.copyright, "
+        "ccli_number = excluded.ccli_number, updated_at = excluded.updated_at;";
+    if (!prepare_write(sql, &stmt)) return false;
+    sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, lib_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, resolved_kind.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, author.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, copyright.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, ccli_number.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, updated_at.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    if (!ok) return false;
+
+    sqlite3_stmt* del = nullptr;
+    if (!prepare_write("DELETE FROM slides WHERE item_id = ?1;", &del)) return false;
+    sqlite3_bind_text(del, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    ok = step_done(del);
+    sqlite3_finalize(del);
+    if (!ok) return false;
+
+    sqlite3_stmt* ins = nullptr;
+    if (!prepare_write(
+            "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, rich_text_json, notes, background_media_path) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            &ins)) {
+        return false;
+    }
+    for (size_t i = 0; ok && i < slides.size(); ++i) {
+        const auto& sl = slides[i];
+        const std::string sid = make_uid("sl");
+        const std::string rich = serialize_slide_rich_json(
+            sl.auto_advance_seconds, sl.secondary_text, sl.chords_text,
+            sl.has_transition_override, sl.transition_kind, sl.transition_duration_ms);
+        sqlite3_reset(ins);
+        sqlite3_bind_text(ins, 1, sid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(ins, 3, static_cast<int>(i));
+        sqlite3_bind_text(ins, 4, sl.group_label.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 5, sl.group_color.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 6, sl.plain_text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 7, rich.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 8, sl.notes.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 9, sl.background_media_path.c_str(), -1, SQLITE_TRANSIENT);
+        ok = step_done(ins);
+    }
+    sqlite3_finalize(ins);
+    ++slides_generation_;
+    return ok && refresh_item_fts(item_id) && txn.commit();
 }
 
 } // namespace prezent::db
