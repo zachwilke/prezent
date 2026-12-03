@@ -442,6 +442,19 @@ using (var powerVm = new EngineViewModel(":memory:", enableGpuRenderer: false))
     powerVm.PreventSleepWhileOpen = true;
     AssertTrue(powerVm.PreventSleepWhileOpen && powerVm.IsSleepAssertionActive,
         "Toggling PreventSleepWhileOpen back ON must re-acquire sleep assertion");
+
+    // Fuzzy Scripture Search & Autocomplete via C# P/Invoke
+    var johnSuggs = powerVm.SuggestScripture("BSB", "john");
+    AssertTrue(johnSuggs.Any(s => s.Kind == PrezentScriptureSuggestionKind.Book && s.DisplayRef == "John" && s.Completion == "John "),
+        "SuggestScripture('john') must autocomplete book John");
+    AssertTrue(johnSuggs.Any(s => s.Kind == PrezentScriptureSuggestionKind.Verse && s.DisplayRef == "John 3:16"),
+        "SuggestScripture('john') must surface John 3:16 immediately");
+    var fuzzyWordSuggs = powerVm.SuggestScripture("BSB", "god so lovd wrld");
+    AssertTrue(fuzzyWordSuggs.Count > 0 && fuzzyWordSuggs[0].DisplayRef == "John 3:16",
+        "Fuzzy typo query 'god so lovd wrld' must resolve to John 3:16");
+    var bookPlusWordSuggs = powerVm.SuggestScripture("BSB", "psalm shepherd");
+    AssertTrue(bookPlusWordSuggs.Count > 0 && bookPlusWordSuggs[0].DisplayRef == "Psalms 23:1",
+        "Mixed book+word query 'psalm shepherd' must resolve to Psalms 23:1");
 }
 
 Console.WriteLine("All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");

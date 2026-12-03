@@ -175,6 +175,29 @@ public struct ScriptureSearchHitModel: Identifiable, Hashable {
     public let text: String
 }
 
+public enum ScriptureSuggestionKind: Int, Hashable {
+    case book = 0
+    case reference = 1
+    case verse = 2
+}
+
+public struct ScriptureSuggestionModel: Identifiable, Hashable {
+    public let id: String
+    public let kind: ScriptureSuggestionKind
+    public let bookNum: Int
+    public let chapter: Int
+    public let verseStart: Int
+    public let verseEnd: Int
+    public let chapterCount: Int
+    public let score: Int
+    public let cachedInActive: Bool
+    public let bibleAbbrev: String
+    public let completion: String
+    public let displayRef: String
+    public let matchHint: String
+    public let snippet: String
+}
+
 public struct BibleTranslationModel: Identifiable, Hashable {
     public var id: String { abbreviation }
     public let abbreviation: String
@@ -397,6 +420,7 @@ public final class EngineStore: ObservableObject {
     @Published public var scripturePreviewRef: String = ""
     @Published public var scripturePreviewText: String = ""
     @Published public var scriptureKeywordHits: [ScriptureSearchHitModel] = []
+    @Published public var scriptureSuggestions: [ScriptureSuggestionModel] = []
     @Published public var statusBanner: String = ""
 
     @Published public var esvApiKey: String = UserDefaults.standard.string(forKey: "prezent.bible.esvApiKey") ?? "" {
@@ -2356,10 +2380,57 @@ public final class EngineStore: ObservableObject {
         refreshTimers()
     }
 
+    public func refreshScriptureSuggestions() {
+        guard let core else { return }
+        var buf = [PrezentScriptureSuggestion](repeating: PrezentScriptureSuggestion(), count: 16)
+        let count = prezent_suggest_scripture(core, scriptureTranslation, scriptureQuery, &buf, Int32(buf.count))
+        var out: [ScriptureSuggestionModel] = []
+        out.reserveCapacity(Int(count))
+        for i in 0..<Int(count) {
+            let s = buf[i]
+            let kind = ScriptureSuggestionKind(rawValue: Int(s.kind)) ?? .verse
+            let abb = cTupleToString(s.bible_abbrev, capacity: 16)
+            let comp = cTupleToString(s.completion, capacity: 96)
+            let disp = cTupleToString(s.display_ref, capacity: 96)
+            let hint = cTupleToString(s.match_hint, capacity: 64)
+            let snip = cTupleToString(s.snippet, capacity: 384)
+            out.append(ScriptureSuggestionModel(
+                id: "\(kind.rawValue)_\(abb)_\(disp)_\(i)",
+                kind: kind,
+                bookNum: Int(s.book_num),
+                chapter: Int(s.chapter),
+                verseStart: Int(s.verse_start),
+                verseEnd: Int(s.verse_end),
+                chapterCount: Int(s.chapter_count),
+                score: Int(s.score),
+                cachedInActive: s.cached_in_active != 0,
+                bibleAbbrev: abb,
+                completion: comp,
+                displayRef: disp,
+                matchHint: hint,
+                snippet: snip
+            ))
+        }
+        scriptureSuggestions = out
+    }
+
+    public func applyScriptureSuggestion(_ suggestion: ScriptureSuggestionModel) {
+        scriptureQuery = suggestion.completion
+        switch suggestion.kind {
+        case .book:
+            lookupScripture(allowAutoFetch: false)
+        case .reference, .verse:
+            lookupScripture(allowAutoFetch: true)
+        }
+    }
+
     public func lookupScripture(allowAutoFetch: Bool = true) {
         guard let core else { return }
         scriptureAutoFetchTask?.cancel()
         scriptureAutoFetchTask = nil
+
+        // Always update fuzzy book, reference, and verse autocomplete suggestions in < 1 ms
+        refreshScriptureSuggestions()
 
         var refBuf = [CChar](repeating: 0, count: 128)
         var textBuf = [CChar](repeating: 0, count: 2048)
@@ -2411,28 +2482,24 @@ public final class EngineStore: ObservableObject {
             return
         }
 
-        // Fall back to offline SQLite FTS5 keyword search when query isn't a reference
-        var hits = [PrezentScriptureSearchHit](repeating: PrezentScriptureSearchHit(), count: 12)
-        let count = prezent_search_scripture_keyword(core, scriptureTranslation, scriptureQuery, &hits, Int32(hits.count))
-        var parsed: [ScriptureSearchHitModel] = []
-        for i in 0..<Int(count) {
-            let h = hits[i]
-            let ref = cTupleToString(h.reference, capacity: 96)
-            let txt = cTupleToString(h.text, capacity: 512)
-            let abb = cTupleToString(h.bible_abbrev, capacity: 16)
-            parsed.append(ScriptureSearchHitModel(id: "\(abb)_\(ref)", bibleAbbrev: abb, reference: ref, text: txt))
+        // Mirror verse hits from fuzzy suggestions into scriptureKeywordHits for backwards compatibility
+        let verseSuggs = scriptureSuggestions.filter { $0.kind == .verse }
+        scriptureKeywordHits = verseSuggs.map {
+            ScriptureSearchHitModel(id: $0.id, bibleAbbrev: $0.bibleAbbrev, reference: $0.displayRef, text: $0.snippet)
         }
-        scriptureKeywordHits = parsed
-        scripturePreviewText = parsed.isEmpty
-            ? "Type a reference (e.g. \"jn 3:16-17\", \"ps 23\") or keyword (e.g. \"shepherd\", \"patient\")."
-            : "Found \(parsed.count) keyword match(es) — click or drag any verse below."
+        if !scriptureSuggestions.isEmpty {
+            scripturePreviewText = "Found \(scriptureSuggestions.count) suggestion(s) — Tab to autocomplete, ↑↓ to pick, or click/drag any verse."
+        } else {
+            scripturePreviewText = "Type a book (\"john\"), ref (\"jn 3:16-17\"), book + words (\"psalm shepherd\"), or any fuzzy phrase (\"god so lovd wrld\")."
+        }
     }
 
-    public func addScriptureToSchedule(query: String? = nil, at index: Int = -1) {
+    public func addScriptureToSchedule(query: String? = nil, translation: String? = nil, at index: Int = -1) {
         guard let core else { return }
         let q = query ?? scriptureQuery
+        let abbrev = translation ?? scriptureTranslation
         var idBuf = [CChar](repeating: 0, count: 64)
-        let status = prezent_add_scripture_to_schedule(core, scriptureTranslation, q, Int32(index), &idBuf, idBuf.count)
+        let status = prezent_add_scripture_to_schedule(core, abbrev, q, Int32(index), &idBuf, idBuf.count)
         if status == PREZENT_OK {
             let newId = String(cString: idBuf)
             refreshSchedule()

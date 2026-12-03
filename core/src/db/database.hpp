@@ -251,6 +251,27 @@ public:
         std::string_view keyword_query,
         int32_t max_hits) const;
 
+    // Fuzzy search & autocomplete helpers over indexed SQLite bible_verses + bible_verses_fts
+    int32_t count_cached_verses_for_book(std::string_view bible_abbrev, int32_t book_num) const;
+
+    std::vector<ScriptureSearchHitRecord> list_verses_for_book_chapter(
+        std::string_view bible_abbrev,
+        int32_t book_num,
+        int32_t chapter_or_zero,
+        int32_t limit,
+        bool include_other_translations = true) const;
+
+    std::vector<ScriptureSearchHitRecord> query_fuzzy_verse_candidates(
+        std::string_view bible_abbrev,
+        const std::vector<std::string>& tokens,
+        const std::vector<int32_t>& book_filter,
+        int32_t chapter_filter,
+        int32_t max_candidates) const;
+
+    std::vector<ScriptureSearchHitRecord> list_quick_starter_verses(
+        std::string_view bible_abbrev,
+        int32_t limit) const;
+
     int32_t import_bible_verses(
         const std::string& abbreviation,
         const std::string& name,

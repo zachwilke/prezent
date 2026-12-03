@@ -1786,6 +1786,127 @@ void test_large_media_zip64_streaming_and_guards() {
     fs::remove_all(work, ec);
 }
 
+void test_fuzzy_scripture_search_and_autocomplete() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path db_path = fs::temp_directory_path() / "prezent_test_fuzzy_scripture.db";
+    fs::remove(db_path, ec);
+
+    PrezentEngine* engine = prezent_engine_create(db_path.string().c_str());
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Typo-tolerant and spoken-ordinal reference parsing
+    PrezentScriptureRef ref{};
+    EXPECT_EQ(prezent_parse_scripture_ref("jonh 3:16", &ref), PREZENT_OK);
+    EXPECT_EQ(ref.book_num, 43);
+    EXPECT_EQ(ref.chapter, 3);
+    EXPECT_EQ(ref.verse_start, 16);
+
+    EXPECT_EQ(prezent_parse_scripture_ref("philipians 4:13", &ref), PREZENT_OK);
+    EXPECT_EQ(ref.book_num, 50);
+    EXPECT_EQ(ref.chapter, 4);
+    EXPECT_EQ(ref.verse_start, 13);
+
+    EXPECT_EQ(prezent_parse_scripture_ref("first cor 13:4", &ref), PREZENT_OK);
+    EXPECT_EQ(ref.book_num, 46);
+    EXPECT_EQ(ref.chapter, 13);
+    EXPECT_EQ(ref.verse_start, 4);
+
+    EXPECT_EQ(prezent_parse_scripture_ref("pslam 23", &ref), PREZENT_OK);
+    EXPECT_EQ(ref.book_num, 19);
+    EXPECT_EQ(ref.chapter, 23);
+
+    // 2. Book autocomplete ("john" -> John, 1 John, 2 John, 3 John + immediate John verses!)
+    PrezentScriptureSuggestion suggs[16]{};
+    int32_t n = prezent_suggest_scripture(engine, "BSB", "john", suggs, 16);
+    EXPECT_TRUE(n >= 5);
+    bool has_book_john = false;
+    bool has_book_1john = false;
+    bool has_john_316 = false;
+    for (int32_t i = 0; i < n; ++i) {
+        if (suggs[i].kind == PREZENT_SCRIPTURE_SUGGEST_BOOK && std::string(suggs[i].display_ref) == "John") {
+            has_book_john = true;
+            EXPECT_EQ(std::string(suggs[i].completion), "John ");
+            EXPECT_EQ(suggs[i].chapter_count, 21);
+        }
+        if (suggs[i].kind == PREZENT_SCRIPTURE_SUGGEST_BOOK && std::string(suggs[i].display_ref) == "1 John") {
+            has_book_1john = true;
+        }
+        if (suggs[i].kind == PREZENT_SCRIPTURE_SUGGEST_VERSE && std::string(suggs[i].display_ref) == "John 3:16") {
+            has_john_316 = true;
+        }
+    }
+    EXPECT_TRUE(has_book_john);
+    EXPECT_TRUE(has_book_1john);
+    EXPECT_TRUE(has_john_316);
+
+    // 3. Partial chapter & verse prefix completion ("john 3:1" -> John 3:16, John 3:17)
+    n = prezent_suggest_scripture(engine, "BSB", "john 3:1", suggs, 16);
+    EXPECT_TRUE(n >= 2);
+    bool found_316 = false, found_317 = false;
+    for (int32_t i = 0; i < n; ++i) {
+        if (std::string(suggs[i].display_ref) == "John 3:16") found_316 = true;
+        if (std::string(suggs[i].display_ref) == "John 3:17") found_317 = true;
+    }
+    EXPECT_TRUE(found_316);
+    EXPECT_TRUE(found_317);
+
+    // 4. Mixed book + keywords ("john loved world" -> John 3:16, "psalm 23 green pastures" -> Psalms 23:2, "philipians strength" -> Philippians 4:13)
+    n = prezent_suggest_scripture(engine, "BSB", "john loved world", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "John 3:16");
+
+    n = prezent_suggest_scripture(engine, "BSB", "psalm 23 green pastures", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "Psalms 23:2");
+
+    n = prezent_suggest_scripture(engine, "BSB", "philipians strength", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "Philippians 4:13");
+
+    // 5. Fuzzy multi-word / typo-tolerant verse text ("god so lovd wrld", "love is patint", "shepard", "trust in the lord heart")
+    n = prezent_suggest_scripture(engine, "BSB", "god so lovd wrld", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "John 3:16");
+
+    n = prezent_suggest_scripture(engine, "BSB", "love is patint", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "1 Corinthians 13:4");
+
+    n = prezent_suggest_scripture(engine, "BSB", "shepard", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "Psalms 23:1");
+
+    n = prezent_suggest_scripture(engine, "BSB", "trust in the lord heart", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "Proverbs 3:5");
+
+    // 6. Cross-translation concordance fallback (NLT selected with 1 cached verse still resolves "john" in NLT AND "shepherd" via BSB -> Psalms 23:1)
+    PrezentBibleImportResult paste_res{};
+    const std::string nlt_text = "John 3:16 For this is how God loved the world: He gave his one and only Son.";
+    EXPECT_EQ(prezent_ingest_scripture_paste(engine, "NLT", "John 3:16", nlt_text.data(), nlt_text.size(), &paste_res), PREZENT_OK);
+
+    n = prezent_suggest_scripture(engine, "NLT", "john", suggs, 16);
+    bool nlt_316_active = false;
+    for (int32_t i = 0; i < n; ++i) {
+        if (std::string(suggs[i].display_ref) == "John 3:16" &&
+            std::string(suggs[i].bible_abbrev) == "NLT" &&
+            suggs[i].cached_in_active == 1) {
+            nlt_316_active = true;
+        }
+    }
+    EXPECT_TRUE(nlt_316_active);
+
+    n = prezent_suggest_scripture(engine, "NLT", "shepherd", suggs, 12);
+    EXPECT_TRUE(n >= 1);
+    EXPECT_EQ(std::string(suggs[0].display_ref), "Psalms 23:1");
+    EXPECT_EQ(suggs[0].cached_in_active, 0);
+
+    prezent_engine_destroy(engine);
+    fs::remove(db_path, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1807,6 +1928,7 @@ int main() {
     test_powerpoint_visual_notes_and_presentation();
     test_propresenter_midi_and_blackmagic_integration();
     test_large_media_zip64_streaming_and_guards();
+    test_fuzzy_scripture_search_and_autocomplete();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";

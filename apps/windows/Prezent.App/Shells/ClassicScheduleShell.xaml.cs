@@ -64,7 +64,45 @@ public sealed partial class ClassicScheduleShell : UserControl
         }
     }
 
-    private void OnScriptureQueryChanged(object sender, TextChangedEventArgs e) => UpdateScriptureHint();
+    private void OnScriptureQueryChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
+        {
+            sender.ItemsSource = _vm.SuggestScripture(ActiveBibleAbbrev, sender.Text, 12);
+        }
+        UpdateScriptureHint();
+    }
+
+    private void OnScriptureSuggestionChosen(AutoSuggestBox sender, AutoSuggestBoxSuggestionChosenEventArgs args)
+    {
+        if (args.SelectedItem is ScriptureSuggestionDto suggestion)
+        {
+            sender.Text = suggestion.Completion;
+            if (suggestion.Kind == PrezentScriptureSuggestionKind.Book)
+            {
+                sender.ItemsSource = _vm.SuggestScripture(ActiveBibleAbbrev, sender.Text, 12);
+            }
+            UpdateScriptureHint();
+        }
+    }
+
+    private void OnScriptureQuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        if (args.ChosenSuggestion is ScriptureSuggestionDto chosen)
+        {
+            sender.Text = chosen.Completion;
+            if (chosen.Kind == PrezentScriptureSuggestionKind.Book)
+            {
+                sender.ItemsSource = _vm.SuggestScripture(ActiveBibleAbbrev, sender.Text, 12);
+                UpdateScriptureHint();
+                return;
+            }
+            _vm.AddScriptureToSchedule(chosen.BibleAbbrev, chosen.DisplayRef);
+            UpdateScriptureHint();
+            return;
+        }
+        _vm.AddScriptureToSchedule(ActiveBibleAbbrev, sender.Text);
+    }
 
     private void UpdateMonitors()
     {

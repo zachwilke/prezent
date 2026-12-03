@@ -1035,6 +1035,11 @@ std::vector<db::ScriptureSearchHitRecord> ShowEngine::search_scripture_keyword(s
     return db_.search_scripture_keyword(bible_abbrev, keyword_query, max_hits);
 }
 
+std::vector<scripture::ScriptureSuggestion> ShowEngine::suggest_scripture(std::string_view bible_abbrev, std::string_view query, int32_t max_suggestions) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return scripture::suggest_scripture(db_, bible_abbrev, query, max_suggestions);
+}
+
 std::optional<std::string> ShowEngine::add_scripture_to_schedule(std::string_view bible_abbrev, std::string_view query, int32_t insert_index) {
     auto parsed = scripture::parse_reference(query);
     if (!parsed) return std::nullopt;

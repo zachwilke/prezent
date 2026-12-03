@@ -21,6 +21,7 @@
 #include "production/captions_i18n.hpp"
 #include "production/edge_blend.hpp"
 #include "scripture/bible_importer.hpp"
+#include "scripture/scripture_search.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -128,6 +129,7 @@ public:
     // Scripture & Importers
     std::optional<db::ScriptureLookupResult> lookup_scripture(std::string_view bible_abbrev, std::string_view query) const;
     std::vector<db::ScriptureSearchHitRecord> search_scripture_keyword(std::string_view bible_abbrev, std::string_view keyword_query, int32_t max_hits) const;
+    std::vector<scripture::ScriptureSuggestion> suggest_scripture(std::string_view bible_abbrev, std::string_view query, int32_t max_suggestions) const;
     std::optional<std::string> add_scripture_to_schedule(std::string_view bible_abbrev, std::string_view query, int32_t insert_index);
     scripture::BibleImportReport import_bible_file(const std::string& path, std::string_view abbrev_override, std::string_view name_override);
     importers::MigrationImportReport import_propresenter_workspace(const std::string& root_dir);

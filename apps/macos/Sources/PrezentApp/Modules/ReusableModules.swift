@@ -641,14 +641,86 @@ public struct ScriptureDockPanel: View {
     @State private var showBibleOptionsPopover = false
     @State private var pasteRefHint = ""
     @State private var pasteRawText = ""
+    @State private var highlightedIndex: Int = 0
+    @FocusState private var isSearchFocused: Bool
 
     private var isRemoteTranslation: Bool {
         guard let meta = store.activeBibleTranslation else { return false }
         return meta.provider != "offline"
     }
 
+    private var bookAndRefSuggestions: [ScriptureSuggestionModel] {
+        store.scriptureSuggestions.filter { $0.kind == .book || $0.kind == .reference }
+    }
+
+    private var verseSuggestions: [ScriptureSuggestionModel] {
+        store.scriptureSuggestions.filter { $0.kind == .verse }
+    }
+
+    private var orderedSuggestions: [ScriptureSuggestionModel] {
+        bookAndRefSuggestions + verseSuggestions
+    }
+
+    private var activeSuggestion: ScriptureSuggestionModel? {
+        let all = orderedSuggestions
+        guard !all.isEmpty else { return nil }
+        let idx = min(max(highlightedIndex, 0), all.count - 1)
+        return all[idx]
+    }
+
+    private var inlineAutocompleteTarget: ScriptureSuggestionModel? {
+        let trimmed = store.scriptureQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let candidate = activeSuggestion else { return nil }
+        let compTrim = candidate.completion.trimmingCharacters(in: .whitespacesAndNewlines)
+        if compTrim.caseInsensitiveCompare(trimmed) == .orderedSame && candidate.kind != .book {
+            return nil
+        }
+        return candidate
+    }
+
+    private func moveSelection(delta: Int) {
+        let count = orderedSuggestions.count
+        guard count > 0 else { return }
+        highlightedIndex = (highlightedIndex + delta + count) % count
+    }
+
+    @discardableResult
+    private func acceptSuggestion(_ suggestion: ScriptureSuggestionModel) -> Bool {
+        store.applyScriptureSuggestion(suggestion)
+        highlightedIndex = 0
+        if suggestion.kind == .book || (suggestion.kind == .reference && suggestion.verseStart == 0) {
+            isSearchFocused = true
+        }
+        return true
+    }
+
+    private func handleSubmit() {
+        let trimmed = store.scriptureQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let active = activeSuggestion {
+            if active.kind == .book {
+                _ = acceptSuggestion(active)
+                return
+            }
+            let compTrim = active.completion.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isAlreadyResolved = !store.scripturePreviewRef.isEmpty &&
+                (compTrim.caseInsensitiveCompare(trimmed) == .orderedSame ||
+                 store.scripturePreviewRef.lowercased().hasPrefix(trimmed.lowercased()))
+            if isAlreadyResolved {
+                store.addScriptureToSchedule()
+                return
+            }
+            _ = acceptSuggestion(active)
+            return
+        }
+        if !store.scripturePreviewRef.isEmpty {
+            store.addScriptureToSchedule()
+        } else if isRemoteTranslation {
+            store.fetchSelectedOnlineScripture()
+        }
+    }
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "book.closed.fill")
                     .font(.system(size: 13))
@@ -671,18 +743,92 @@ public struct ScriptureDockPanel: View {
                 }
                 .labelsHidden()
                 .frame(width: 142)
-                .onChange(of: store.scriptureTranslation) { _, _ in store.lookupScripture() }
+                .onChange(of: store.scriptureTranslation) { _, _ in
+                    highlightedIndex = 0
+                    store.lookupScripture()
+                }
 
-                TextField("Reference (jn 3:16-17) or keyword…", text: $store.scriptureQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .onChange(of: store.scriptureQuery) { _, _ in store.lookupScripture() }
-                    .onSubmit {
-                        if !store.scripturePreviewRef.isEmpty {
-                            store.addScriptureToSchedule()
-                        } else if isRemoteTranslation {
-                            store.fetchSelectedOnlineScripture()
+                ZStack(alignment: .trailing) {
+                    TextField("Fuzzy search: book (john), ref (jn 3:16), or words (psalm shepherd, god loved)…", text: $store.scriptureQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($isSearchFocused)
+                        .onChange(of: store.scriptureQuery) { _, _ in
+                            highlightedIndex = 0
+                            store.lookupScripture()
+                        }
+                        .onSubmit { handleSubmit() }
+                        .onKeyPress(.tab) {
+                            if let target = inlineAutocompleteTarget {
+                                _ = acceptSuggestion(target)
+                                return .handled
+                            }
+                            return .ignored
+                        }
+                        .onKeyPress(.downArrow) {
+                            if !orderedSuggestions.isEmpty {
+                                moveSelection(delta: 1)
+                                return .handled
+                            }
+                            return .ignored
+                        }
+                        .onKeyPress(.upArrow) {
+                            if !orderedSuggestions.isEmpty {
+                                moveSelection(delta: -1)
+                                return .handled
+                            }
+                            return .ignored
+                        }
+                        .onKeyPress(.escape) {
+                            if !store.scriptureQuery.isEmpty {
+                                store.scriptureQuery = ""
+                                highlightedIndex = 0
+                                return .handled
+                            }
+                            return .ignored
+                        }
+
+                    HStack(spacing: 5) {
+                        if let hint = inlineAutocompleteTarget {
+                            Button {
+                                _ = acceptSuggestion(hint)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text("⇥")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(hint.displayRef)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.4), lineWidth: 1)
+                                )
+                                .cornerRadius(4)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Press Tab to autocomplete \"\(hint.completion.trimmingCharacters(in: .whitespaces))\"")
+                        }
+
+                        if !store.scriptureQuery.isEmpty {
+                            Button {
+                                store.scriptureQuery = ""
+                                highlightedIndex = 0
+                                isSearchFocused = true
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Clear search (Esc)")
                         }
                     }
+                    .padding(.trailing, 7)
+                }
 
                 if store.scriptureFetchInProgress {
                     ProgressView()
@@ -889,42 +1035,67 @@ public struct ScriptureDockPanel: View {
                 }
             }
 
-            if !store.scriptureKeywordHits.isEmpty {
+            // Book & Reference autocomplete chips (e.g. "John · 21 ch", "1 John · 5 ch", "John 3")
+            if !bookAndRefSuggestions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(store.scriptureKeywordHits) { hit in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("\(hit.reference) (\(hit.bibleAbbrev))")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
-                                Text(hit.text)
-                                    .font(.system(size: 11))
-                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
-                                    .lineLimit(2)
+                    HStack(spacing: 6) {
+                        ForEach(Array(bookAndRefSuggestions.enumerated()), id: \.element.id) { idx, item in
+                            let isSelected = (idx == highlightedIndex)
+                            Button {
+                                _ = acceptSuggestion(item)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: item.kind == .book ? "book.fill" : "bookmark.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(isSelected
+                                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                            : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                                    Text(item.displayRef)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                                    if !item.matchHint.isEmpty {
+                                        Text(item.matchHint)
+                                            .font(.system(size: 10))
+                                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                                    }
+                                    if isSelected {
+                                        Text("⇥")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(isSelected
+                                    ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.15)
+                                    : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(isSelected
+                                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                            : BrandTokens.Surface.borderSubtle.swiftUIColor,
+                                            lineWidth: 1)
+                                )
+                                .cornerRadius(6)
                             }
-                            .frame(width: 240, alignment: .leading)
-                            .padding(7)
-                            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
-                            .cornerRadius(6)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
-                            .onTapGesture { store.addScriptureToSchedule(query: hit.reference) }
-                            .onDrag {
-                                PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: hit.bibleAbbrev, query: hit.reference))
-                            }
+                            .buttonStyle(.plain)
+                            .help("Autocomplete \"\(item.completion)\"")
                         }
                     }
                 }
-            } else {
+            }
+
+            // Main area: Exact Preview Card (when resolved) + Scrollable Fuzzy Verse Matches
+            if !store.scripturePreviewRef.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    if !store.scripturePreviewRef.isEmpty {
-                        HStack {
-                            Text(store.scripturePreviewRef)
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
-                            Text("• Drag onto \(store.workspaceMode.scheduleLabel)")
-                                .font(.system(size: 11))
-                                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
-                        }
+                    HStack(spacing: 6) {
+                        Text(store.scripturePreviewRef)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        Text("• Drag onto \(store.workspaceMode.scheduleLabel) or press Enter to add")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                        Spacer()
                     }
                     Text(store.scripturePreviewText)
                         .font(.system(size: 12))
@@ -935,14 +1106,157 @@ public struct ScriptureDockPanel: View {
                 .padding(8)
                 .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                 .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Semantic.scriptureAmber.swiftUIColor.opacity(0.45), lineWidth: 1))
                 .onDrag {
                     PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: store.scriptureTranslation, query: store.scriptureQuery))
                 }
+
+                // Companion chapter/prefix verses when multiple verses match (e.g. typing "john 3" or "john 3:1")
+                if verseSuggestions.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(verseSuggestions.enumerated()), id: \.element.id) { offset, item in
+                                let globalIdx = bookAndRefSuggestions.count + offset
+                                let isSelected = (globalIdx == highlightedIndex)
+                                verseSuggestionCompactChip(item, isSelected: isSelected)
+                            }
+                        }
+                    }
+                }
+            } else if !verseSuggestions.isEmpty {
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(verseSuggestions.enumerated()), id: \.element.id) { offset, item in
+                            let globalIdx = bookAndRefSuggestions.count + offset
+                            let isSelected = (globalIdx == highlightedIndex)
+                            verseSuggestionRow(item, isSelected: isSelected)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(store.scripturePreviewText)
+                        .font(.system(size: 12))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        .lineLimit(3)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
             }
         }
         .padding(10)
         .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
+    }
+
+    @ViewBuilder
+    private func verseSuggestionRow(_ item: ScriptureSuggestionModel, isSelected: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(item.displayRef)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(isSelected
+                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                            : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+
+                    Text(item.cachedInActive ? item.bibleAbbrev : "\(item.bibleAbbrev) → \(store.scriptureTranslation)")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(item.cachedInActive
+                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                            : BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((item.cachedInActive
+                            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                            : BrandTokens.Semantic.scriptureAmber.swiftUIColor).opacity(0.14))
+                        .cornerRadius(4)
+
+                    if !item.matchHint.isEmpty {
+                        Text(item.matchHint.components(separatedBy: " · ").first ?? item.matchHint)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                    }
+                    Spacer()
+                }
+                Text(item.snippet)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                    .lineLimit(2)
+            }
+
+            Button {
+                store.addScriptureToSchedule(query: item.displayRef, translation: item.bibleAbbrev)
+            } label: {
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+            }
+            .buttonStyle(.plain)
+            .help("Add \(item.displayRef) (\(item.bibleAbbrev)) to \(store.workspaceMode.scheduleLabel)")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(isSelected
+            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.12)
+            : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isSelected
+                    ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                    : BrandTokens.Surface.borderSubtle.swiftUIColor,
+                    lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            _ = acceptSuggestion(item)
+        }
+        .onDrag {
+            PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: item.bibleAbbrev, query: item.displayRef))
+        }
+    }
+
+    @ViewBuilder
+    private func verseSuggestionCompactChip(_ item: ScriptureSuggestionModel, isSelected: Bool) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(item.displayRef)
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    Text(item.bibleAbbrev)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                }
+                Text(item.snippet)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .lineLimit(1)
+            }
+            .frame(width: 210, alignment: .leading)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(isSelected
+            ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.14)
+            : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isSelected
+                    ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                    : BrandTokens.Surface.borderSubtle.swiftUIColor,
+                    lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { _ = acceptSuggestion(item) }
+        .onDrag {
+            PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: item.bibleAbbrev, query: item.displayRef))
+        }
     }
 }
 

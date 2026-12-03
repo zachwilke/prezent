@@ -83,6 +83,37 @@ public unsafe struct PrezentScriptureSearchHit
     public string GetText() { fixed (byte* p = Text) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
+public enum PrezentScriptureSuggestionKind
+{
+    Book = 0,
+    Reference = 1,
+    Verse = 2
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentScriptureSuggestion
+{
+    public int Kind;
+    public int BookNum;
+    public int Chapter;
+    public int VerseStart;
+    public int VerseEnd;
+    public int ChapterCount;
+    public int Score;
+    public int CachedInActive;
+    public fixed byte BibleAbbrev[16];
+    public fixed byte Completion[96];
+    public fixed byte DisplayRef[96];
+    public fixed byte MatchHint[64];
+    public fixed byte Snippet[384];
+
+    public string GetBibleAbbrev() { fixed (byte* p = BibleAbbrev) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetCompletion() { fixed (byte* p = Completion) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetDisplayRef() { fixed (byte* p = DisplayRef) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetMatchHint() { fixed (byte* p = MatchHint) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetSnippet() { fixed (byte* p = Snippet) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PrezentLibraryItemSummary
 {
@@ -891,6 +922,9 @@ public static partial class PrezentNative
 
     [LibraryImport(CoreLib, EntryPoint = "prezent_search_scripture_keyword", StringMarshalling = StringMarshalling.Utf8)]
     public static unsafe partial int SearchScriptureKeyword(nint engine, string bibleAbbrev, string keywordQuery, PrezentScriptureSearchHit* outHits, int maxHits);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_suggest_scripture", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial int SuggestScripture(nint engine, string bibleAbbrev, string query, PrezentScriptureSuggestion* outSuggestions, int maxSuggestions);
 
     [LibraryImport(CoreLib, EntryPoint = "prezent_add_scripture_to_schedule", StringMarshalling = StringMarshalling.Utf8)]
     public static unsafe partial PrezentStatus AddScriptureToSchedule(nint engine, string bibleAbbrev, string query, int insertIndex, byte* outNewItemId, nuint outIdCap);

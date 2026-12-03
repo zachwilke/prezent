@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <sstream>
+#include <unordered_set>
 
 namespace prezent::db {
 
@@ -400,6 +401,8 @@ bool Database::seed_demo_data() {
     if (!db_) return false;
 
     // Fast-path: on returning launches, avoid write lock & FTS5 index rebuild (< 0.05 ms check)
+    bool already_seeded = false;
+    bool has_expanded_bsb = false;
     {
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(
@@ -407,15 +410,129 @@ bool Database::seed_demo_data() {
                 "SELECT (SELECT COUNT(*) FROM schedules) > 0 "
                 "AND (SELECT COUNT(*) FROM themes) > 0 "
                 "AND (SELECT COUNT(*) FROM bible_verses) > 0 "
-                "AND (SELECT COUNT(*) FROM macros) > 0;",
+                "AND (SELECT COUNT(*) FROM macros) > 0, "
+                "(SELECT COUNT(*) FROM bible_verses WHERE bible_id = 'bible_bsb') >= 60;",
                 -1, &st, nullptr) == SQLITE_OK) {
-            bool already_seeded = false;
             if (sqlite3_step(st) == SQLITE_ROW) {
                 already_seeded = (sqlite3_column_int(st, 0) != 0);
+                has_expanded_bsb = (sqlite3_column_int(st, 1) != 0);
             }
             sqlite3_finalize(st);
-            if (already_seeded) return true;
+            if (already_seeded && has_expanded_bsb) return true;
         }
+    }
+
+    auto seed_starter_bsb = [&]() -> bool {
+        const char* bsb_sql = R"SQL(
+BEGIN IMMEDIATE;
+INSERT OR IGNORE INTO bibles (id, abbreviation, name, language, license, copyright_notice) VALUES
+    ('bible_bsb', 'BSB', 'Berean Standard Bible', 'en', 'CC0 Public Domain', 'Berean Standard Bible (BSB) — Public Domain (CC0)');
+
+INSERT OR IGNORE INTO bible_verses (bible_id, book_num, chapter, verse, text) VALUES
+    ('bible_bsb', 1, 1, 1, 'In the beginning God created the heavens and the earth.'),
+    ('bible_bsb', 1, 1, 2, 'Now the earth was formless and void, and darkness was over the surface of the deep. And the Spirit of God was hovering over the surface of the waters.'),
+    ('bible_bsb', 1, 1, 3, 'And God said, "Let there be light," and there was light.'),
+    ('bible_bsb', 1, 1, 27, 'So God created man in His own image; in the image of God He created him; male and female He created them.'),
+    ('bible_bsb', 2, 14, 14, 'The LORD will fight for you; you need only to be still.'),
+    ('bible_bsb', 4, 6, 24, 'The LORD bless you and keep you;'),
+    ('bible_bsb', 4, 6, 25, 'the LORD cause His face to shine upon you and be gracious to you;'),
+    ('bible_bsb', 4, 6, 26, 'the LORD lift up His countenance toward you and give you peace.'),
+    ('bible_bsb', 6, 1, 9, 'Have I not commanded you to be strong and courageous? Do not be afraid; do not be discouraged, for the LORD your God is with you wherever you go.'),
+    ('bible_bsb', 19, 23, 1, 'The LORD is my shepherd; I shall not want.'),
+    ('bible_bsb', 19, 23, 2, 'He makes me lie down in green pastures; He leads me beside quiet waters.'),
+    ('bible_bsb', 19, 23, 3, 'He restores my soul; He guides me in the paths of righteousness for the sake of His name.'),
+    ('bible_bsb', 19, 23, 4, 'Even though I walk through the valley of the shadow of death, I will fear no evil, for You are with me; Your rod and Your staff, they comfort me.'),
+    ('bible_bsb', 19, 23, 5, 'You prepare a table before me in the presence of my enemies. You anoint my head with oil; my cup overflows.'),
+    ('bible_bsb', 19, 23, 6, 'Surely goodness and mercy will follow me all the days of my life, and I will dwell in the house of the LORD forever.'),
+    ('bible_bsb', 19, 27, 1, 'The LORD is my light and my salvation; whom shall I fear? The LORD is the stronghold of my life; of whom shall I be afraid?'),
+    ('bible_bsb', 19, 46, 1, 'God is our refuge and strength, an ever-present help in times of trouble.'),
+    ('bible_bsb', 19, 46, 10, 'Be still and know that I am God; I will be exalted among the nations, I will be exalted over the earth.'),
+    ('bible_bsb', 19, 91, 1, 'He who dwells in the shelter of the Most High will abide in the shadow of the Almighty.'),
+    ('bible_bsb', 19, 91, 2, 'I will say to the LORD, "You are my refuge and my fortress, my God, in whom I trust."'),
+    ('bible_bsb', 19, 100, 1, 'Make a joyful noise to the LORD, all the earth.'),
+    ('bible_bsb', 19, 100, 2, 'Serve the LORD with gladness; come into His presence with joyful songs.'),
+    ('bible_bsb', 19, 100, 4, 'Enter His gates with thanksgiving and His courts with praise; give thanks to Him and bless His name.'),
+    ('bible_bsb', 19, 100, 5, 'For the LORD is good, and His loving devotion endures forever; His faithfulness continues to all generations.'),
+    ('bible_bsb', 19, 118, 24, 'This is the day that the LORD has made; we will rejoice and be glad in it.'),
+    ('bible_bsb', 19, 119, 105, 'Your word is a lamp to my feet and a light to my path.'),
+    ('bible_bsb', 19, 121, 1, 'I lift up my eyes to the hills. From where does my help come?'),
+    ('bible_bsb', 19, 121, 2, 'My help comes from the LORD, the Maker of heaven and earth.'),
+    ('bible_bsb', 19, 139, 14, 'I praise You, for I am fearfully and wonderfully made. Marvelous are Your works, and I know this very well.'),
+    ('bible_bsb', 20, 3, 5, 'Trust in the LORD with all your heart, and lean not on your own understanding;'),
+    ('bible_bsb', 20, 3, 6, 'in all your ways acknowledge Him, and He will make your paths straight.'),
+    ('bible_bsb', 23, 9, 6, 'For unto us a child is born, unto us a son is given, and the government will be upon His shoulders. And He will be called Wonderful Counselor, Mighty God, Everlasting Father, Prince of Peace.'),
+    ('bible_bsb', 23, 40, 31, 'But those who wait upon the LORD will renew their strength; they will mount up with wings like eagles; they will run and not grow weary, they will walk and not faint.'),
+    ('bible_bsb', 23, 41, 10, 'Do not fear, for I am with you; do not be afraid, for I am your God. I will strengthen you; I will surely help you; I will uphold you with My right hand of righteousness.'),
+    ('bible_bsb', 23, 53, 5, 'But He was pierced for our transgressions, He was crushed for our iniquities; the punishment that brought us peace was upon Him, and by His stripes we are healed.'),
+    ('bible_bsb', 24, 29, 11, 'For I know the plans I have for you, declares the LORD, plans to prosper you and not to harm you, to give you a future and a hope.'),
+    ('bible_bsb', 25, 3, 22, 'Because of the loving devotion of the LORD we are not consumed, for His mercies never fail.'),
+    ('bible_bsb', 25, 3, 23, 'They are new every morning; great is Your faithfulness!'),
+    ('bible_bsb', 40, 5, 14, 'You are the light of the world. A city on a hill cannot be hidden.'),
+    ('bible_bsb', 40, 5, 16, 'In the same way, let your light shine before men, that they may see your good deeds and glorify your Father in heaven.'),
+    ('bible_bsb', 40, 6, 33, 'But seek first the kingdom of God and His righteousness, and all these things will be added unto you.'),
+    ('bible_bsb', 40, 11, 28, 'Come to Me, all you who are weary and burdened, and I will give you rest.'),
+    ('bible_bsb', 40, 11, 29, 'Take My yoke upon you and learn from Me; for I am gentle and humble in heart, and you will find rest for your souls.'),
+    ('bible_bsb', 40, 28, 19, 'Therefore go and make disciples of all nations, baptizing them in the name of the Father, and of the Son, and of the Holy Spirit,'),
+    ('bible_bsb', 40, 28, 20, 'and teaching them to obey all that I have commanded you. And surely I am with you always, even to the end of the age.'),
+    ('bible_bsb', 43, 1, 1, 'In the beginning was the Word, and the Word was with God, and the Word was God.'),
+    ('bible_bsb', 43, 1, 14, 'The Word became flesh and made His dwelling among us. We have seen His glory, the glory of the one and only Son from the Father, full of grace and truth.'),
+    ('bible_bsb', 43, 3, 16, 'For God so loved the world that He gave His one and only Son, that everyone who believes in Him shall not perish but have eternal life.'),
+    ('bible_bsb', 43, 3, 17, 'For God did not send His Son into the world to condemn the world, but to save the world through Him.'),
+    ('bible_bsb', 43, 10, 10, 'The thief comes only to steal and kill and destroy. I have come that they may have life, and have it in all its fullness.'),
+    ('bible_bsb', 43, 14, 6, 'Jesus answered, "I am the way and the truth and the life. No one comes to the Father except through Me."'),
+    ('bible_bsb', 43, 14, 27, 'Peace I leave with you; My peace I give to you. I do not give to you as the world gives. Do not let your hearts be troubled; do not be afraid.'),
+    ('bible_bsb', 43, 15, 5, 'I am the vine and you are the branches. The one who remains in Me, and I in him, will bear much fruit. Apart from Me you can do nothing.'),
+    ('bible_bsb', 44, 1, 8, 'But you will receive power when the Holy Spirit comes upon you, and you will be My witnesses in Jerusalem, and in all Judea and Samaria, and to the ends of the earth.'),
+    ('bible_bsb', 45, 3, 23, 'for all have sinned and fall short of the glory of God,'),
+    ('bible_bsb', 45, 5, 8, 'But God proves His love for us in this: While we were still sinners, Christ died for us.'),
+    ('bible_bsb', 45, 6, 23, 'For the wages of sin is death, but the gift of God is eternal life in Christ Jesus our Lord.'),
+    ('bible_bsb', 45, 8, 1, 'Therefore there is now no condemnation for those who are in Christ Jesus.'),
+    ('bible_bsb', 45, 8, 28, 'And we know that God works all things together for the good of those who love Him, who are called according to His purpose.'),
+    ('bible_bsb', 45, 8, 38, 'For I am convinced that neither death nor life, neither angels nor principalities, neither the present nor the future, nor any powers,'),
+    ('bible_bsb', 45, 8, 39, 'neither height nor depth, nor anything else in all creation, will be able to separate us from the love of God that is in Christ Jesus our Lord.'),
+    ('bible_bsb', 45, 12, 1, 'Therefore I urge you, brothers, on account of God''s mercy, to offer your bodies as living sacrifices, holy and pleasing to God, which is your spiritual service of worship.'),
+    ('bible_bsb', 45, 12, 2, 'Do not be conformed to this world, but be transformed by the renewing of your mind. Then you will be able to test and approve what is the good, pleasing, and perfect will of God.'),
+    ('bible_bsb', 46, 10, 13, 'No temptation has seized you except what is common to man. And God is faithful; He will not let you be tempted beyond what you can bear.'),
+    ('bible_bsb', 46, 13, 4, 'Love is patient, love is kind. It does not envy, it does not boast, it is not proud.'),
+    ('bible_bsb', 46, 13, 5, 'It is not rude, it is not self-seeking, it is not easily angered, it keeps no account of wrongs.'),
+    ('bible_bsb', 46, 13, 6, 'Love takes no pleasure in evil, but rejoices in the truth.'),
+    ('bible_bsb', 46, 13, 7, 'It bears all things, believes all things, hopes all things, endures all things.'),
+    ('bible_bsb', 47, 5, 17, 'Therefore if anyone is in Christ, he is a new creation. The old has passed away. Behold, the new has come!'),
+    ('bible_bsb', 47, 12, 9, 'But He said to me, "My grace is sufficient for you, for My power is perfected in weakness."'),
+    ('bible_bsb', 48, 2, 20, 'I have been crucified with Christ, and I no longer live, but Christ lives in me. The life I live in the body, I live by faith in the Son of God, who loved me and gave Himself up for me.'),
+    ('bible_bsb', 48, 5, 22, 'But the fruit of the Spirit is love, joy, peace, patience, kindness, goodness, faithfulness,'),
+    ('bible_bsb', 48, 5, 23, 'gentleness, and self-control. Against such things there is no law.'),
+    ('bible_bsb', 49, 2, 8, 'For it is by grace you have been saved through faith, and this not from yourselves; it is the gift of God,'),
+    ('bible_bsb', 49, 2, 9, 'not by works, so that no one can boast.'),
+    ('bible_bsb', 49, 2, 10, 'For we are God''s workmanship, created in Christ Jesus to do good works, which God prepared in advance as our way of life.'),
+    ('bible_bsb', 49, 3, 20, 'Now to Him who is able to do immeasurably more than all we ask or imagine, according to His power that is at work within us,'),
+    ('bible_bsb', 50, 4, 6, 'Be anxious for nothing, but in everything, by prayer and petition, with thanksgiving, present your requests to God.'),
+    ('bible_bsb', 50, 4, 7, 'And the peace of God, which surpasses all understanding, will guard your hearts and your minds in Christ Jesus.'),
+    ('bible_bsb', 50, 4, 8, 'Finally, brothers, whatever is true, whatever is honorable, whatever is right, whatever is pure, whatever is lovely, whatever is admirable—if anything is excellent or praiseworthy—think on these things.'),
+    ('bible_bsb', 50, 4, 13, 'I can do all things through Christ who gives me strength.'),
+    ('bible_bsb', 50, 4, 19, 'And my God will supply all your needs according to His glorious riches in Christ Jesus.'),
+    ('bible_bsb', 51, 3, 23, 'Whatever you do, work at it with your whole being, for the Lord and not for men,'),
+    ('bible_bsb', 55, 1, 7, 'For God has not given us a spirit of fear, but of power, love, and self-control.'),
+    ('bible_bsb', 58, 4, 12, 'For the word of God is living and active. Sharper than any double-edged sword, it pierces even to dividing soul and spirit, joints and marrow.'),
+    ('bible_bsb', 58, 11, 1, 'Now faith is the assurance of what we hope for and the certainty of what we do not see.'),
+    ('bible_bsb', 58, 12, 2, 'Let us fix our eyes on Jesus, the author and perfecter of our faith, who for the joy set before Him endured the cross, scorning its shame, and sat down at the right hand of the throne of God.'),
+    ('bible_bsb', 59, 1, 5, 'Now if any of you lacks wisdom, he should ask God, who gives generously to all without finding fault, and it will be given to him.'),
+    ('bible_bsb', 60, 5, 7, 'Cast all your anxiety on Him, because He cares for you.'),
+    ('bible_bsb', 62, 1, 9, 'If we confess our sins, He is faithful and just to forgive us our sins and to cleanse us from all unrighteousness.'),
+    ('bible_bsb', 62, 4, 8, 'Whoever does not love does not know God, because God is love.'),
+    ('bible_bsb', 62, 4, 19, 'We love because He first loved us.'),
+    ('bible_bsb', 66, 21, 4, 'He will wipe away every tear from their eyes, and there will be no more death or mourning or crying or pain, for the former things have passed away.');
+
+DELETE FROM bible_verses_fts WHERE bible_id = 'bible_bsb';
+INSERT INTO bible_verses_fts (bible_id, book_num, chapter, verse, text)
+    SELECT bible_id, book_num, chapter, verse, text FROM bible_verses WHERE bible_id = 'bible_bsb';
+COMMIT;
+)SQL";
+        return exec_sql(bsb_sql);
+    };
+
+    if (already_seeded) {
+        return seed_starter_bsb();
     }
 
     const char* sql = R"SQL(
@@ -555,7 +672,8 @@ INSERT OR IGNORE INTO audio_buses (id, name, channel_start, channel_count, gain_
 COMMIT;
 )SQL";
 
-    return exec_sql(sql);
+    if (!exec_sql(sql)) return false;
+    return seed_starter_bsb();
 }
 
 std::string Database::ensure_library_id(const std::string& library_name) {
@@ -1024,6 +1142,277 @@ std::vector<ScriptureSearchHitRecord> Database::search_scripture_keyword(
     }
     sqlite3_finalize(stmt);
     return hits;
+}
+
+int32_t Database::count_cached_verses_for_book(std::string_view bible_abbrev, int32_t book_num) const {
+    if (!db_ || book_num < 1 || book_num > 66) return 0;
+    const std::string abbrev = bible_abbrev.empty() ? "BSB" : std::string(bible_abbrev);
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT COUNT(*) FROM bible_verses v "
+        "JOIN bibles b ON b.id = v.bible_id "
+        "WHERE UPPER(b.abbreviation) = UPPER(?1) AND v.book_num = ?2;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return 0;
+    sqlite3_bind_text(stmt, 1, abbrev.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, book_num);
+    int32_t count = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        count = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return count;
+}
+
+std::vector<ScriptureSearchHitRecord> Database::list_verses_for_book_chapter(
+    std::string_view bible_abbrev,
+    int32_t book_num,
+    int32_t chapter_or_zero,
+    int32_t limit,
+    bool include_other_translations) const {
+    std::vector<ScriptureSearchHitRecord> hits;
+    if (!db_ || book_num < 1 || book_num > 66 || limit <= 0) return hits;
+
+    const std::string abbrev = bible_abbrev.empty() ? "BSB" : std::string(bible_abbrev);
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT b.abbreviation, v.book_num, v.chapter, v.verse, v.text "
+        "FROM bible_verses v "
+        "JOIN bibles b ON b.id = v.bible_id "
+        "WHERE v.book_num = ?2 "
+        "  AND (?3 = 0 OR v.chapter = ?3) "
+        "  AND (?4 = 1 OR UPPER(b.abbreviation) = UPPER(?1)) "
+        "ORDER BY CASE WHEN UPPER(b.abbreviation) = UPPER(?1) THEN 0 ELSE 1 END, "
+        "         v.chapter ASC, v.verse ASC "
+        "LIMIT ?5;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return hits;
+
+    sqlite3_bind_text(stmt, 1, abbrev.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, book_num);
+    sqlite3_bind_int(stmt, 3, chapter_or_zero);
+    sqlite3_bind_int(stmt, 4, include_other_translations ? 1 : 0);
+    sqlite3_bind_int(stmt, 5, limit * 2); // headroom before cross-translation deduplication
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        ScriptureSearchHitRecord h;
+        h.bible_abbrev = col_text(stmt, 0);
+        h.book_num = sqlite3_column_int(stmt, 1);
+        h.chapter = sqlite3_column_int(stmt, 2);
+        h.verse = sqlite3_column_int(stmt, 3);
+        h.text = col_text(stmt, 4);
+        const std::string_view book = scripture::canonical_book_name(h.book_num);
+        h.reference = std::string(book) + " " + std::to_string(h.chapter) + ":" + std::to_string(h.verse);
+        hits.push_back(std::move(h));
+    }
+    sqlite3_finalize(stmt);
+    return hits;
+}
+
+std::vector<ScriptureSearchHitRecord> Database::query_fuzzy_verse_candidates(
+    std::string_view bible_abbrev,
+    const std::vector<std::string>& tokens,
+    const std::vector<int32_t>& book_filter,
+    int32_t chapter_filter,
+    int32_t max_candidates) const {
+    std::vector<ScriptureSearchHitRecord> out;
+    if (!db_ || max_candidates <= 0) return out;
+
+    const std::string abbrev = bible_abbrev.empty() ? "BSB" : std::string(bible_abbrev);
+    std::unordered_set<std::string> seen;
+
+    auto append_row = [&](sqlite3_stmt* stmt) {
+        if (static_cast<int32_t>(out.size()) >= max_candidates) return;
+        ScriptureSearchHitRecord h;
+        h.bible_abbrev = col_text(stmt, 0);
+        h.book_num = sqlite3_column_int(stmt, 1);
+        h.chapter = sqlite3_column_int(stmt, 2);
+        h.verse = sqlite3_column_int(stmt, 3);
+        h.text = col_text(stmt, 4);
+        std::string key = h.bible_abbrev + ":" + std::to_string(h.book_num) + ":" +
+                          std::to_string(h.chapter) + ":" + std::to_string(h.verse);
+        if (!seen.insert(key).second) return;
+        const std::string_view book = scripture::canonical_book_name(h.book_num);
+        h.reference = std::string(book) + " " + std::to_string(h.chapter) + ":" + std::to_string(h.verse);
+        out.push_back(std::move(h));
+    };
+
+    // 1. If scoped to specific book(s), pull verses directly from those book(s) (indexed O(log N))
+    if (!book_filter.empty()) {
+        std::string in_list;
+        for (size_t i = 0; i < book_filter.size(); ++i) {
+            if (i > 0) in_list += ",";
+            in_list += std::to_string(book_filter[i]);
+        }
+        std::string sql =
+            "SELECT b.abbreviation, v.book_num, v.chapter, v.verse, v.text "
+            "FROM bible_verses v JOIN bibles b ON b.id = v.bible_id "
+            "WHERE v.book_num IN (" + in_list + ") "
+            "  AND (?2 = 0 OR v.chapter = ?2) "
+            "ORDER BY CASE WHEN UPPER(b.abbreviation) = UPPER(?1) THEN 0 ELSE 1 END, "
+            "         v.book_num ASC, v.chapter ASC, v.verse ASC "
+            "LIMIT ?3;";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, abbrev.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(stmt, 2, chapter_filter);
+            sqlite3_bind_int(stmt, 3, max_candidates);
+            while (sqlite3_step(stmt) == SQLITE_ROW) append_row(stmt);
+            sqlite3_finalize(stmt);
+        }
+        if (static_cast<int32_t>(out.size()) >= max_candidates) return out;
+    }
+
+    // Build FTS5 AND and OR prefix queries across meaningful tokens
+    std::string fts_and;
+    std::string fts_or;
+    for (const auto& t : tokens) {
+        if (t.empty()) continue;
+        if (!fts_and.empty()) fts_and += " ";
+        fts_and += "\"" + t + "\"*";
+        if (t.size() >= 2) {
+            if (!fts_or.empty()) fts_or += " OR ";
+            fts_or += "\"" + t + "\"*";
+        }
+    }
+
+    auto run_fts = [&](const std::string& fts_expr, int32_t lim) {
+        if (fts_expr.empty() || lim <= 0) return;
+        sqlite3_stmt* stmt = nullptr;
+        const char* sql =
+            "SELECT b.abbreviation, f.book_num, f.chapter, f.verse, f.text "
+            "FROM bible_verses_fts f "
+            "JOIN bibles b ON b.id = f.bible_id "
+            "WHERE bible_verses_fts MATCH ?1 "
+            "ORDER BY CASE WHEN UPPER(b.abbreviation) = UPPER(?2) THEN 0 ELSE 1 END, "
+            "         bm25(bible_verses_fts) "
+            "LIMIT ?3;";
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
+        sqlite3_bind_text(stmt, 1, fts_expr.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, abbrev.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 3, lim);
+        while (sqlite3_step(stmt) == SQLITE_ROW) append_row(stmt);
+        sqlite3_finalize(stmt);
+    };
+
+    // 2. FTS5 AND prefix recall
+    run_fts(fts_and, max_candidates);
+
+    // 3. FTS5 OR prefix recall (handles typos in 1+ tokens or extra words)
+    if (static_cast<int32_t>(out.size()) < std::min(max_candidates, 40) && tokens.size() > 1) {
+        run_fts(fts_or, max_candidates - static_cast<int32_t>(out.size()));
+    }
+
+    // 4. Typo-resilient fallback when every token missed FTS5 (e.g. "shepard", "patint", "strenghtens")
+    if (static_cast<int32_t>(out.size()) < 12 && !tokens.empty()) {
+        int32_t total_rows = 0;
+        {
+            sqlite3_stmt* cst = nullptr;
+            if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM bible_verses;", -1, &cst, nullptr) == SQLITE_OK) {
+                if (sqlite3_step(cst) == SQLITE_ROW) total_rows = sqlite3_column_int(cst, 0);
+                sqlite3_finalize(cst);
+            }
+        }
+
+        if (total_rows > 0 && total_rows <= 3000) {
+            // Small/starter corpus: full in-memory scan is < 0.4 ms and guarantees 100% typo recall
+            sqlite3_stmt* stmt = nullptr;
+            const char* sql =
+                "SELECT b.abbreviation, v.book_num, v.chapter, v.verse, v.text "
+                "FROM bible_verses v JOIN bibles b ON b.id = v.bible_id "
+                "ORDER BY CASE WHEN UPPER(b.abbreviation) = UPPER(?1) THEN 0 ELSE 1 END, "
+                "         v.book_num ASC, v.chapter ASC, v.verse ASC;";
+            if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+                sqlite3_bind_text(stmt, 1, abbrev.c_str(), -1, SQLITE_TRANSIENT);
+                while (sqlite3_step(stmt) == SQLITE_ROW) {
+                    // Allow scanning all rows of a small DB so fuzzy scorer sees every candidate
+                    ScriptureSearchHitRecord h;
+                    h.bible_abbrev = col_text(stmt, 0);
+                    h.book_num = sqlite3_column_int(stmt, 1);
+                    h.chapter = sqlite3_column_int(stmt, 2);
+                    h.verse = sqlite3_column_int(stmt, 3);
+                    h.text = col_text(stmt, 4);
+                    std::string key = h.bible_abbrev + ":" + std::to_string(h.book_num) + ":" +
+                                      std::to_string(h.chapter) + ":" + std::to_string(h.verse);
+                    if (!seen.insert(key).second) continue;
+                    const std::string_view book = scripture::canonical_book_name(h.book_num);
+                    h.reference = std::string(book) + " " + std::to_string(h.chapter) + ":" + std::to_string(h.verse);
+                    out.push_back(std::move(h));
+                }
+                sqlite3_finalize(stmt);
+            }
+        } else if (total_rows > 3000) {
+            // Large imported full Bible (31k+ verses): use 2-3 char FTS prefix / LIKE anchor to keep < 4 ms
+            std::string longest_tok;
+            for (const auto& t : tokens) {
+                if (t.size() > longest_tok.size()) longest_tok = t;
+            }
+            if (longest_tok.size() >= 3) {
+                const std::string prefix2 = longest_tok.substr(0, 2);
+                const std::string suffix2 = longest_tok.substr(longest_tok.size() - 2);
+                const std::string like_p = "%" + prefix2 + "%";
+                const std::string like_s = "%" + suffix2 + "%";
+                sqlite3_stmt* stmt = nullptr;
+                const char* sql =
+                    "SELECT b.abbreviation, v.book_num, v.chapter, v.verse, v.text "
+                    "FROM bible_verses v JOIN bibles b ON b.id = v.bible_id "
+                    "WHERE LOWER(v.text) LIKE ?2 AND LOWER(v.text) LIKE ?3 "
+                    "ORDER BY CASE WHEN UPPER(b.abbreviation) = UPPER(?1) THEN 0 ELSE 1 END "
+                    "LIMIT ?4;";
+                if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+                    sqlite3_bind_text(stmt, 1, abbrev.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(stmt, 2, like_p.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(stmt, 3, like_s.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int(stmt, 4, std::max(60, max_candidates));
+                    while (sqlite3_step(stmt) == SQLITE_ROW) append_row(stmt);
+                    sqlite3_finalize(stmt);
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+std::vector<ScriptureSearchHitRecord> Database::list_quick_starter_verses(
+    std::string_view bible_abbrev,
+    int32_t limit) const {
+    std::vector<ScriptureSearchHitRecord> out;
+    if (!db_ || limit <= 0) return out;
+    const std::string abbrev = bible_abbrev.empty() ? "BSB" : std::string(bible_abbrev);
+
+    // Prioritize verses already cached in the active translation, then iconic starter passages
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT b.abbreviation, v.book_num, v.chapter, v.verse, v.text "
+        "FROM bible_verses v JOIN bibles b ON b.id = v.bible_id "
+        "WHERE UPPER(b.abbreviation) = UPPER(?1) "
+        "   OR (v.book_num = 43 AND v.chapter = 3 AND v.verse = 16) "
+        "   OR (v.book_num = 19 AND v.chapter = 23 AND v.verse = 1) "
+        "   OR (v.book_num = 20 AND v.chapter = 3 AND v.verse = 5) "
+        "   OR (v.book_num = 50 AND v.chapter = 4 AND v.verse = 13) "
+        "   OR (v.book_num = 45 AND v.chapter = 8 AND v.verse = 28) "
+        "   OR (v.book_num = 46 AND v.chapter = 13 AND v.verse = 4) "
+        "   OR (v.book_num = 23 AND v.chapter = 41 AND v.verse = 10) "
+        "   OR (v.book_num = 24 AND v.chapter = 29 AND v.verse = 11) "
+        "ORDER BY CASE WHEN UPPER(b.abbreviation) = UPPER(?1) THEN 0 ELSE 1 END, "
+        "         v.book_num ASC, v.chapter ASC, v.verse ASC "
+        "LIMIT ?2;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_text(stmt, 1, abbrev.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, limit * 2);
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        ScriptureSearchHitRecord h;
+        h.bible_abbrev = col_text(stmt, 0);
+        h.book_num = sqlite3_column_int(stmt, 1);
+        h.chapter = sqlite3_column_int(stmt, 2);
+        h.verse = sqlite3_column_int(stmt, 3);
+        h.text = col_text(stmt, 4);
+        const std::string_view book = scripture::canonical_book_name(h.book_num);
+        h.reference = std::string(book) + " " + std::to_string(h.chapter) + ":" + std::to_string(h.verse);
+        out.push_back(std::move(h));
+    }
+    sqlite3_finalize(stmt);
+    return out;
 }
 
 int32_t Database::import_bible_verses(

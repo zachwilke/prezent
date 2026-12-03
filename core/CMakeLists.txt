@@ -1,5 +1,6 @@
 set(PREZENT_CORE_SOURCES
     src/scripture/reference_parser.cpp
+    src/scripture/scripture_search.cpp
     src/scripture/bible_importer.cpp
     src/importers/common/rtf_parser.cpp
     src/importers/common/protobuf_reader.cpp

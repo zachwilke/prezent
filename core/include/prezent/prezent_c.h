@@ -84,6 +84,28 @@ typedef struct PrezentScriptureSearchHit {
     char text[512];
 } PrezentScriptureSearchHit;
 
+typedef enum PrezentScriptureSuggestionKind {
+    PREZENT_SCRIPTURE_SUGGEST_BOOK = 0,
+    PREZENT_SCRIPTURE_SUGGEST_REFERENCE = 1,
+    PREZENT_SCRIPTURE_SUGGEST_VERSE = 2
+} PrezentScriptureSuggestionKind;
+
+typedef struct PrezentScriptureSuggestion {
+    int32_t kind;
+    int32_t book_num;
+    int32_t chapter;
+    int32_t verse_start;
+    int32_t verse_end;
+    int32_t chapter_count;
+    int32_t score;
+    int32_t cached_in_active;
+    char bible_abbrev[16];
+    char completion[96];
+    char display_ref[96];
+    char match_hint[64];
+    char snippet[384];
+} PrezentScriptureSuggestion;
+
 typedef struct PrezentLibraryItemSummary {
     char item_id[64];
     char library_name[64];
@@ -564,6 +586,13 @@ PREZENT_API int32_t prezent_search_scripture_keyword(
     const char* keyword_query,
     PrezentScriptureSearchHit* out_hits,
     int32_t max_hits);
+
+PREZENT_API int32_t prezent_suggest_scripture(
+    const PrezentEngine* engine,
+    const char* bible_abbrev,
+    const char* query,
+    PrezentScriptureSuggestion* out_suggestions,
+    int32_t max_suggestions);
 
 PREZENT_API PrezentStatus prezent_add_scripture_to_schedule(
     PrezentEngine* engine,

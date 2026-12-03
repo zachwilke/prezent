@@ -139,7 +139,14 @@
             <StackPanel Orientation="Horizontal" Spacing="8">
                 <TextBlock Text="SCRIPTURE" FontSize="11" FontWeight="Bold" Foreground="{StaticResource ScriptureAmberBrush}" VerticalAlignment="Center" />
                 <ComboBox x:Name="BibleTranslationBox" Width="155" DisplayMemberPath="DisplayLabel" SelectedValuePath="Abbreviation" SelectionChanged="OnBibleTranslationChanged" />
-                <TextBox x:Name="ScriptureBox" Width="280" PlaceholderText="e.g. jn 3:16-17, ps 23, 1 cor 13:4-5" Text="jn 3:16-17" TextChanged="OnScriptureQueryChanged" />
+                <AutoSuggestBox
+                    x:Name="ScriptureBox"
+                    Width="360"
+                    PlaceholderText="Fuzzy search: book (john), ref (jn 3:16), or words (psalm shepherd)…"
+                    Text="jn 3:16-17"
+                    TextChanged="OnScriptureQueryChanged"
+                    SuggestionChosen="OnScriptureSuggestionChosen"
+                    QuerySubmitted="OnScriptureQuerySubmitted" />
                 <Button Content="Add to Playlist" Click="OnAddScripture" />
             </StackPanel>
             <Border Grid.Row="1" Background="{StaticResource BoothCanvasBrush}" BorderBrush="{StaticResource BoothBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="8" CanDrag="True" DragStarting="OnScriptureDragStarting">

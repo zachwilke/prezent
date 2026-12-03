@@ -586,6 +586,36 @@ int32_t prezent_search_scripture_keyword(
     return n;
 }
 
+int32_t prezent_suggest_scripture(
+    const PrezentEngine* engine, const char* bible_abbrev, const char* query,
+    PrezentScriptureSuggestion* out_suggestions, int32_t max_suggestions) {
+    if (!engine || !engine->impl || !out_suggestions || max_suggestions <= 0) return 0;
+    auto items = engine->impl->suggest_scripture(
+        bible_abbrev ? bible_abbrev : "BSB",
+        query ? query : "",
+        max_suggestions);
+    const int32_t n = std::min(static_cast<int32_t>(items.size()), max_suggestions);
+    for (int32_t i = 0; i < n; ++i) {
+        const auto& src = items[static_cast<size_t>(i)];
+        auto& dst = out_suggestions[i];
+        dst = PrezentScriptureSuggestion{};
+        dst.kind = static_cast<int32_t>(src.kind);
+        dst.book_num = src.book_num;
+        dst.chapter = src.chapter;
+        dst.verse_start = src.verse_start;
+        dst.verse_end = src.verse_end;
+        dst.chapter_count = src.chapter_count;
+        dst.score = src.score;
+        dst.cached_in_active = src.cached_in_active ? 1 : 0;
+        write_cstr(dst.bible_abbrev, sizeof(dst.bible_abbrev), src.bible_abbrev);
+        write_cstr(dst.completion, sizeof(dst.completion), src.completion);
+        write_cstr(dst.display_ref, sizeof(dst.display_ref), src.display_ref);
+        write_cstr(dst.match_hint, sizeof(dst.match_hint), src.match_hint);
+        write_cstr(dst.snippet, sizeof(dst.snippet), src.snippet);
+    }
+    return n;
+}
+
 PrezentStatus prezent_add_scripture_to_schedule(
     PrezentEngine* engine, const char* bible_abbrev, const char* query,
     int32_t insert_index, char* out_new_item_id, size_t out_id_cap) {

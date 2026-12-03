@@ -16,6 +16,32 @@ public sealed record ScheduleItemDto(string ItemId, string Title, string Kind, i
 public sealed record LibraryItemDto(string ItemId, string LibraryName, string Kind, string Title, string Author, string CcliNumber, string SourceOrigin);
 public sealed record SlideDto(string ItemId, int Index, string GroupLabel, string GroupColorHex, string Text);
 public sealed record ScriptureHitDto(string BibleAbbrev, string Reference, string Text);
+
+public sealed record ScriptureSuggestionDto(
+    PrezentScriptureSuggestionKind Kind,
+    int BookNum,
+    int Chapter,
+    int VerseStart,
+    int VerseEnd,
+    int ChapterCount,
+    int Score,
+    bool CachedInActive,
+    string BibleAbbrev,
+    string Completion,
+    string DisplayRef,
+    string MatchHint,
+    string Snippet)
+{
+    public override string ToString()
+    {
+        if (Kind == PrezentScriptureSuggestionKind.Book)
+        {
+            return string.IsNullOrEmpty(MatchHint) ? DisplayRef : $"{DisplayRef}  ({MatchHint})";
+        }
+        var preview = Snippet.Length > 72 ? Snippet[..72] + "…" : Snippet;
+        return $"{DisplayRef} [{BibleAbbrev}] — {preview}";
+    }
+}
 public sealed record BibleTranslationDto(
     string Abbreviation,
     string Name,
@@ -566,6 +592,35 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             for (int i = 0; i < n; ++i)
             {
                 results.Add(new ScriptureHitDto(buf[i].GetBibleAbbrev(), buf[i].GetReference(), buf[i].GetText()));
+            }
+        }
+        return results;
+    }
+
+    public unsafe List<ScriptureSuggestionDto> SuggestScripture(string bibleAbbrev, string query, int maxSuggestions = 14)
+    {
+        var results = new List<ScriptureSuggestionDto>();
+        var buf = new PrezentScriptureSuggestion[Math.Max(1, maxSuggestions)];
+        fixed (PrezentScriptureSuggestion* ptr = buf)
+        {
+            int n = PrezentNative.SuggestScripture(_core, bibleAbbrev, query ?? "", ptr, buf.Length);
+            for (int i = 0; i < n; ++i)
+            {
+                results.Add(new ScriptureSuggestionDto(
+                    (PrezentScriptureSuggestionKind)buf[i].Kind,
+                    buf[i].BookNum,
+                    buf[i].Chapter,
+                    buf[i].VerseStart,
+                    buf[i].VerseEnd,
+                    buf[i].ChapterCount,
+                    buf[i].Score,
+                    buf[i].CachedInActive != 0,
+                    buf[i].GetBibleAbbrev(),
+                    buf[i].GetCompletion(),
+                    buf[i].GetDisplayRef(),
+                    buf[i].GetMatchHint(),
+                    buf[i].GetSnippet()
+                ));
             }
         }
         return results;
