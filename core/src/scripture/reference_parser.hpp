@@ -36,6 +36,7 @@ std::string_view canonical_book_name(int32_t book_num);
 int32_t book_chapter_count(int32_t book_num);
 
 // Optimal string alignment (Damerau-Levenshtein) edit distance supporting adjacent transpositions (e.g. "jonh" <-> "john" = 1)
+// Exact for strings up to 64 bytes; beyond that it returns max(len(a), len(b)), an upper bound.
 int32_t damerau_levenshtein(std::string_view a, std::string_view b);
 
 } // namespace prezent::scripture

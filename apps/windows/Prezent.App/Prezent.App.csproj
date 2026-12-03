@@ -5,6 +5,8 @@
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Prezent.App</RootNamespace>
     <ApplicationIcon>..\..\..\assets\brand\generated\windows\Prezent.ico</ApplicationIcon>
+    <!-- Per-monitor DPI awareness + UTF-8 as the process code page (see app.manifest) -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
@@ -34,9 +36,38 @@
     <ProjectReference Include="..\Prezent.CoreInterop\Prezent.CoreInterop.csproj" />
   </ItemGroup>
 
-  <!-- Copy built native C++20 core & Direct3D 11 Win32 output engine alongside Prezent.App.exe -->
-  <ItemGroup Condition="Exists('..\..\..\build\core\Release\prezent_core.dll')">
-    <Content Include="..\..\..\build\core\Release\prezent_core.dll" Link="prezent_core.dll" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\..\..\build\engine\Release\prezent_engine.dll" Link="prezent_engine.dll" CopyToOutputDirectory="PreserveNewest" />
+  <!-- Native C++20 core & Direct3D 11 engine, copied alongside Prezent.App.exe.
+       PrezentNativeBuildDir is the CMake build folder (override with -p:PrezentNativeBuildDir=...\).
+       core\Release also holds the vcpkg runtime DLLs prezent_core.dll needs (sqlite3, harfbuzz, freetype
+       and their dependencies): the vcpkg toolchain deploys them next to the library it builds, so the
+       whole folder is taken. Without them the app starts and then fails on its first native call. -->
+  <PropertyGroup>
+    <PrezentNativeBuildDir Condition="'$(PrezentNativeBuildDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\build\</PrezentNativeBuildDir>
+    <!-- Set to false only to compile the managed code without a native build. -->
+    <PrezentRequireNativeLibraries Condition="'$(PrezentRequireNativeLibraries)' == ''">true</PrezentRequireNativeLibraries>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Include="$(PrezentNativeBuildDir)core\Release\*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(PrezentNativeBuildDir)engine\Release\prezent_engine.dll" Link="prezent_engine.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- MSIX package. Only packaging\windows\package_msix.ps1 builds it: it passes
+       -p:WindowsPackageType=MSIX together with PrezentAppxManifest, the manifest it stamped with the
+       version and publisher. The normal (unpackaged) build never sees these items. -->
+  <ItemGroup Condition="'$(WindowsPackageType)' == 'MSIX'">
+    <AppxManifest Include="$(PrezentAppxManifest)" />
+    <Content Include="..\..\..\assets\brand\generated\windows\*.png" Link="Assets\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="PrezentCheckAppxManifest" BeforeTargets="CoreCompile" Condition="'$(WindowsPackageType)' == 'MSIX'">
+    <Error Condition="'$(PrezentAppxManifest)' == '' Or !Exists('$(PrezentAppxManifest)')"
+           Text="An MSIX build needs -p:PrezentAppxManifest=&lt;stamped Package.appxmanifest&gt;. Use packaging\windows\package_msix.ps1, which creates it." />
+  </Target>
+
+  <Target Name="PrezentCheckNativeLibraries" BeforeTargets="CoreCompile"
+          Condition="'$(PrezentRequireNativeLibraries)' == 'true' And '$(DesignTimeBuild)' != 'true'">
+    <Error Condition="!Exists('$(PrezentNativeBuildDir)core\Release\prezent_core.dll') Or !Exists('$(PrezentNativeBuildDir)engine\Release\prezent_engine.dll')"
+           Text="Prezent native libraries not found under '$(PrezentNativeBuildDir)'. Build them first (from the repository root): cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=&lt;vcpkg&gt;\scripts\buildsystems\vcpkg.cmake, then cmake --build build --config Release. Or pass -p:PrezentNativeBuildDir=&lt;cmake build folder&gt;\." />
+    <Error Condition="!Exists('$(PrezentNativeBuildDir)core\Release\sqlite3.dll')"
+           Text="sqlite3.dll is not next to prezent_core.dll in '$(PrezentNativeBuildDir)core\Release'. Configure CMake with the vcpkg toolchain file (see above) so the vcpkg runtime DLLs (sqlite3, harfbuzz, freetype, ...) are deployed there; without them Prezent cannot load its core." />
+  </Target>
 </Project>

@@ -297,9 +297,15 @@ public struct ProPresenterSettingsView: View {
 
             if store.showHouseOfWorshipIntegrations {
                 settingsCard("Copyright Display (CCLI)", icon: "c.circle.fill") {
+                    Text("Automatic copyright slide overlay rendering is not yet implemented. CCLI song display counts are still logged automatically for export under Integrations.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        .fixedSize(horizontal: false, vertical: true)
+
                     Toggle("Enable Copyright Display on Song Slides", isOn: $store.enableCopyrightDisplay)
                         .toggleStyle(.switch)
                         .font(.system(size: 12))
+                        .disabled(true)
 
                     HStack {
                         Text("CCLI License #")
@@ -319,6 +325,7 @@ public struct ProPresenterSettingsView: View {
                         }
                         .labelsHidden()
                         .frame(width: 120)
+                        .disabled(true)
                     }
                 }
             }
@@ -424,17 +431,30 @@ public struct ProPresenterSettingsView: View {
             }
 
             settingsCard("Transitions (Slide · Black · Clear · Logo)", icon: "wand.and.rays") {
-                transitionRow("Slide Transition", config: $store.slideTransition)
-                transitionRow("Black Transition", config: $store.blackTransition)
-                transitionRow("Clear Transition", config: $store.clearTransition)
-                transitionRow("Logo Transition", config: $store.logoTransition)
+                Text("Slide dissolve duration is configured under General → Slide Transition. Independent Black/Clear/Logo styles are not yet wired to the GPU renderer.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                Toggle("Lock background when possible (transition foreground text only)", isOn: $store.lockBackgroundDuringTransition)
-                    .toggleStyle(.switch)
-                    .font(.system(size: 12))
+                Group {
+                    transitionRow("Slide Transition", config: $store.slideTransition)
+                    transitionRow("Black Transition", config: $store.blackTransition)
+                    transitionRow("Clear Transition", config: $store.clearTransition)
+                    transitionRow("Logo Transition", config: $store.logoTransition)
+
+                    Toggle("Lock background when possible (transition foreground text only)", isOn: $store.lockBackgroundDuringTransition)
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12))
+                }
+                .disabled(true)
+                .opacity(0.6)
             }
 
             settingsCard("Service Intervals (Foldback / Stage Countdowns)", icon: "clock.badge.checkmark") {
+                Text("Automatic scheduled service intervals are not yet implemented; start timers manually from the Timers tab.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
                 ForEach($store.serviceIntervals) { $interval in
                     HStack(spacing: 8) {
                         Text(interval.dayOfWeek)
@@ -455,11 +475,13 @@ public struct ProPresenterSettingsView: View {
                         Spacer()
                     }
                 }
+                .disabled(true)
+                .opacity(0.6)
             }
 
             settingsCard("Keying & Capture", icon: "sparkles.tv") {
                 HStack {
-                    Text("Alpha Key Mode (NDI / SDI / ProRes)")
+                    Text("Alpha Key Mode (NDI)")
                         .font(.system(size: 12))
                     Spacer()
                     Picker("", selection: $store.alphaKeyMode) {
@@ -468,6 +490,8 @@ public struct ProPresenterSettingsView: View {
                     }
                     .labelsHidden()
                     .frame(width: 160)
+                    .disabled(true)
+                    .help("NDI output currently sends premultiplied RGBA frames.")
                 }
 
                 HStack {
@@ -493,16 +517,17 @@ public struct ProPresenterSettingsView: View {
                 ))
                 .toggleStyle(.switch)
                 .font(.system(size: 12))
+                // Turning it off always stays possible; turning it on needs a renderer with camera input.
+                .disabled(!store.canUseLiveCamera && !store.broadcastStatus.liveVideoInputEnabled)
+                .help(store.canUseLiveCamera ? "Show a live camera / capture device on Video Layer 2" : store.unavailableReason("Live camera input"))
 
                 HStack {
                     Text("Blackmagic DeckLink SDK")
                         .font(.system(size: 12))
                     Spacer()
-                    Text(store.broadcastStatus.deckLinkRuntimeAvailable ? "Detected" : "Not Detected")
+                    Text(store.broadcastStatus.deckLinkRuntimeAvailable ? "Detected (SDI Output Not Yet Implemented)" : "Not Detected")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(store.broadcastStatus.deckLinkRuntimeAvailable
-                                         ? BrandTokens.Semantic.tallyPreview.swiftUIColor
-                                         : BrandTokens.Surface.textMuted.swiftUIColor)
+                        .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 }
 
                 HStack {
@@ -522,27 +547,35 @@ public struct ProPresenterSettingsView: View {
             }
 
             settingsCard("Audio Inputs", icon: "mic.fill") {
-                HStack {
-                    Text("Input Activation Mode")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $store.audioInputMode) {
-                        Text("Off").tag("off")
-                        Text("On (Always)").tag("on")
-                        Text("Auto Off (Mute during FG video)").tag("auto_off")
-                        Text("Auto On (Follow Video Input)").tag("auto_on")
+                Text("Live audio input routing and A/V sync delay are not yet implemented.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                Group {
+                    HStack {
+                        Text("Input Activation Mode")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Picker("", selection: $store.audioInputMode) {
+                            Text("Off").tag("off")
+                            Text("On (Always)").tag("on")
+                            Text("Auto Off (Mute during FG video)").tag("auto_off")
+                            Text("Auto On (Follow Video Input)").tag("auto_on")
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
                     }
-                    .labelsHidden()
-                    .frame(width: 240)
-                }
 
-                HStack {
-                    Text("Audio Input Delay (A/V Sync)")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Stepper("\(store.audioInputDelayMs) ms", value: $store.audioInputDelayMs, in: 0...500, step: 10)
-                        .font(.system(size: 11.5, design: .monospaced))
+                    HStack {
+                        Text("Audio Input Delay (A/V Sync)")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Stepper("\(store.audioInputDelayMs) ms", value: $store.audioInputDelayMs, in: 0...500, step: 10)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
                 }
+                .disabled(true)
+                .opacity(0.6)
             }
         }
     }
@@ -551,91 +584,101 @@ public struct ProPresenterSettingsView: View {
     private var audioTab: some View {
         VStack(alignment: .leading, spacing: 14) {
             settingsCard("Audio Engine & Outputs", icon: "speaker.wave.2.fill") {
-                HStack {
-                    Text("Internal Channel Count")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $store.audioChannelCount) {
-                        Text("2 Channels (Stereo)").tag(2)
-                        Text("4 Channels (FOH + Stream)").tag(4)
-                        Text("8 Channels").tag(8)
-                        Text("16 Channels (Full Matrix)").tag(16)
+                Text("Audio tracks play through macOS system stereo output. Multi-bus routing matrix, embedded SDI/NDI audio, and sync delay are not yet implemented.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Group {
+                    HStack {
+                        Text("Internal Channel Count")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Picker("", selection: $store.audioChannelCount) {
+                            Text("2 Channels (Stereo)").tag(2)
+                            Text("4 Channels (FOH + Stream)").tag(4)
+                            Text("8 Channels").tag(8)
+                            Text("16 Channels (Full Matrix)").tag(16)
+                        }
+                        .labelsHidden()
+                        .frame(width: 210)
+                        .onChange(of: store.audioChannelCount) { _, _ in store.autoMapAudioRouting() }
                     }
-                    .labelsHidden()
-                    .frame(width: 210)
-                    .onChange(of: store.audioChannelCount) { _, _ in store.autoMapAudioRouting() }
-                }
 
-                Toggle("Inspector Audio: Listen on Main Output", isOn: $store.audioInspectorListenOnMain)
-                    .toggleStyle(.switch)
-                    .font(.system(size: 12))
-
-                Toggle("Enable Independent SDI & NDI Embedded Audio", isOn: $store.audioSdiNdiEnabled)
-                    .toggleStyle(.switch)
-                    .font(.system(size: 12))
-
-                HStack {
-                    Text("Main Output Sync Delay")
+                    Toggle("Inspector Audio: Listen on Main Output", isOn: $store.audioInspectorListenOnMain)
+                        .toggleStyle(.switch)
                         .font(.system(size: 12))
-                    Spacer()
-                    Stepper("\(store.audioMainOutputDelayMs) ms", value: $store.audioMainOutputDelayMs, in: 0...500, step: 10)
-                        .font(.system(size: 11.5, design: .monospaced))
+
+                    Toggle("Enable Independent SDI & NDI Embedded Audio", isOn: $store.audioSdiNdiEnabled)
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12))
+
+                    HStack {
+                        Text("Main Output Sync Delay")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Stepper("\(store.audioMainOutputDelayMs) ms", value: $store.audioMainOutputDelayMs, in: 0...500, step: 10)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
                 }
+                .disabled(true)
+                .opacity(0.6)
             }
 
             settingsCard("Cross-Point Channel Routing Matrix", icon: "square.grid.3x3.fill") {
-                HStack {
-                    Text("Rows = Internal Prezent Channels · Columns = Hardware Outputs")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                    Spacer()
-                    BoothIconButton(systemImage: "wand.and.stars", label: "Auto", tooltip: "Auto-map 1:1 channels") {
-                        store.autoMapAudioRouting()
-                    }
-                    BoothIconButton(systemImage: "trash", label: "Clear", tooltip: "Clear all routing cross-points") {
-                        store.clearAudioRouting()
-                    }
-                }
-
-                let shownChannels = min(store.audioChannelCount, 8)
-                VStack(spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text("CH")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
-                            .frame(width: 44, alignment: .leading)
-                        ForEach(1...shownChannels, id: \.self) { outCh in
-                            Text("O\(outCh)")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                                .frame(width: 30)
+                Group {
+                    HStack {
+                        Text("Rows = Internal Prezent Channels · Columns = Hardware Outputs")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        Spacer()
+                        BoothIconButton(systemImage: "wand.and.stars", label: "Auto", tooltip: "Auto-map 1:1 channels", disabled: true) {
+                            store.autoMapAudioRouting()
+                        }
+                        BoothIconButton(systemImage: "trash", label: "Clear", tooltip: "Clear all routing cross-points", disabled: true) {
+                            store.clearAudioRouting()
                         }
                     }
 
-                    ForEach(1...shownChannels, id: \.self) { inCh in
+                    // 1...0 traps: a stored channel count of 0 must not take Settings down.
+                    let shownChannels = max(1, min(store.audioChannelCount, 8))
+                    VStack(spacing: 4) {
                         HStack(spacing: 4) {
-                            Text("In \(inCh)")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                            Text("CH")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                                 .frame(width: 44, alignment: .leading)
                             ForEach(1...shownChannels, id: \.self) { outCh in
-                                let key = "\(inCh)_\(outCh)"
-                                let active = store.audioRoutingMatrix[key] ?? false
-                                Button(action: { store.audioRoutingMatrix[key] = !active }) {
+                                Text("O\(outCh)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                                    .frame(width: 30)
+                            }
+                        }
+
+                        ForEach(1...shownChannels, id: \.self) { inCh in
+                            HStack(spacing: 4) {
+                                Text("In \(inCh)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                                    .frame(width: 44, alignment: .leading)
+                                ForEach(1...shownChannels, id: \.self) { outCh in
+                                    let key = "\(inCh)_\(outCh)"
+                                    let active = store.audioRoutingMatrix[key] ?? false
                                     RoundedRectangle(cornerRadius: 4)
-                                        .fill(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                                        .fill(active ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.6) : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                                         .frame(width: 30, height: 22)
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 4)
                                                 .stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1)
                                         )
                                 }
-                                .buttonStyle(.plain)
-                                .help("Route Internal Ch \(inCh) → Output Ch \(outCh)")
                             }
                         }
                     }
                 }
+                .disabled(true)
+                .opacity(0.6)
             }
         }
     }
@@ -643,74 +686,83 @@ public struct ProPresenterSettingsView: View {
     // MARK: - 5. Import (Media Import Presets)
     private var importTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            settingsCard("Scaling Presets", icon: "aspectratio.fill") {
-                HStack {
-                    Text("Background Scaling")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $store.bgScalingMode) {
-                        Text("Scale to Fill").tag("fill")
-                        Text("Scale to Fit").tag("fit")
-                        Text("Stretch to Fill").tag("stretch")
-                        Text("Scale and Blur").tag("blur")
+            Text("Media import scaling and cue behavior presets are not yet wired to the GPU renderer. Background images/videos currently scale to fill and loop automatically.")
+                .font(.system(size: 11))
+                .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Group {
+                settingsCard("Scaling Presets", icon: "aspectratio.fill") {
+                    HStack {
+                        Text("Background Scaling")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Picker("", selection: $store.bgScalingMode) {
+                            Text("Scale to Fill").tag("fill")
+                            Text("Scale to Fit").tag("fit")
+                            Text("Stretch to Fill").tag("stretch")
+                            Text("Scale and Blur").tag("blur")
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
                     }
-                    .labelsHidden()
-                    .frame(width: 170)
+
+                    HStack {
+                        Text("Foreground Scaling")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Picker("", selection: $store.fgScalingMode) {
+                            Text("Scale to Fit").tag("fit")
+                            Text("Scale to Fill").tag("fill")
+                            Text("Stretch to Fill").tag("stretch")
+                            Text("Scale and Blur").tag("blur")
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+                    }
                 }
 
-                HStack {
-                    Text("Foreground Scaling")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $store.fgScalingMode) {
-                        Text("Scale to Fit").tag("fit")
-                        Text("Scale to Fill").tag("fill")
-                        Text("Stretch to Fill").tag("stretch")
-                        Text("Scale and Blur").tag("blur")
+                settingsCard("Default Cue Playback Behavior", icon: "play.rectangle.fill") {
+                    HStack {
+                        Text("Images Import As")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Picker("", selection: $store.defaultImageLayer) {
+                            Text("Background").tag("background")
+                            Text("Foreground").tag("foreground")
+                        }
+                        .labelsHidden()
+                        .frame(width: 160)
                     }
-                    .labelsHidden()
-                    .frame(width: 170)
+
+                    HStack {
+                        Text("Video Playback")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Picker("", selection: $store.defaultVideoPlayback) {
+                            Text("Loop").tag("loop")
+                            Text("Stop at End").tag("stop")
+                        }
+                        .labelsHidden()
+                        .frame(width: 160)
+                    }
+
+                    HStack {
+                        Text("Audio Playback")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Picker("", selection: $store.defaultAudioPlayback) {
+                            Text("Stop").tag("stop")
+                            Text("Loop").tag("loop")
+                            Text("Play Next").tag("next")
+                        }
+                        .labelsHidden()
+                        .frame(width: 160)
+                    }
                 }
             }
-
-            settingsCard("Default Cue Playback Behavior", icon: "play.rectangle.fill") {
-                HStack {
-                    Text("Images Import As")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $store.defaultImageLayer) {
-                        Text("Background").tag("background")
-                        Text("Foreground").tag("foreground")
-                    }
-                    .labelsHidden()
-                    .frame(width: 160)
-                }
-
-                HStack {
-                    Text("Video Playback")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $store.defaultVideoPlayback) {
-                        Text("Loop").tag("loop")
-                        Text("Stop at End").tag("stop")
-                    }
-                    .labelsHidden()
-                    .frame(width: 160)
-                }
-
-                HStack {
-                    Text("Audio Playback")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $store.defaultAudioPlayback) {
-                        Text("Stop").tag("stop")
-                        Text("Loop").tag("loop")
-                        Text("Play Next").tag("next")
-                    }
-                    .labelsHidden()
-                    .frame(width: 160)
-                }
-            }
+            .disabled(true)
+            .opacity(0.6)
         }
     }
 
@@ -919,42 +971,43 @@ public struct ProPresenterSettingsView: View {
                         label: store.stageServerRunning ? "Stop" : "Enable",
                         tooltip: "Start/Stop Embedded LAN HTTP & OpenAPI Server",
                         tint: store.stageServerRunning ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                        isProminent: true
+                        isProminent: true,
+                        disabled: store.stageServerBusy
                     ) {
                         store.toggleStageServer()
                     }
                 }
 
-                if store.stageServerRunning {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Stage Display:  http://localhost:\(store.stageServerPort)/stage")
-                        Text("Web Remote:     http://localhost:\(store.stageServerPort)/remote")
-                        Text("Companion API:  http://localhost:\(store.stageServerPort)/v1/status")
-                    }
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                }
+                // LAN links other devices can actually open (not localhost), with the access code.
+                RemoteAccessLinksView(store: store)
 
-                HStack {
-                    Text("Remote Control Password")
-                        .font(.system(size: 12))
-                        .frame(width: 170, alignment: .leading)
-                    SecureField("Optional LAN password", text: $store.networkPassword)
-                        .textFieldStyle(.roundedBorder)
-                }
+                // There is no separate password: the access code in the remote link is the protection.
+                Text(store.stageServerRunning
+                     ? "Remote control is protected by the access code in the phone-remote link above. To lock out a device, use “Generate new code”."
+                     : "Remote control is protected by an access code that is part of the phone-remote link. Enable the server to see the link and the code.")
+                    .font(.system(size: 11))
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             settingsCard("Network Link (Multi-Machine Sync)", icon: "point.3.connected.trianglepath.dotted") {
-                Toggle("Enable Network Link Group", isOn: $store.networkLinkEnabled)
-                    .toggleStyle(.switch)
-                    .font(.system(size: 12))
-                HStack {
-                    Text("Group Name")
+                Text("Multi-machine Network Link sync is not yet implemented.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                Group {
+                    Toggle("Enable Network Link Group", isOn: $store.networkLinkEnabled)
+                        .toggleStyle(.switch)
                         .font(.system(size: 12))
-                        .frame(width: 110, alignment: .leading)
-                    TextField("Sanctuary Main", text: $store.networkLinkGroup)
-                        .textFieldStyle(.roundedBorder)
+                    HStack {
+                        Text("Group Name")
+                            .font(.system(size: 12))
+                            .frame(width: 110, alignment: .leading)
+                        TextField("Sanctuary Main", text: $store.networkLinkGroup)
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
+                .disabled(true)
+                .opacity(0.6)
             }
         }
     }
@@ -1123,96 +1176,74 @@ public struct ProPresenterSettingsView: View {
 
             // 2. Blackmagic Design DeckLink / UltraStudio SDI (Key & Fill / Internal Keyer) & ATEM Switcher
             settingsCard("Blackmagic Design — DeckLink / UltraStudio SDI & ATEM", icon: "tv.and.mediabox") {
-                HStack(spacing: 10) {
-                    Toggle("Enable Blackmagic SDI Output", isOn: Binding(
-                        get: { store.deckLinkConfig.enabled },
-                        set: { val in var c = store.deckLinkConfig; c.enabled = val; store.updateDeckLinkConfig(c) }
-                    ))
-                    .toggleStyle(.switch)
-                    .font(.system(size: 12, weight: .semibold))
+                Text("Hardware DeckLink SDI frame output and ATEM switcher session handshake are not yet implemented. Use NDI Output or MIDI for live broadcast integration.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                    Spacer()
+                Group {
+                    HStack(spacing: 10) {
+                        Toggle("Enable Blackmagic SDI Output", isOn: Binding(
+                            get: { store.deckLinkConfig.enabled },
+                            set: { val in var c = store.deckLinkConfig; c.enabled = val; store.updateDeckLinkConfig(c) }
+                        ))
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12, weight: .semibold))
 
-                    protocolBadge(
-                        "Desktop Video",
-                        status: store.deckLinkConfig.runtimeAvailable
-                            ? "\(store.deckLinkDevices.count) Card(s) Ready"
-                            : "Install Blackmagic Driver",
-                        ready: store.deckLinkConfig.runtimeAvailable
-                    )
-                    BoothIconButton(systemImage: "arrow.clockwise", tooltip: "Re-scan DeckLink / UltraStudio Hardware") {
-                        store.refreshBlackmagic()
+                        Spacer()
+
+                        protocolBadge(
+                            "Desktop Video",
+                            status: store.deckLinkConfig.runtimeAvailable
+                                ? "\(store.deckLinkDevices.count) Card(s) Detected"
+                                : "Not Yet Implemented",
+                            ready: false
+                        )
                     }
-                }
 
-                HStack(spacing: 10) {
-                    Text("SDI Video Mode").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { store.deckLinkConfig.videoMode },
-                        set: { val in var c = store.deckLinkConfig; c.videoMode = val; store.updateDeckLinkConfig(c) }
-                    )) {
-                        ForEach(["1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p29.97", "2160p30", "2160p59.94", "2160p60"], id: \.self) { m in
-                            Text(m).tag(m)
+                    HStack(spacing: 10) {
+                        Text("SDI Video Mode").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
+                        Picker("", selection: Binding(
+                            get: { store.deckLinkConfig.videoMode },
+                            set: { val in var c = store.deckLinkConfig; c.videoMode = val; store.updateDeckLinkConfig(c) }
+                        )) {
+                            ForEach(["1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p29.97", "2160p30", "2160p59.94", "2160p60"], id: \.self) { m in
+                                Text(m).tag(m)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(width: 130)
+
+                        Spacer()
+
+                        Text("Color").font(.system(size: 11.5))
+                        Picker("", selection: Binding(
+                            get: { store.deckLinkConfig.pixelFormat },
+                            set: { val in var c = store.deckLinkConfig; c.pixelFormat = val; store.updateDeckLinkConfig(c) }
+                        )) {
+                            Text("8-bit BGRA (Alpha)").tag(0)
+                            Text("10-bit YUV (v210)").tag(1)
+                            Text("10-bit RGB (r210)").tag(2)
+                        }
+                        .labelsHidden()
+                        .frame(width: 155)
                     }
-                    .labelsHidden()
-                    .frame(width: 130)
 
-                    Spacer()
-
-                    Text("Color").font(.system(size: 11.5))
-                    Picker("", selection: Binding(
-                        get: { store.deckLinkConfig.pixelFormat },
-                        set: { val in var c = store.deckLinkConfig; c.pixelFormat = val; store.updateDeckLinkConfig(c) }
-                    )) {
-                        Text("8-bit BGRA (Alpha)").tag(0)
-                        Text("10-bit YUV (v210)").tag(1)
-                        Text("10-bit RGB (r210)").tag(2)
+                    HStack(spacing: 10) {
+                        Text("Alpha Keying").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
+                        Picker("", selection: Binding(
+                            get: { store.deckLinkConfig.keyingMode },
+                            set: { val in var c = store.deckLinkConfig; c.keyingMode = val; store.updateDeckLinkConfig(c) }
+                        )) {
+                            Text("Standard Single-Link SDI Program").tag(0)
+                            Text("External Key + Fill (Dual-Link SDI for ATEM)").tag(1)
+                            Text("Internal Hardware Keyer (DSK over SDI In)").tag(2)
+                        }
+                        .labelsHidden()
                     }
-                    .labelsHidden()
-                    .frame(width: 155)
-                }
 
-                HStack(spacing: 10) {
-                    Text("Alpha Keying").font(.system(size: 11.5)).frame(width: 110, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { store.deckLinkConfig.keyingMode },
-                        set: { val in var c = store.deckLinkConfig; c.keyingMode = val; store.updateDeckLinkConfig(c) }
-                    )) {
-                        Text("Standard Single-Link SDI Program").tag(0)
-                        Text("External Key + Fill (Dual-Link SDI for ATEM)").tag(1)
-                        Text("Internal Hardware Keyer (DSK over SDI In)").tag(2)
-                    }
-                    .labelsHidden()
-                }
+                    Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
-                HStack(spacing: 14) {
-                    Toggle("Premultiplied Alpha", isOn: Binding(
-                        get: { store.deckLinkConfig.premultipliedAlpha },
-                        set: { val in var c = store.deckLinkConfig; c.premultipliedAlpha = val; store.updateDeckLinkConfig(c) }
-                    ))
-                    .toggleStyle(.switch)
-                    .font(.system(size: 11.5))
-
-                    Toggle("Genlock / Reference Sync", isOn: Binding(
-                        get: { store.deckLinkConfig.referenceSyncEnabled },
-                        set: { val in var c = store.deckLinkConfig; c.referenceSyncEnabled = val; store.updateDeckLinkConfig(c) }
-                    ))
-                    .toggleStyle(.switch)
-                    .font(.system(size: 11.5))
-
-                    Spacer()
-                    if store.deckLinkConfig.framesSubmitted > 0 {
-                        Text("SDI Frames: \(store.deckLinkConfig.framesSubmitted)")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(BrandTokens.Semantic.tallyPreview.swiftUIColor)
-                    }
-                }
-
-                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
-
-                // Blackmagic ATEM Switcher Direct Control
-                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Text("ATEM Switcher IP")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -1225,27 +1256,13 @@ public struct ProPresenterSettingsView: View {
                         .frame(width: 145)
 
                         Spacer()
-                        BoothIconButton(systemImage: "scissors", label: "Cut", tooltip: "Send ATEM M/E 1 Cut") {
-                            store.sendAtemCommand("cut", param: 0)
-                        }
-                        BoothIconButton(systemImage: "arrow.left.arrow.right", label: "Auto", tooltip: "Send ATEM M/E 1 Auto Transition") {
-                            store.sendAtemCommand("auto", param: 0)
-                        }
-                        BoothIconButton(
-                            systemImage: "rectangle.stack.fill",
-                            label: "DSK 1",
-                            tooltip: "Toggle ATEM Downstream Keyer 1 (Key+Fill Lower-Thirds)",
-                            tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                            isActive: store.atemConfig.dsk1OnAir
-                        ) {
-                            store.sendAtemCommand("dsk1", param: store.atemConfig.dsk1OnAir ? 0 : 1)
-                        }
+                        BoothIconButton(systemImage: "scissors", label: "Cut", tooltip: "ATEM control is not yet implemented", disabled: true) {}
+                        BoothIconButton(systemImage: "arrow.left.arrow.right", label: "Auto", tooltip: "ATEM control is not yet implemented", disabled: true) {}
+                        BoothIconButton(systemImage: "rectangle.stack.fill", label: "DSK 1", tooltip: "ATEM control is not yet implemented", disabled: true) {}
                     }
-
-                    Text("ATEM Status: \(store.atemConfig.lastStatus) · Commands Sent: \(store.atemConfig.commandsSent)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                 }
+                .disabled(true)
+                .opacity(0.6)
             }
 
             settingsCard("OSC (Open Sound Control)", icon: "waveform.path.ecg") {
@@ -1281,7 +1298,7 @@ public struct ProPresenterSettingsView: View {
                 HStack(spacing: 12) {
                     protocolBadge("Stream Deck / Companion", status: store.stageServerRunning ? "Active /v1/*" : "Enable LAN", ready: store.stageServerRunning)
                     protocolBadge("CoreMIDI / RTP-MIDI", status: store.midiConfig.osBackendActive ? "Active" : "Standby", ready: store.midiConfig.osBackendActive)
-                    protocolBadge("Blackmagic DeckLink", status: store.deckLinkConfig.runtimeAvailable ? "Detected" : "Driver Ready", ready: store.deckLinkConfig.runtimeAvailable)
+                    protocolBadge("Blackmagic DeckLink", status: "Not Yet Implemented", ready: false)
                 }
             }
         }
@@ -1353,6 +1370,34 @@ public struct ProPresenterSettingsView: View {
                             store.loadPlugin(path: url.path)
                         }
                     }
+                }
+                ForEach(store.loadedPlugins) { plugin in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(plugin.disabled ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                            .frame(width: 7, height: 7)
+                        Text(plugin.name.isEmpty ? plugin.id : plugin.name)
+                            .font(.system(size: 12, weight: .semibold))
+                        if !plugin.version.isEmpty {
+                            Text(plugin.version)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        }
+                        Spacer()
+                        // A plugin the core switched off stays listed; say so instead of showing it as healthy.
+                        if plugin.disabled {
+                            Text("Disabled after an error · \(plugin.failures) failure\(plugin.failures == 1 ? "" : "s")")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(BrandTokens.Semantic.tallyLive.swiftUIColor)
+                        } else if plugin.failures > 0 {
+                            Text("\(plugin.failures) failure\(plugin.failures == 1 ? "" : "s")")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        }
+                    }
+                    .help(plugin.disabled
+                          ? "This plugin raised an error and no longer receives events. Reload it (or restart Prezent) after fixing it."
+                          : "\(plugin.eventsReceived) events received")
                 }
             }
         }
@@ -1441,7 +1486,7 @@ public struct ProPresenterSettingsView: View {
 
             settingsCard("Keyboard Shortcuts & Build Info", icon: "keyboard") {
                 HStack {
-                    Text("Prezent v1.3 · Core ABI v9 · Zero Telemetry")
+                    Text("Prezent v1.3 · Core ABI v11 · Zero Telemetry")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     Spacer()

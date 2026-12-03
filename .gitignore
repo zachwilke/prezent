@@ -39,6 +39,10 @@ obj/
 *.db-shm
 *.sqlite-wal
 *.sqlite-shm
+# Single-instance lock sidecars ("<library>.lock"), never deleted by the engine
+*.sqlite3.lock
+*.sqlite.lock
+*.db.lock
 
 # Editor & IDE
 .vscode/

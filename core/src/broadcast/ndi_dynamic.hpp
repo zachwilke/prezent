@@ -25,6 +25,8 @@ public:
     NdiDynamicBridge(const NdiDynamicBridge&) = delete;
     NdiDynamicBridge& operator=(const NdiDynamicBridge&) = delete;
 
+    // Not thread-safe: the owner (ShowEngine) serialises every call under ndi_mu_, a mutex of
+    // its own, because a send or a library load may block and must not hold the engine lock.
     bool probe(bool force = false);
     bool start_sender(const std::string& source_name);
     void stop_sender();
@@ -36,8 +38,10 @@ public:
     const std::string& source_name() const { return source_name_; }
 
 private:
+    struct Api; // NDIlib_* entry points resolved by name (ndi_dynamic.cpp)
+
     void* dll_handle_ = nullptr;
-    const void* ndi_vtable_ = nullptr;
+    Api* api_ = nullptr; // owned; set only when every entry point resolved and NDIlib_initialize() succeeded
     void* sender_ = nullptr;
     bool loaded_ = false;
     bool probed_ = false;

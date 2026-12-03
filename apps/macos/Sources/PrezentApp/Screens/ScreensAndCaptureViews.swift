@@ -92,7 +92,11 @@ public struct ConfigureScreensView: View {
                             }
                             .pickerStyle(.segmented)
                             .frame(width: 390)
+                            .disabled(true)
+                            .help("Multi-output screen topologies (Mirror, Grouped, Virtual) are not yet implemented; output runs on the single selected display below.")
                         }
+
+                        audienceDisplayCard
 
                         // Hardware / Virtual Output Card
                         VStack(alignment: .leading, spacing: 10) {
@@ -110,7 +114,7 @@ public struct ConfigureScreensView: View {
                             }
 
                             HStack {
-                                Text("Alpha Keying (NDI / SDI / Syphon)")
+                                Text("Alpha Keying (NDI)")
                                     .font(.system(size: 12))
                                 Spacer()
                                 Picker("", selection: $store.alphaKeyMode) {
@@ -119,6 +123,8 @@ public struct ConfigureScreensView: View {
                                 }
                                 .labelsHidden()
                                 .frame(width: 150)
+                                .disabled(true)
+                                .help("NDI output currently sends premultiplied RGBA frames.")
                             }
 
                             HStack {
@@ -139,9 +145,9 @@ public struct ConfigureScreensView: View {
                                 Text("Blackmagic DeckLink SDI Key+Fill")
                                     .font(.system(size: 12))
                                 Spacer()
-                                Text(store.broadcastStatus.deckLinkRuntimeAvailable ? "Ready" : "Not Connected")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(store.broadcastStatus.deckLinkRuntimeAvailable ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
+                                Text(store.broadcastStatus.deckLinkRuntimeAvailable ? "Driver Detected (SDI Output Not Yet Implemented)" : "Not Yet Implemented")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                             }
                         }
                         .padding(12)
@@ -203,6 +209,65 @@ public struct ConfigureScreensView: View {
         }
     }
 
+    /// Which physical display the audience output opens on. The operator picks it here instead of
+    /// the renderer guessing "the second screen".
+    private var audienceDisplayCard: some View {
+        let displays = store.attachedDisplays()
+        let status = store.audienceOutputStatus
+        let statusText: String
+        let statusColor: Color
+        if !status.isOpen {
+            statusText = "Off"
+            statusColor = BrandTokens.Surface.textMuted.swiftUIColor
+        } else if !status.displayConnected {
+            statusText = "Display disconnected"
+            statusColor = BrandTokens.Semantic.tallyLive.swiftUIColor
+        } else {
+            statusText = status.displayName.isEmpty ? "Live" : "Live on \(status.displayName)"
+            statusColor = BrandTokens.Semantic.tallyPreview.swiftUIColor
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("AUDIENCE OUTPUT DISPLAY", systemImage: "tv")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+
+            HStack {
+                Text("Show audience output on")
+                    .font(.system(size: 12))
+                Spacer()
+                Picker("", selection: $store.audienceDisplayID) {
+                    Text("Automatic (first external display)").tag(UInt32(0))
+                    ForEach(displays) { display in
+                        Text(display.isPrimary ? "\(display.name) — this Mac’s main display" : display.name)
+                            .tag(display.id)
+                    }
+                    if store.audienceDisplayID != 0, !displays.contains(where: { $0.id == store.audienceDisplayID }) {
+                        Text("Previously chosen display (not connected)").tag(store.audienceDisplayID)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 320)
+            }
+
+            HStack {
+                Text("Audience output")
+                    .font(.system(size: 12))
+                Spacer()
+                Text(statusText)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(statusColor)
+            }
+
+            Text("\(displays.count) display\(displays.count == 1 ? "" : "s") connected. A change applies the next time the audience output is turned on (⌘1).")
+                .font(.system(size: 10.5))
+                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
+        .cornerRadius(8)
+    }
+
     private func screenListRow(_ screen: ScreenModel) -> some View {
         let active = selectedScreenId == screen.id
         return Button(action: {
@@ -254,12 +319,14 @@ public struct EditLooksView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 PrezentPrismMark(size: 24)
-                Text("Edit Looks")
+                Text("Audience Looks")
                     .font(.system(size: 15, weight: .bold))
                 Spacer()
                 Toggle("Identify Screens", isOn: $identifyScreens)
                     .toggleStyle(.switch)
                     .font(.system(size: 11.5))
+                    .disabled(true)
+                    .help("On-screen display identification overlay is not yet implemented.")
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
@@ -301,10 +368,11 @@ public struct EditLooksView: View {
                     Spacer()
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Look Transition: \(String(format: "%.1fs", store.lookTransitionSeconds))")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        Text("Look Transition (Uses Global Slide Transition)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         Slider(value: $store.lookTransitionSeconds, in: 0...2.0, step: 0.1)
+                            .disabled(true)
                     }
                 }
                 .padding(12)
@@ -313,8 +381,13 @@ public struct EditLooksView: View {
 
                 Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
 
-                // Right 8-Layer × Audience Screen Matrix
+                // Right 8-Layer × Audience Screen Matrix (Read-only preset preview)
                 VStack(alignment: .leading, spacing: 10) {
+                    Text("Preset routing preview — switch active Looks on the left. Custom per-screen Look matrix editing is not yet persisted to the engine.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        .fixedSize(horizontal: false, vertical: true)
+
                     HStack(spacing: 8) {
                         Text("OUTPUT LAYER")
                             .font(.system(size: 10, weight: .bold))
@@ -346,17 +419,12 @@ public struct EditLooksView: View {
 
                             ForEach(audienceScreens) { screen in
                                 let on = store.lookLayerEnabled(lookId: activeLook, screenId: screen.id, flag: layer.flag)
-                                Button(action: {
-                                    store.toggleLookLayer(lookId: activeLook, screenId: screen.id, flag: layer.flag)
-                                }) {
-                                    Image(systemName: on ? "checkmark.square.fill" : "square")
-                                        .font(.system(size: 15))
-                                        .foregroundColor(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor : BrandTokens.Surface.textMuted.swiftUIColor)
-                                        .frame(maxWidth: .infinity, minHeight: 28)
-                                        .background(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.1) : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
-                                        .cornerRadius(5)
-                                }
-                                .buttonStyle(.plain)
+                                Image(systemName: on ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.65) : BrandTokens.Surface.textMuted.swiftUIColor.opacity(0.5))
+                                    .frame(maxWidth: .infinity, minHeight: 28)
+                                    .background(on ? BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(0.06) : BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                                    .cornerRadius(5)
                             }
                         }
                     }
@@ -364,7 +432,7 @@ public struct EditLooksView: View {
                     Spacer()
 
                     HStack {
-                        Text("Layers stack top-to-bottom (Mask → Video Input). Click any cell to route per screen.")
+                        Text("Selecting a Look on the left or clicking Make Live activates that Look immediately on all outputs.")
                             .font(.system(size: 10.5))
                             .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                         Spacer()
@@ -390,6 +458,16 @@ public struct CaptureSettingsView: View {
 
     private var isLiveCaptureActive: Bool {
         store.productionStatus.isRecording || store.productionStatus.isStreamingRtmp
+    }
+
+    /// Why "Start" is disabled (the renderer does not implement the chosen destination); nil when
+    /// it can be pressed. Stopping a running capture is never blocked.
+    private var captureStartBlockedReason: String? {
+        guard !isLiveCaptureActive else { return nil }
+        if store.captureDestination == "rtmp" {
+            return store.canStreamRtmp ? nil : store.unavailableReason("RTMP streaming")
+        }
+        return store.canRecordProgram ? nil : store.unavailableReason("Program recording")
     }
 
     public var body: some View {
@@ -420,6 +498,8 @@ public struct CaptureSettingsView: View {
                         ForEach(store.screens) { s in Text(s.name).tag(s.id) }
                     }
                     .labelsHidden()
+                    .disabled(true)
+                    .help("Disk capture always records the active Program output.")
                 }
 
                 formRow("Destination") {
@@ -428,6 +508,15 @@ public struct CaptureSettingsView: View {
                         Text("RTMP / RTMPS Stream").tag("rtmp")
                     }
                     .pickerStyle(.segmented)
+                    // Offering a stream the renderer cannot send would silently do nothing.
+                    .disabled(!store.canStreamRtmp && store.captureDestination == "disk")
+                    .help(store.canStreamRtmp ? "Record to a file or stream to an RTMP server" : store.unavailableReason("RTMP streaming"))
+                }
+                if !store.canStreamRtmp {
+                    Text(store.unavailableReason("RTMP streaming") + " Capture records video-only MP4 to ~/Movies/Prezent.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if store.captureDestination == "rtmp" {
@@ -450,28 +539,15 @@ public struct CaptureSettingsView: View {
                     Picker("", selection: $store.captureCodec) {
                         Text("H.264 (Standard MP4)").tag("h264")
                         Text("H.265 / HEVC (Hardware)").tag("hevc")
-                        Text("Apple ProRes 4444 (Alpha)").tag("prores")
-                        Text("HAP Alpha (GPU)").tag("hap_alpha")
                     }
                     .labelsHidden()
                 }
 
                 HStack(spacing: 12) {
                     formRow("Resolution") {
-                        Picker("", selection: $store.captureResolution) {
-                            Text("1920×1080 (1080p)").tag("1920x1080")
-                            Text("1280×720 (720p)").tag("1280x720")
-                            Text("3840×2160 (4K)").tag("3840x2160")
-                        }
-                        .labelsHidden()
-                    }
-                    formRow("Frame Rate") {
-                        Picker("", selection: $store.captureFrameRate) {
-                            Text("30 fps").tag(30)
-                            Text("60 fps").tag(60)
-                        }
-                        .labelsHidden()
-                        .frame(width: 90)
+                        Text("Matches Program Output (up to 1080p)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     }
                 }
 
@@ -490,16 +566,17 @@ public struct CaptureSettingsView: View {
                 Spacer()
 
                 HStack {
-                    Text("Hardware encoder: \(store.activeGpu?.vendor ?? "System") · Audio: 128 kbps · Keyframe: 2s")
+                    Text("Hardware encoder: \(store.activeGpu?.vendor ?? "System") · Video-only MP4 (no audio track yet)")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                     Spacer()
                     BoothIconButton(
                         systemImage: isLiveCaptureActive ? "stop.circle.fill" : "record.circle.fill",
                         label: isLiveCaptureActive ? "Stop Capture" : (store.captureDestination == "rtmp" ? "Start Stream" : "Start Capture"),
-                        tooltip: "Start or Stop Live Capture / RTMP Stream",
+                        tooltip: captureStartBlockedReason ?? "Start or Stop Live Capture / RTMP Stream",
                         tint: isLiveCaptureActive ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                        isProminent: true
+                        isProminent: true,
+                        disabled: captureStartBlockedReason != nil
                     ) {
                         store.toggleCaptureFromSettings()
                     }
@@ -573,9 +650,9 @@ public struct TestPatternsView: View {
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .cornerRadius(8)
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
-                    Text("\(store.activeTestPattern) · 1920×1080 Calibration Preview")
+                    Text("\(store.activeTestPattern) · In-App Reference Preview Only (does not output to Audience screens yet)")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                        .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -635,15 +712,9 @@ public struct QuickSearchPaletteView: View {
     @ObservedObject var store: EngineStore
     @Environment(\.dismiss) private var dismiss
     @State private var query: String = ""
-
-    private var matchingLibrary: [LibraryItemModel] {
-        guard !query.isEmpty else { return Array(store.libraryItems.prefix(12)) }
-        return store.libraryItems.filter {
-            $0.title.localizedCaseInsensitiveContains(query) ||
-            $0.author.localizedCaseInsensitiveContains(query) ||
-            $0.ccliNumber.localizedCaseInsensitiveContains(query)
-        }
-    }
+    // Results come from the core's full-library search: filtering store.libraryItems only ever
+    // saw the rows currently listed in the Songs panel, so most of a large library was unfindable.
+    @State private var matchingLibrary: [LibraryItemModel] = []
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -677,7 +748,7 @@ public struct QuickSearchPaletteView: View {
                     Spacer()
                     BoothIconButton(systemImage: "pencil", tooltip: "Edit in Reflow / Lyric Editor") {
                         dismiss()
-                        store.openExistingSongInLyricEditor(itemId: item.id)
+                        store.openExistingSongInLyricEditor(itemId: item.id, item: item)
                     }
                     BoothIconButton(systemImage: "plus.circle.fill", tooltip: "Add to \(store.workspaceMode.scheduleLabel)", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
                         store.addLibraryItemToSchedule(item.id)
@@ -692,5 +763,23 @@ public struct QuickSearchPaletteView: View {
         }
         .prezentAppearance(store: store)
         .frame(width: 620, height: 420)
+        .task(id: query) {
+            // Restarted (previous one cancelled) on every keystroke: one query per typing pause.
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+            }
+            var results = store.searchLibraryItems(text, limit: text.isEmpty ? 12 : 100)
+            if !text.isEmpty {
+                // The core's text index does not cover CCLI numbers; keep the old CCLI # match
+                // for the listed rows so typing a song number still finds it.
+                let known = Set(results.map(\.id))
+                results += store.libraryItems.filter {
+                    !known.contains($0.id) && $0.ccliNumber.localizedCaseInsensitiveContains(text)
+                }
+            }
+            matchingLibrary = results
+        }
     }
 }

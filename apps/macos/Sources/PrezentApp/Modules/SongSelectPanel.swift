@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import SwiftUI
 import WebKit
 
@@ -84,7 +83,6 @@ public struct SongSelectPanel: View {
     @State private var ccliManualInput: String = ""
     @State private var hymnalFilter: String = ""
     @State private var smartPasteText: String = ""
-    private let clipboardTimer = Timer.publish(every: 0.8, on: .main, in: .common).autoconnect()
 
     public init(store: EngineStore, initialTab: String = "SongSelect") {
         self.store = store
@@ -190,8 +188,13 @@ public struct SongSelectPanel: View {
         }
         .frame(minWidth: 940, minHeight: 660)
         .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
-        .onReceive(clipboardTimer) { _ in
-            store.pollClipboardForSongSelect()
+        .task {
+            // One poll loop per appearance of the panel. The old `Timer.publish` stored property
+            // was re-created (and re-subscribed) every time the view struct was rebuilt.
+            while !Task.isCancelled {
+                store.pollClipboardForSongSelect()
+                try? await Task.sleep(nanoseconds: 800_000_000)
+            }
         }
     }
 

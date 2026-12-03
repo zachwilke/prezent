@@ -8,6 +8,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="48" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -31,11 +32,8 @@
             </MenuBarItem>
 
             <MenuBarItem Title="Edit">
-                <MenuFlyoutItem Text="Settings…" Click="OnOpenSettings">
-                    <MenuFlyoutItem.KeyboardAccelerators>
-                        <KeyboardAccelerator Modifiers="Control" Key="OemComma" />
-                    </MenuFlyoutItem.KeyboardAccelerators>
-                </MenuFlyoutItem>
+                <!-- Ctrl+, is added in code-behind: the VirtualKey enum has no name for the comma key. -->
+                <MenuFlyoutItem x:Name="SettingsMenuItem" Text="Settings…" Click="OnOpenSettings" />
                 <MenuFlyoutItem Text="Key Mappings…" Click="OnOpenKeyMappings" />
             </MenuBarItem>
 
@@ -235,10 +233,19 @@
         </Grid>
 
         <!-- Hot-Swappable Workspace Shell Host (re-parents without touching live D3D11 Win32 outputs) -->
-        <ContentPresenter x:Name="WorkspaceShellHost" Grid.Row="2" />
+        <!-- Operator status. The warning stays for as long as its cause does (library not saving, projector
+             unplugged, GPU reset); the notice is a one-off message the operator can dismiss. -->
+        <StackPanel Grid.Row="2">
+            <InfoBar x:Name="StatusWarningBar" Severity="Warning" IsClosable="False" IsOpen="False" />
+            <InfoBar x:Name="NoticeBar" Severity="Informational" IsClosable="True" IsOpen="False" />
+            <!-- Shown while a large import or export runs in the background (EngineViewModel.IsBusy). -->
+            <ProgressBar x:Name="BusyBar" IsIndeterminate="True" Visibility="Collapsed" />
+        </StackPanel>
+
+        <ContentPresenter x:Name="WorkspaceShellHost" Grid.Row="3" />
 
         <!-- Non-interactive Low Light Crowd Dimming Overlay (Operator Console Only — never dims Live D3D11 outputs) -->
-        <Grid x:Name="LowLightScrim" Grid.RowSpan="3" IsHitTestVisible="False" Visibility="Collapsed">
+        <Grid x:Name="LowLightScrim" Grid.RowSpan="4" IsHitTestVisible="False" Visibility="Collapsed">
             <Rectangle x:Name="LowLightWarmTint" Fill="#246B2403" Visibility="Visible" />
             <Rectangle x:Name="LowLightDimLayer" Fill="#FF000000" Opacity="0.45" />
         </Grid>

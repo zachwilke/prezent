@@ -1,14 +1,21 @@
 #include "importers/formats/ecosystem_importers.hpp"
 #include "bundle/mini_zip.hpp"
+#include "importers/common/path_utf8.hpp"
+#include "importers/common/untrusted_sqlite.hpp"
+#include "importers/common/utf8_sanitize.hpp"
+#include "importers/propresenter/propresenter_importer.hpp"
 
 #include <sqlite3.h>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace prezent::importers {
 
@@ -48,18 +55,20 @@ std::string strip_xml_tags(std::string_view xml, bool br_to_newline = true) {
     std::string out;
     out.reserve(xml.size());
     bool in_tag = false;
+    bool cdata_end_missing = false;  // once no "]]>" follows, never search again (keeps this linear)
     std::string tag_buf;
     for (size_t i = 0; i < xml.size(); ++i) {
         const char c = xml[i];
         if (c == '<') {
             // Handle <![CDATA[...]]>
-            if (xml.substr(i, 9) == "<![CDATA[") {
+            if (!cdata_end_missing && xml.substr(i, 9) == "<![CDATA[") {
                 const size_t end = xml.find("]]>", i + 9);
                 if (end != std::string_view::npos) {
                     out.append(xml.substr(i + 9, end - (i + 9)));
                     i = end + 2;
                     continue;
                 }
+                cdata_end_missing = true;
             }
             in_tag = true;
             tag_buf.clear();
@@ -157,16 +166,29 @@ std::string extract_json_field(std::string_view json, std::string_view key) {
     const std::string needle = "\"" + std::string(key) + "\"";
     size_t pos = json.find(needle);
     while (pos != std::string_view::npos) {
-        size_t colon = json.find(':', pos + needle.size());
-        if (colon == std::string_view::npos) return {};
-        size_t v = colon + 1;
+        // The ':' must follow the key directly; hunting for one anywhere later in the document
+        // made every non-key occurrence rescan to the end.
+        size_t v = pos + needle.size();
         while (v < json.size() && std::isspace(static_cast<unsigned char>(json[v]))) ++v;
-        if (v < json.size() && json[v] == '"') {
-            return extract_json_string_after(json, v);
+        if (v < json.size() && json[v] == ':') {
+            ++v;
+            while (v < json.size() && std::isspace(static_cast<unsigned char>(json[v]))) ++v;
+            if (v < json.size() && json[v] == '"') {
+                return extract_json_string_after(json, v);
+            }
         }
         pos = json.find(needle, pos + needle.size());
     }
     return {};
+}
+
+// Importer output boundary: everything handed on must be valid UTF-8 (see utf8_sanitize.hpp).
+void sanitize_item_utf8(ParsedEcosystemItem& item) {
+    sanitize_utf8(item.title);
+    sanitize_utf8(item.author);
+    sanitize_utf8(item.copyright);
+    sanitize_utf8(item.ccli_number);
+    sanitize_slides_utf8(item.slides);
 }
 
 } // namespace
@@ -226,6 +248,7 @@ std::optional<ParsedEcosystemItem> parse_openlyrics_xml(std::string_view xml, st
     }
 
     if (item.slides.empty()) return std::nullopt;
+    sanitize_item_utf8(item);
     return item;
 }
 
@@ -303,6 +326,7 @@ std::optional<ParsedEcosystemItem> parse_chordpro(std::string_view text, std::st
 
     if (item.title.empty()) item.title = "Imported ChordPro Song";
     if (item.slides.empty()) return std::nullopt;
+    sanitize_item_utf8(item);
     return item;
 }
 
@@ -343,12 +367,17 @@ std::optional<ParsedEcosystemItem> parse_songselect(std::string_view text, std::
                 size_t p = 0;
                 while (p < val.size()) {
                     const size_t next = val.find("/t", p);
-                    std::string chunk(next == std::string::npos ? std::string_view(val).substr(p) : std::string_view(val).substr(p, next - p));
-                    // Replace /n with real newline
-                    size_t nl = 0;
-                    while ((nl = chunk.find("/n", nl)) != std::string::npos) {
-                        chunk.replace(nl, 2, "\n");
-                        nl += 1;
+                    const std::string_view raw_chunk = next == std::string::npos ? std::string_view(val).substr(p) : std::string_view(val).substr(p, next - p);
+                    // Replace /n with real newline (single pass: an in-place replace per "/n" is quadratic)
+                    std::string chunk;
+                    chunk.reserve(raw_chunk.size());
+                    for (size_t k = 0; k < raw_chunk.size(); ++k) {
+                        if (raw_chunk[k] == '/' && k + 1 < raw_chunk.size() && raw_chunk[k + 1] == 'n') {
+                            chunk.push_back('\n');
+                            ++k;
+                        } else {
+                            chunk.push_back(raw_chunk[k]);
+                        }
                     }
                     chunk = trim(chunk);
                     if (!chunk.empty()) words.push_back(chunk);
@@ -365,6 +394,7 @@ std::optional<ParsedEcosystemItem> parse_songselect(std::string_view text, std::
             item.slides.push_back(std::move(sl));
         }
         if (item.title.empty()) item.title = "Imported SongSelect Song";
+        sanitize_item_utf8(item);
         return item.slides.empty() ? std::nullopt : std::optional<ParsedEcosystemItem>(std::move(item));
     }
 
@@ -424,6 +454,7 @@ std::optional<ParsedEcosystemItem> parse_songselect(std::string_view text, std::
     flush();
 
     if (item.title.empty()) item.title = "Imported SongSelect Song";
+    sanitize_item_utf8(item);
     return item.slides.empty() ? std::nullopt : std::optional<ParsedEcosystemItem>(std::move(item));
 }
 
@@ -447,8 +478,18 @@ std::optional<ParsedEcosystemItem> parse_freeshow_json(std::string_view json, st
     size_t pos = slides_pos;
     int slide_idx = 1;
     while ((pos = json.find("\"group\"", pos)) != std::string_view::npos) {
+        // As in extract_json_field: the ':' must follow the key directly (a far-away one made a run
+        // of bare "group" tokens quadratic).
+        size_t group_colon = pos + 7;
+        while (group_colon < json.size() && std::isspace(static_cast<unsigned char>(json[group_colon]))) ++group_colon;
+        if (group_colon >= json.size() || json[group_colon] != ':') {
+            pos += 7;
+            continue;
+        }
         size_t end_group = pos;
-        const std::string group_label = extract_json_string_after(json, json.find(':', pos) + 1, &end_group);
+        const std::string group_label = extract_json_string_after(json, group_colon + 1, &end_group);
+        // A missing/unterminated value leaves end_group untouched; always step past this key.
+        end_group = std::max(end_group, pos + 7);
         const size_t next_group = json.find("\"group\"", end_group);
         const size_t slice_end = (next_group == std::string_view::npos) ? json.size() : next_group;
         const std::string_view block = json.substr(end_group, slice_end - end_group);
@@ -480,49 +521,53 @@ std::optional<ParsedEcosystemItem> parse_freeshow_json(std::string_view json, st
         pos = end_group;
     }
 
+    sanitize_item_utf8(item);
     return item.slides.empty() ? std::nullopt : std::optional<ParsedEcosystemItem>(std::move(item));
 }
 
 namespace {
 
-FormatImportReport import_openlp_sqlite(db::Database& db, const std::string& sqlite_path) {
+FormatImportReport import_openlp_sqlite(db::ImportSink& db, const std::string& sqlite_path) {
     FormatImportReport rep;
     rep.format_detected = "OpenLP";
 
-    sqlite3* odb = nullptr;
-    if (sqlite3_open_v2(sqlite_path.c_str(), &odb, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
-        if (odb) sqlite3_close(odb);
+    // Any SQLite file can be dropped here, so nothing about its schema is taken on trust.
+    UntrustedSqlite odb;
+    if (!odb.open(sqlite_path)) {
         rep.message = "Unable to open OpenLP SQLite database read-only.";
         return rep;
     }
 
-    sqlite3_stmt* stmt = nullptr;
-    const char* sql =
-        "SELECT s.id, s.title, COALESCE(s.lyrics, ''), COALESCE(s.copyright, ''), COALESCE(s.ccli_number, ''), "
-        "       COALESCE((SELECT GROUP_CONCAT(a.display_name, ', ') FROM authors a JOIN authors_songs l ON l.author_id = a.id WHERE l.song_id = s.id), '') "
+    const bool has_authors = odb.is_plain_table("authors") && odb.is_plain_table("authors_songs");
+    const std::string sql = std::string(
+        "SELECT s.id, s.title, COALESCE(s.lyrics, ''), COALESCE(s.copyright, ''), COALESCE(s.ccli_number, ''), ") +
+        (has_authors
+             ? "COALESCE((SELECT GROUP_CONCAT(a.display_name, ', ') FROM authors a JOIN authors_songs l ON l.author_id = a.id WHERE l.song_id = s.id), '') "
+             : "'' ") +
         "FROM songs s ORDER BY s.id ASC;";
-    if (sqlite3_prepare_v2(odb, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        sqlite3_close(odb);
+    sqlite3_stmt* stmt = odb.is_plain_table("songs") ? odb.prepare(sql.c_str()) : nullptr;
+    if (!stmt) {
         rep.message = "OpenLP songs table schema not found.";
         return rep;
     }
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        auto col = [&](int idx) -> std::string {
-            const unsigned char* p = sqlite3_column_text(stmt, idx);
-            return p ? reinterpret_cast<const char*>(p) : std::string{};
-        };
-        const std::string title = col(1);
-        const std::string lyrics_xml = col(2);
-        const std::string copyright = col(3);
-        const std::string ccli = col(4);
-        const std::string author = col(5);
+    for (int64_t row = 0; row < UntrustedSqlite::kMaxRows && odb.step(stmt) == SQLITE_ROW; ++row) {
+        std::string title = odb.column_text(stmt, 1);
+        const std::string lyrics_xml = odb.column_text(stmt, 2);
+        std::string copyright = odb.column_text(stmt, 3);
+        std::string ccli = odb.column_text(stmt, 4);
+        std::string author = odb.column_text(stmt, 5);
+        sanitize_utf8(title);
+        sanitize_utf8(copyright);
+        sanitize_utf8(ccli);
+        sanitize_utf8(author);
 
         std::vector<db::SlideInput> slides;
         if (auto parsed = parse_openlyrics_xml(lyrics_xml, title)) {
             slides = std::move(parsed->slides);
         } else {
-            const std::string plain = strip_xml_tags(lyrics_xml, true);
+            std::string plain = strip_xml_tags(lyrics_xml, true);
+            sanitize_utf8(plain);
             if (!plain.empty()) {
                 slides.push_back(db::SlideInput{"Verse 1", "#4F46E5", plain, "", ""});
             }
@@ -536,12 +581,12 @@ FormatImportReport import_openlp_sqlite(db::Database& db, const std::string& sql
         }
     }
     sqlite3_finalize(stmt);
-    sqlite3_close(odb);
 
     rep.ok = rep.items_imported > 0;
     rep.message = rep.ok
         ? ("Imported " + std::to_string(rep.items_imported) + " OpenLP song(s) (" + std::to_string(rep.slides_imported) + " slides).")
         : "No OpenLP songs imported.";
+    if (odb.limits_hit()) rep.message += " Stopped early: the database exceeded the import time/size limits.";
     return rep;
 }
 
@@ -576,6 +621,12 @@ std::string extract_drawingml_paragraphs(std::string_view xml, bool skip_slide_n
         if (pend == std::string_view::npos) break;
         const std::string_view pblock = xml.substr(open_end + 1, pend - (open_end + 1));
 
+        // <a:fld> state is tracked with one forward scan per paragraph (an rfind per run rescanned
+        // the paragraph for every <a:t>): next_fld_* always hold the first unseen open/close tag.
+        size_t next_fld_open = skip_slide_num_field ? pblock.find("<a:fld") : std::string_view::npos;
+        size_t next_fld_close = skip_slide_num_field ? pblock.find("</a:fld>") : std::string_view::npos;
+        bool inside_slidenum = false;
+
         std::string para_text;
         size_t pos = 0;
         while (pos < pblock.size()) {
@@ -592,16 +643,14 @@ std::string extract_drawingml_paragraphs(std::string_view xml, bool skip_slide_n
             if (tend == std::string_view::npos) break;
 
             // Optional skip for PowerPoint notes slide-number placeholder (<a:fld ... type="slidenum">)
-            bool inside_slidenum = false;
-            if (skip_slide_num_field) {
-                const size_t fld_pos = pblock.rfind("<a:fld", tpos);
-                const size_t fld_end = pblock.rfind("</a:fld>", tpos);
-                if (fld_pos != std::string_view::npos && (fld_end == std::string_view::npos || fld_end < fld_pos)) {
-                    const size_t fld_gt = pblock.find('>', fld_pos);
-                    if (fld_gt != std::string_view::npos &&
-                        pblock.substr(fld_pos, fld_gt - fld_pos).find("slidenum") != std::string_view::npos) {
-                        inside_slidenum = true;
-                    }
+            while (std::min(next_fld_open, next_fld_close) < tpos) {
+                if (next_fld_open < next_fld_close) {
+                    const std::string_view fld_tag = pblock.substr(next_fld_open, 512);  // real tags are ~80 bytes
+                    inside_slidenum = fld_tag.substr(0, fld_tag.find('>')).find("slidenum") != std::string_view::npos;
+                    next_fld_open = pblock.find("<a:fld", next_fld_open + 6);
+                } else {
+                    inside_slidenum = false;
+                    next_fld_close = pblock.find("</a:fld>", next_fld_close + 8);
                 }
             }
             if (!inside_slidenum) {
@@ -671,13 +720,15 @@ std::unordered_map<std::string, std::pair<std::string, std::string>> parse_ooxml
 }
 
 bool is_supported_ppt_media_ext(std::string_view path) {
-    const std::string low = to_lower(std::filesystem::path(path).extension().string());
+    // Archive names are plain '/'-separated strings: no fs::path round trip (it can throw on Windows).
+    const size_t dot = path.find_last_of("./");
+    const std::string low = (dot == std::string_view::npos || path[dot] != '.') ? std::string{} : to_lower(path.substr(dot));
     return low == ".png" || low == ".jpg" || low == ".jpeg" || low == ".webp" ||
            low == ".bmp" || low == ".gif" || low == ".tif" || low == ".tiff" ||
            low == ".mp4" || low == ".mov" || low == ".m4v";
 }
 
-FormatImportReport import_pptx_presentation(db::Database& db, const std::string& pptx_path) {
+FormatImportReport import_pptx_presentation(db::ImportSink& db, const std::string& pptx_path) {
     const auto unpacked = unpack_pptx_presentation(pptx_path);
     return commit_unpacked_pptx(db, unpacked);
 }
@@ -686,13 +737,14 @@ FormatImportReport import_pptx_presentation(db::Database& db, const std::string&
 
 bool is_pptx_zip_file(const std::string& file_path) {
     if (file_path.empty()) return false;
-    std::ifstream f(file_path, std::ios::binary);
+    std::ifstream f(path_from_utf8(file_path), std::ios::binary);
     char magic[4]{};
     f.read(magic, 4);
     return f.gcount() == 4 && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 && magic[3] == 4;
 }
 
-UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) {
+UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path, const std::filesystem::path& cache_root,
+                                                  uint64_t max_total_xml_bytes) {
     namespace fs = std::filesystem;
     UnpackedPptxPresentation out;
 
@@ -702,15 +754,28 @@ UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) 
         return out;
     }
 
+    // One budget for all XML inflated from this archive: a part can be referenced any number of
+    // times (repeated relationships), so the per-part cap alone bounds neither time nor memory.
+    uint64_t xml_budget = max_total_xml_bytes;
     auto read_entry_str = [&](const std::string& key) -> std::string {
         const auto* info = reader.find(key);
-        if (!info) return {};
+        if (!info || info->uncomp_size > kPptxMaxXmlPartBytes) return {};
+        if (info->uncomp_size > xml_budget) {
+            out.truncated = true;
+            return {};
+        }
+        xml_budget -= info->uncomp_size;
         std::vector<uint8_t> buf;
-        if (!reader.read_entry_memory(*info, buf, 16ULL * 1024ULL * 1024ULL)) return {};
+        if (!reader.read_entry_memory(*info, buf, kPptxMaxXmlPartBytes)) return {};
         return std::string(reinterpret_cast<const char*>(buf.data()), buf.size());
     };
+    auto cap_text = [&](std::string& text) {
+        if (text.size() <= kPptxMaxSlideTextBytes) return;
+        text.resize(utf8_truncated_length(text, kPptxMaxSlideTextBytes));
+        out.truncated = true;
+    };
 
-    out.title = fs::path(pptx_path).stem().string();
+    out.title = path_to_utf8(path_from_utf8(pptx_path).stem());
     if (const std::string core_xml = read_entry_str("docProps/core.xml"); !core_xml.empty()) {
         auto grab_tag = [&](std::string_view tag_name) -> std::string {
             const std::string open = "<" + std::string(tag_name);
@@ -728,6 +793,7 @@ UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) 
     }
 
     std::vector<std::string> ordered_slide_paths;
+    std::unordered_set<std::string> seen_slide_paths;  // a deck lists each slide part once
     const std::string pres_xml = read_entry_str("ppt/presentation.xml");
     const std::string pres_rels_xml = read_entry_str("ppt/_rels/presentation.xml.rels");
     if (!pres_xml.empty() && !pres_rels_xml.empty()) {
@@ -746,7 +812,7 @@ UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) 
             auto rit = pres_rels.find(rid);
             if (rit != pres_rels.end()) {
                 const std::string resolved = normalize_ooxml_target("ppt", rit->second.second);
-                if (reader.find(resolved) != nullptr) {
+                if (reader.find(resolved) != nullptr && seen_slide_paths.insert(resolved).second) {
                     ordered_slide_paths.push_back(resolved);
                 }
             }
@@ -766,24 +832,27 @@ UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) 
         std::sort(numbered.begin(), numbered.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (auto& [_, p] : numbered) ordered_slide_paths.push_back(std::move(p));
     }
-
-    uint64_t hash = 14695981039346656037ULL;
-    for (unsigned char c : pptx_path) {
-        hash ^= c;
-        hash *= 1099511628211ULL;
+    if (ordered_slide_paths.size() > kPptxMaxSlides) {
+        ordered_slide_paths.resize(kPptxMaxSlides);
+        out.truncated = true;
     }
+
+    // Keyed by the archive's content, not its path: re-importing an edited deck saved under the
+    // same name must not overwrite the graphics that slides from the earlier import still show.
     std::ostringstream hash_oss;
-    hash_oss << std::hex << hash;
-    const fs::path media_cache_dir = fs::temp_directory_path() / "prezent_pptx_media" / hash_oss.str();
+    hash_oss << std::hex << reader.identity();
+    const fs::path media_cache_dir = (cache_root.empty() ? media_cache_root() : cache_root) / kPptxMediaDirName / hash_oss.str();
     std::unordered_map<std::string, std::string> already_extracted;
+    uint64_t media_budget = kPptxMaxTotalMediaBytes;
 
     for (size_t idx = 0; idx < ordered_slide_paths.size(); ++idx) {
         const std::string& slide_path = ordered_slide_paths[idx];
         const std::string slide_xml = read_entry_str(slide_path);
         if (slide_xml.empty()) continue;
 
-        const std::string stext = extract_drawingml_paragraphs(slide_xml, false);
-        const std::string slide_filename = fs::path(slide_path).filename().string();
+        std::string stext = extract_drawingml_paragraphs(slide_xml, false);
+        cap_text(stext);
+        const std::string slide_filename = slide_path.substr(slide_path.find_last_of('/') + 1);
         const std::string rels_path = "ppt/slides/_rels/" + slide_filename + ".rels";
         std::string slide_notes;
         std::string slide_media_path;
@@ -801,6 +870,7 @@ UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) 
                     const std::string notes_xml = read_entry_str(resolved);
                     if (!notes_xml.empty()) {
                         slide_notes = extract_drawingml_paragraphs(notes_xml, true);
+                        cap_text(slide_notes);
                     }
                 } else if (rel_type.find("/image") != std::string::npos ||
                            rel_type.find("/video") != std::string::npos ||
@@ -824,10 +894,19 @@ UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) 
                 } else {
                     std::error_code ec;
                     fs::create_directories(media_cache_dir, ec);
-                    const std::string fname = fs::path(best_media_key).filename().string();
-                    const fs::path dest = media_cache_dir / ("slide_" + std::to_string(idx + 1) + "_" + fname);
-                    if (reader.extract_entry_to_file(*best_media_info, dest.string())) {
-                        slide_media_path = dest.string();
+                    // Archive names are untrusted: keep only [A-Za-z0-9._-] of the last component.
+                    std::string fname = best_media_key.substr(best_media_key.find_last_of('/') + 1);
+                    if (fname.size() > 64) fname.erase(0, fname.size() - 64);
+                    for (char& c : fname) {
+                        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_') c = '_';
+                    }
+                    const std::string dest = path_to_utf8(media_cache_dir / path_from_utf8("slide_" + std::to_string(idx + 1) + "_" + fname));
+                    const uint64_t media_bytes = best_media_info->uncomp_size;
+                    if (media_bytes > media_budget || !bundle::has_free_disk_space(path_to_utf8(media_cache_dir), media_bytes)) {
+                        out.truncated = true;
+                    } else if (reader.extract_entry_to_file(*best_media_info, dest)) {
+                        media_budget -= media_bytes;
+                        slide_media_path = dest;
                         already_extracted[best_media_key] = slide_media_path;
                         ++out.extracted_media_count;
                     }
@@ -850,11 +929,14 @@ UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path) 
         out.error = "No text or graphic slides found inside .pptx presentation.";
         return out;
     }
+    sanitize_utf8(out.title);
+    sanitize_utf8(out.author);
+    sanitize_slides_utf8(out.slides);
     out.ok = true;
     return out;
 }
 
-FormatImportReport commit_unpacked_pptx(db::Database& db, const UnpackedPptxPresentation& unpacked) {
+FormatImportReport commit_unpacked_pptx(db::ImportSink& db, const UnpackedPptxPresentation& unpacked) {
     FormatImportReport rep;
     rep.format_detected = "PowerPoint (.pptx)";
     if (!unpacked.ok) {
@@ -873,25 +955,33 @@ FormatImportReport commit_unpacked_pptx(db::Database& db, const UnpackedPptxPres
         if (unpacked.extracted_media_count > 0) msg << ", " << unpacked.extracted_media_count << " visual graphics";
         if (unpacked.notes_slides_count > 0) msg << ", " << unpacked.notes_slides_count << " speaker notes";
         msg << ").";
+        if (unpacked.truncated) msg << " Some content was skipped: the file exceeds the import size limits.";
         rep.message = msg.str();
     }
     return rep;
 }
 
-FormatImportReport import_ecosystem_format_file(db::Database& db, const std::string& file_path) {
+FormatImportReport import_ecosystem_format_file(db::ImportSink& db, const std::string& file_path) {
     namespace fs = std::filesystem;
     FormatImportReport rep;
-    if (file_path.empty() || !fs::exists(file_path)) {
+    // error_code overloads only: the throwing forms abort the app on EACCES/EIO (e.g. a dropped share).
+    std::error_code st_ec;
+    const fs::path fs_path = path_from_utf8(file_path);
+    if (file_path.empty() || !fs::exists(fs_path, st_ec) || st_ec) {
         rep.message = "File not found.";
         return rep;
     }
+    if (!fs::is_regular_file(fs_path, st_ec) || st_ec) {
+        rep.message = "Not a file — drop individual song or presentation files, not folders.";
+        return rep;
+    }
 
-    const std::string ext = to_lower(fs::path(file_path).extension().string());
-    const std::string stem = fs::path(file_path).stem().string();
+    const std::string ext = to_lower(path_to_utf8(fs_path.extension()));
+    const std::string stem = path_to_utf8(fs_path.stem());
 
     // Check binary magic first (SQLite = OpenLP, ZIP = PPTX) — never reads full multi-GB file!
     {
-        std::ifstream f(file_path, std::ios::binary);
+        std::ifstream f(fs_path, std::ios::binary);
         char magic[16]{};
         f.read(magic, sizeof(magic));
         const std::streamsize got = f.gcount();
@@ -905,13 +995,17 @@ FormatImportReport import_ecosystem_format_file(db::Database& db, const std::str
 
     // Safety guard: text/lyrics formats (ChordPro, SongSelect, OpenLyrics, FreeShow JSON) should never read multi-GB media binaries into RAM
     std::error_code sz_ec;
-    const uint64_t fsize = fs::file_size(file_path, sz_ec);
-    if (!sz_ec && fsize > 64ULL * 1024ULL * 1024ULL) {
+    const uint64_t fsize = fs::file_size(fs_path, sz_ec);
+    if (sz_ec) {
+        rep.message = "Unable to read file size.";
+        return rep;
+    }
+    if (fsize > 64ULL * 1024ULL * 1024ULL) {
         rep.message = "File exceeds 64 MB text-import limit — drop video/image files directly onto Media or Live Monitor.";
         return rep;
     }
 
-    std::ifstream f(file_path, std::ios::binary);
+    std::ifstream f(fs_path, std::ios::binary);
     if (!f) {
         rep.message = "Unable to open file.";
         return rep;
@@ -927,7 +1021,35 @@ FormatImportReport import_ecosystem_format_file(db::Database& db, const std::str
     }
 
     std::optional<ParsedEcosystemItem> parsed;
-    if (ext == ".xml" || content.find("<song") != std::string::npos) {
+
+    // ProPresenter documents: ".pro6" is XML, ".pro" is ProPresenter 7 protobuf — but ".pro" is
+    // also a common ChordPro extension, so that one is told apart by content: protobuf framing is
+    // full of control bytes that never occur in a text chord sheet.
+    const bool looks_binary = std::any_of(content.begin(), content.end(), [](char ch) {
+        const auto c = static_cast<unsigned char>(ch);
+        return c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f';
+    });
+    const bool is_pro7 = ext == ".pro" && looks_binary;
+    if (ext == ".pro6" || is_pro7) {
+        ImportedSong song = is_pro7
+            ? parse_pro7_protobuf(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()), content.size()), stem)
+            : parse_pro6_xml(content, stem);
+        if (!song.slides.empty()) {
+            parsed.emplace();
+            parsed->title = std::move(song.title);
+            parsed->author = std::move(song.author);
+            parsed->copyright = std::move(song.copyright);
+            parsed->ccli_number = std::move(song.ccli_number);
+            parsed->source_origin = "propresenter";
+            for (auto& sl : song.slides) {
+                parsed->slides.push_back(db::SlideInput{std::move(sl.group_label), std::move(sl.group_color),
+                                                        std::move(sl.plain_text), std::move(sl.notes), ""});
+            }
+            rep.format_detected = is_pro7 ? "ProPresenter 7" : "ProPresenter 6";
+        }
+    }
+
+    if (!parsed && (ext == ".xml" || content.find("<song") != std::string::npos)) {
         parsed = parse_openlyrics_xml(content, stem);
         if (parsed) rep.format_detected = "OpenLyrics XML";
     }
@@ -964,6 +1086,62 @@ FormatImportReport import_ecosystem_format_file(db::Database& db, const std::str
         rep.message = "Database failed to store imported item.";
     }
     return rep;
+}
+
+namespace {
+std::mutex g_media_cache_root_mutex;
+std::filesystem::path g_media_cache_root;
+} // namespace
+
+void set_media_cache_root(const std::filesystem::path& root) {
+    std::lock_guard<std::mutex> lock(g_media_cache_root_mutex);
+    g_media_cache_root = root;
+}
+
+std::filesystem::path media_cache_root() {
+    {
+        std::lock_guard<std::mutex> lock(g_media_cache_root_mutex);
+        if (!g_media_cache_root.empty()) return g_media_cache_root;
+    }
+    std::error_code ec;
+    std::filesystem::path tmp = std::filesystem::temp_directory_path(ec);
+    return ec ? std::filesystem::path(".") : tmp;
+}
+
+int prune_pptx_media_cache(const std::filesystem::path& cache_root, const std::vector<std::string>& referenced_paths) {
+    namespace fs = std::filesystem;
+    std::unordered_set<std::string> keep;  // "/<archive id>/<file name>"
+    for (const std::string& path : referenced_paths) {
+        const size_t at = path.rfind(kPptxMediaDirName);
+        if (at == std::string::npos) continue;
+        std::string tail = path.substr(at + std::strlen(kPptxMediaDirName));
+        std::replace(tail.begin(), tail.end(), '\\', '/');
+        keep.insert(std::move(tail));
+    }
+
+    // Collect first, delete afterwards: removing entries under a live directory_iterator is unspecified.
+    std::vector<fs::path> archive_dirs;
+    std::error_code ec;
+    for (fs::directory_iterator it(cache_root / kPptxMediaDirName, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code type_ec;
+        if (it->symlink_status(type_ec).type() == fs::file_type::directory) archive_dirs.push_back(it->path());
+    }
+    int removed = 0;
+    for (const fs::path& dir : archive_dirs) {
+        std::vector<fs::path> unreferenced;
+        const std::string prefix = "/" + path_to_utf8(dir.filename()) + "/";
+        ec.clear();
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code type_ec;
+            if (it->symlink_status(type_ec).type() != fs::file_type::regular) continue;
+            if (!keep.contains(prefix + path_to_utf8(it->path().filename()))) unreferenced.push_back(it->path());
+        }
+        for (const fs::path& file : unreferenced) {
+            if (fs::remove(file, ec)) ++removed;
+        }
+        fs::remove(dir, ec);  // only succeeds once the folder is empty
+    }
+    return removed;
 }
 
 } // namespace prezent::importers

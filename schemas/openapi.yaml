@@ -1,25 +1,111 @@
 openapi: 3.1.0
 info:
   title: Prezent Live Show Control API
-  version: 0.4.0
+  version: 0.5.0
   description: >
     Open-source HTTP REST API for Bitfocus Companion, Elgato Stream Deck,
     custom show controllers, and LAN Stage/Remote web clients.
+
+
+    Authentication: every `/v1/*` endpoint except `/v1/stage/state` requires the
+    access token shown by the Prezent app (the operator can regenerate
+    it there, which invalidates the old one). Send it as `Authorization: Bearer <token>`,
+    as an `X-Prezent-Token: <token>` header, or as a `?token=<token>` query parameter.
+    Requests without a valid token are answered with 401.
+
+
+    The read-only confidence-monitor surface (`/`, `/stage`, `/api/stage/state`,
+    `/v1/stage/state`) is open so stage tablets work as passive displays. `/remote`
+    serves a static page that reads the token from its own URL
+    (`/remote?token=<token>`).
+
+
+    Browsers: no CORS headers are sent, so pages on other origins cannot call this
+    API. A POST carrying an `Origin` header that does not match the `Host` header is
+    refused with 403.
+
+
+    Methods: read routes take GET (and HEAD), action routes take POST. A route called
+    with the other method answers 405 with an `Allow` header naming the method it
+    accepts (on token-protected routes only after the token was accepted, otherwise
+    401). Methods other than GET, HEAD, POST and OPTIONS get 405 on every route, with
+    `Allow: GET, HEAD, POST, OPTIONS`. Unknown routes get 404.
+    The plain HTTP transport is not encrypted; use it on a trusted production LAN.
 servers:
   - url: http://localhost:50050
+security:
+  - bearerAuth: []
+  - tokenHeader: []
+  - tokenQuery: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "Authorization: Bearer <token>"
+    tokenHeader:
+      type: apiKey
+      in: header
+      name: X-Prezent-Token
+    tokenQuery:
+      type: apiKey
+      in: query
+      name: token
+  responses:
+    Unauthorized:
+      description: Access token missing or wrong
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Cross-origin browser request refused (Origin does not match Host)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Unknown id
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    MethodNotAllowed:
+      description: The route exists but does not accept this method
+      headers:
+        Allow:
+          description: Methods the route accepts (`GET, HEAD` or `POST`)
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
 paths:
   /v1/status:
     get:
-      summary: Current show engine, live slide, look, timer, and broadcast status
+      summary: Current show engine version, live item/slide, active look and layer mask
       responses:
         "200":
           description: Live status JSON
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+  /v1/production:
+    get:
+      summary: Recording, streaming, live-caption, locale and plugin status
+      responses:
+        "200": { description: Production status JSON }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/looks:
     get:
       summary: List configured Audience Looks
       responses:
         "200":
           description: Array of Audience Looks
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/look/{id}/trigger:
     post:
       summary: Activate an Audience Look across all configured screens
@@ -30,11 +116,17 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Look activated }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/macros:
     get:
       summary: List configured Macros
       responses:
         "200": { description: Array of Macros }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/macro/{id}/trigger:
     post:
       summary: Execute all actions in a Macro atomically
@@ -45,11 +137,17 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Macro triggered }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/timers:
     get:
       summary: List live Timers and formatted remaining/elapsed values
       responses:
         "200": { description: Array of Timers }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/timer/{id}/{operation}:
     post:
       summary: Start, pause, stop, or reset a Timer
@@ -64,6 +162,11 @@ paths:
           schema: { type: string, enum: [start, pause, stop, reset] }
       responses:
         "200": { description: Timer updated }
+        "400": { description: Unknown operation }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/slide/{direction}:
     post:
       summary: Trigger next or previous slide in the active presentation
@@ -74,28 +177,70 @@ paths:
           schema: { type: string, enum: [next, previous] }
       responses:
         "200": { description: Slide advanced }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+  /v1/go_live:
+    post:
+      summary: Send the current preview selection to the live output
+      responses:
+        "200": { description: Preview taken live }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /v1/clear/{layer}:
     post:
-      summary: Clear one or all 8 output layers
+      summary: Clear one output layer, or all of them
       parameters:
         - name: layer
           in: path
           required: true
-          schema: { type: string, enum: [all, slide, media, announcements, props, messages, mask] }
+          schema: { type: string, enum: [all, slide, media, props, messages] }
       responses:
         "200": { description: Layer cleared }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+  /v1/stage/state:
+    get:
+      summary: Real-time Stage Display JSON snapshot (same document as /api/stage/state)
+      security: []
+      responses:
+        "200": { description: Stage confidence snapshot }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /api/stage/state:
     get:
       summary: Real-time Stage Display JSON snapshot
+      security: []
       responses:
         "200": { description: Stage confidence snapshot }
-  /stage:
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+  /:
     get:
-      summary: Zero-install HTML5 Stage Display web app
+      summary: Same page as /stage
+      security: []
       responses:
         "200": { description: HTML5 Stage Display }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+  /stage:
+    get:
+      summary: Zero-install HTML5 Stage Display web app (read-only)
+      security: []
+      responses:
+        "200": { description: HTML5 Stage Display }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
   /remote:
     get:
       summary: Zero-install mobile/tablet Wi-Fi Remote Control web app
+      description: >
+        The page itself is static and served without a token; open it as
+        `/remote?token=<token>` so it can authenticate its /v1 calls.
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: false
+          schema: { type: string }
       responses:
         "200": { description: HTML5 Remote Control }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }

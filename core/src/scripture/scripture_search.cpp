@@ -5,8 +5,11 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace prezent::scripture {
 
@@ -48,6 +51,30 @@ std::vector<std::string> tokenize_words(std::string_view s) {
     }
     if (!cur.empty()) out.push_back(std::move(cur));
     return out;
+}
+
+// Limits applied here as well as in the engine, so this module is safe for any caller.
+// No reference or keyword search needs more; unbounded input used to cost seconds per keystroke.
+constexpr size_t kMaxQueryBytes = 256;
+constexpr size_t kMaxQueryTokens = 12; // also bounds the FTS expression built from the tokens
+constexpr size_t kMaxTokenBytes = 48;  // tokens are ASCII alphanumerics, so a byte cut is safe
+constexpr size_t kMaxAbbrevBytes = 32; // "BSB", "KJV", "NIV2011"
+
+// Cuts at `max_bytes` without splitting a UTF-8 sequence.
+std::string_view clamp_utf8(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n);
+}
+
+std::vector<std::string> tokenize_query(std::string_view s) {
+    std::vector<std::string> tokens = tokenize_words(s);
+    if (tokens.size() > kMaxQueryTokens) tokens.resize(kMaxQueryTokens);
+    for (auto& t : tokens) {
+        if (t.size() > kMaxTokenBytes) t.resize(kMaxTokenBytes);
+    }
+    return tokens;
 }
 
 bool is_stopword(std::string_view w) {
@@ -319,8 +346,9 @@ std::vector<ScriptureSuggestion> suggest_scripture(
     std::vector<ScriptureSuggestion> results;
     if (max_suggestions <= 0) return results;
 
+    active_bible_abbrev = clamp_utf8(active_bible_abbrev, kMaxAbbrevBytes); // copied into every hint string
     const std::string active_abbrev = active_bible_abbrev.empty() ? "BSB" : std::string(active_bible_abbrev);
-    const std::string_view trimmed = trim_sv(raw_query);
+    const std::string_view trimmed = trim_sv(clamp_utf8(trim_sv(raw_query), kMaxQueryBytes));
 
     // Track verse deduplication across translations: (book << 24 | chapter << 12 | verse) -> index in results
     std::unordered_map<int64_t, size_t> seen_verses;
@@ -450,7 +478,7 @@ std::vector<ScriptureSuggestion> suggest_scripture(
     // -------------------------------------------------------------------------
     // Case 2: Tokenize query for Book autocomplete, Mixed Book+Words, and Fuzzy Text search
     // -------------------------------------------------------------------------
-    const std::vector<std::string> tokens = tokenize_words(trimmed);
+    const std::vector<std::string> tokens = tokenize_query(trimmed);
     if (tokens.empty()) return results;
 
     // 2a. Check if the ENTIRE query matches Bible book name(s) ("john", "jonh", "1 cor", "song of", "phlp", "ps")

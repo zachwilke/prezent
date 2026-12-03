@@ -13,7 +13,31 @@ public enum PrezentStatus
     DbError = 2,
     NotFound = 3,
     ParseError = 4,
-    IoError = 5
+    IoError = 5,
+    InternalError = 6
+}
+
+/// <summary>Why the last EngineCreate on this thread returned null (PrezentCreateError in prezent_c.h).</summary>
+public enum PrezentCreateError
+{
+    Ok = 0,
+    AlreadyOpen = 1,    // another running copy has this library open
+    ReadOnly = 2,       // the file or its folder cannot be written
+    NewerSchema = 3,    // written by a newer Prezent
+    Corrupt = 4,        // not a usable database
+    Io = 5,
+    Internal = 6
+}
+
+/// <summary>What the renderer on this machine really implements (PREZENT_RENDER_CAP_* in prezent_render_c.h).</summary>
+[Flags]
+public enum PrezentRenderCaps : uint
+{
+    None = 0,
+    AudioPlayback = 0x1,
+    ProgramRecording = 0x2,
+    LiveCamera = 0x4,
+    RtmpStream = 0x8
 }
 
 public enum PrezentWorkspaceMode
@@ -416,9 +440,14 @@ public unsafe struct PrezentPluginSummary
     public fixed byte Author[128];
     public fixed byte Path[512];
     public uint EventsReceived;
+    public uint Failures;      // exceptions/faults that escaped the plugin's event handler
+    public byte Disabled;      // 1 = stopped receiving events after a failure (stays listed)
+    public fixed byte Reserved[3];
 
     public string GetId() { fixed (byte* p = Id) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
     public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetVersion() { fixed (byte* p = Version) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetAuthor() { fixed (byte* p = Author) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -727,6 +756,51 @@ public unsafe struct PrezentAtemConfig
         int n = Math.Min(bytes.Length, 63);
         for (int i = 0; i < 64; i++) IpAddress[i] = i < n ? bytes[i] : (byte)0;
     }
+}
+
+// ABI v11: is the library actually being saved?
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentPersistenceStatus
+{
+    public byte IsInMemory;
+    public byte IsReadOnly;
+    public byte IsDegraded;
+    public byte Reserved;
+    public int FailedWriteCount;
+    public fixed byte DbPath[512];
+    public fixed byte LastError[256];
+
+    public string GetDbPath() { fixed (byte* p = DbPath) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetLastError() { fixed (byte* p = LastError) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+// ABI v11: audience (projector) output health
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentRenderOutputStatus
+{
+    public byte IsOpen;
+    public byte DisplayConnected;
+    public byte IsOnPrimary;
+    public byte Reserved;
+    public int DisplayCount;
+    public uint DisplayId;
+    public fixed byte DisplayName[128];
+
+    public string GetDisplayName() { fixed (byte* p = DisplayName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+// A display the audience output can be opened on (prezent_render_list_displays).
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentRenderDisplayInfo
+{
+    public uint DisplayId;   // the id PrezentRenderOutputStatus.DisplayId reports for an output on this display
+    public int Width;        // pixels
+    public int Height;
+    public byte IsPrimary;
+    public fixed byte Reserved[3];
+    public fixed byte Name[128];
+
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
 public static partial class PrezentNative
@@ -1183,6 +1257,63 @@ public static partial class PrezentNative
 
     [LibraryImport(CoreLib, EntryPoint = "prezent_get_transition_duration_ms")]
     public static partial uint GetTransitionDurationMs(nint engine);
+
+    // ABI v11: state revision, persistence health, startup failure reasons, remote access token, output health
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_state_revision")]
+    public static partial ulong GetStateRevision(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_persistence_status")]
+    public static partial PrezentStatus GetPersistenceStatus(nint engine, out PrezentPersistenceStatus outStatus);
+
+    // Thread-local in the core: call it on the thread that called EngineCreate.
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_last_create_error")]
+    public static unsafe partial PrezentStatus GetLastCreateError(byte* outMessage, nuint messageCap);
+
+    // Thread-local like the message: call it right after the failed EngineCreate, on the same thread.
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_last_create_error_code")]
+    public static partial PrezentCreateError GetLastCreateErrorCode();
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_quarantine_database", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus QuarantineDatabase(string dbPath, byte* outNewPath, nuint newPathCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_media_storage_dir")]
+    public static unsafe partial PrezentStatus GetMediaStorageDir(nint engine, byte* outDir, nuint dirCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_remote_access_token")]
+    public static unsafe partial PrezentStatus GetRemoteAccessToken(nint engine, byte* outToken, nuint tokenCap);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_regenerate_remote_access_token")]
+    public static unsafe partial PrezentStatus RegenerateRemoteAccessToken(nint engine, byte* outToken, nuint tokenCap);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_output_status")]
+    public static partial PrezentStatus RenderGetOutputStatus(nint renderer, out PrezentRenderOutputStatus outStatus);
+
+    // Entries come in the order RenderOpenAudienceOutput's displayIndex counts them (0 = the primary display).
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_list_displays")]
+    public static unsafe partial int RenderListDisplays(nint renderer, PrezentRenderDisplayInfo* outDisplays, int maxDisplays);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_capabilities")]
+    public static partial PrezentRenderCaps RenderGetCapabilities(nint renderer);
+
+    // Returns a serial that changes with every new notice (0 = none yet) and copies the latest text.
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_last_notice")]
+    public static unsafe partial uint RenderGetLastNotice(nint renderer, byte* outMessage, nuint messageCap);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_recording_path")]
+    public static unsafe partial PrezentStatus RenderGetRecordingPath(nint renderer, byte* outPath, nuint pathCap);
+
+    public static unsafe string GetLastCreateErrorMessage()
+    {
+        var buf = stackalloc byte[512];
+        return GetLastCreateError(buf, 512) == PrezentStatus.Ok ? Marshal.PtrToStringUTF8((nint)buf) ?? "" : "";
+    }
+
+    /// <summary>Moves a library that cannot be opened aside (it is kept, renamed). Returns its new path, or null on failure.</summary>
+    public static unsafe string? QuarantineDatabase(string dbPath)
+    {
+        var buf = stackalloc byte[1024];
+        return QuarantineDatabase(dbPath, buf, 1024) == PrezentStatus.Ok ? Marshal.PtrToStringUTF8((nint)buf) ?? "" : null;
+    }
 
     public static unsafe string ConvertRtfToPlainText(string rtf)
     {

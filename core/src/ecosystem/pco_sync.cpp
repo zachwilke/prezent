@@ -1,6 +1,8 @@
 #include "ecosystem/pco_sync.hpp"
 #include "importers/formats/ecosystem_importers.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <sstream>
@@ -112,6 +114,10 @@ std::vector<std::string_view> extract_array_objects(std::string_view json, std::
     return objs;
 }
 
+// A service plan has a few dozen items. Every item becomes a library row plus a schedule row, so
+// an unbounded payload would stall the operator for minutes of database writes.
+constexpr int32_t kMaxPlanItems = 500;
+
 } // namespace
 
 std::string build_pco_oauth_authorize_url(
@@ -132,7 +138,7 @@ std::string build_pco_oauth_authorize_url(
 }
 
 PcoSyncReport import_pco_plan_json(
-    db::Database& db,
+    db::ImportSink& db,
     const std::string& schedule_id,
     std::string_view pco_json) {
     PcoSyncReport rep;
@@ -142,6 +148,7 @@ PcoSyncReport import_pco_plan_json(
     }
 
     rep.plan_title = find_str_or_num_field(pco_json, "plan_title");
+    importers::sanitize_utf8(rep.plan_title);
     if (rep.plan_title.empty()) rep.plan_title = "Planning Center Plan";
 
     struct PcoSong {
@@ -174,6 +181,7 @@ PcoSyncReport import_pco_plan_json(
 
     const auto items = extract_array_objects(pco_json, "data");
     for (const auto item : items) {
+        if (rep.items_imported >= kMaxPlanItems) break;
         const std::string item_type = find_str_or_num_field(item, "item_type");
         if (item_type == "header") continue;
 
@@ -210,6 +218,11 @@ PcoSyncReport import_pco_plan_json(
         }
 
         if (final_title.empty()) continue;
+        importers::sanitize_utf8(final_title);
+        importers::sanitize_utf8(author);
+        importers::sanitize_utf8(copyright);
+        importers::sanitize_utf8(ccli);
+        importers::sanitize_slides_utf8(slides);
 
         if (auto new_id = db.import_song_item("Planning Center Services", final_title, author, copyright, ccli, "pco", slides)) {
             if (!schedule_id.empty()) {

@@ -43,6 +43,9 @@ public:
 
     // Cross-platform deterministic HarfBuzz + FreeType slide text rasterizer.
     // Produces pixel-identical RGBA8 buffers on macOS and Windows for a given font file.
+    // Limits (both renderers): a canvas side above 8192 px yields an empty 0 x 0 bitmap, text
+    // beyond 8 KB per block is cut at a UTF-8 boundary, font sizes are clamped to 4..1024 px and
+    // non-finite style values fall back to the defaults. Bitmap-only fonts are not used.
     RenderedBitmap render_slide(
         std::string_view main_text,
         std::string_view reference_footer,

@@ -1,7 +1,10 @@
 #include "importers/propresenter/propresenter_importer.hpp"
+#include "importers/common/fs_walk.hpp"
+#include "importers/common/path_utf8.hpp"
 
 #include "importers/common/protobuf_reader.hpp"
 #include "importers/common/rtf_parser.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +30,13 @@ std::string trim(std::string_view s) {
     return std::string(s);
 }
 
+// Presentation documents are text plus references to media; anything larger than this is not one,
+// and reading it whole would only exhaust memory.
+constexpr uintmax_t kMaxDocumentBytes = 128ULL * 1024ULL * 1024ULL;
+
 std::string read_bytes_string(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (std::filesystem::file_size(p, ec) > kMaxDocumentBytes || ec) return {};
     std::ifstream ifs(p, std::ios::binary);
     if (!ifs) return {};
     std::ostringstream oss;
@@ -170,6 +179,16 @@ ParsedCue parse_pro7_cue(std::span<const uint8_t> data, int depth) {
     return cue;
 }
 
+// Importer output boundary: everything handed on must be valid UTF-8 (see utf8_sanitize.hpp).
+void sanitize_song_utf8(ImportedSong& song) {
+    sanitize_utf8(song.library_name);
+    sanitize_utf8(song.title);
+    sanitize_utf8(song.author);
+    sanitize_utf8(song.copyright);
+    sanitize_utf8(song.ccli_number);
+    sanitize_slides_utf8(song.slides);
+}
+
 } // namespace
 
 std::string group_color_for_label(std::string_view label) {
@@ -233,6 +252,7 @@ ImportedSong parse_pro6_xml(std::string_view xml, std::string_view fallback_titl
     }
 
     std::string current_group = "Slide";
+    bool nsstring_close_missing = false;  // once no "</NSString>" follows, never search again (keeps this linear)
     size_t pos = 0;
     while (pos < xml.size()) {
         const size_t lt = xml.find('<', pos);
@@ -247,8 +267,9 @@ ImportedSong parse_pro6_xml(std::string_view xml, std::string_view fallback_titl
             if (!gname.empty()) current_group = gname;
         } else if (tag.rfind("NSString", 0) == 0) {
             const std::string rv_name = xml_attr(tag, "rvXMLIvarName");
-            if (rv_name == "RTFData" || rv_name == "PlainText") {
+            if (!nsstring_close_missing && (rv_name == "RTFData" || rv_name == "PlainText")) {
                 const size_t close = xml.find("</NSString>", pos);
+                nsstring_close_missing = close == std::string_view::npos;
                 if (close != std::string_view::npos) {
                     const std::string raw = base64_decode(xml.substr(pos, close - pos));
                     const std::string plain = trim(rv_name == "RTFData" ? rtf_to_plain_text(raw) : raw);
@@ -264,6 +285,7 @@ ImportedSong parse_pro6_xml(std::string_view xml, std::string_view fallback_titl
             }
         }
     }
+    sanitize_song_utf8(song);
     return song;
 }
 
@@ -360,6 +382,7 @@ ImportedSong parse_pro7_protobuf(std::span<const uint8_t> bytes, std::string_vie
         }
     }
 
+    sanitize_song_utf8(song);
     return song;
 }
 
@@ -370,19 +393,18 @@ MigrationScanSummary scan_propresenter_workspace(const std::string& root_dir) {
     summary.root_path = root_dir;
 
     std::error_code ec;
-    const fs::path root(root_dir);
+    const fs::path root = path_from_utf8(root_dir);
     if (!fs::exists(root, ec)) {
         summary.summary_note = "Directory not found.";
         return summary;
     }
 
     std::unordered_map<std::string, bool> libraries_seen;
-    for (const auto& entry : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        const std::string ext = to_lower(entry.path().extension().string());
+    for (const fs::path& entry_path : importers::list_regular_files_recursive(root)) {
+        const std::string ext = to_lower(path_to_utf8(entry_path.extension()));
         if (ext == ".pro" || ext == ".pro6") {
             ++summary.song_or_presentation_count;
-            libraries_seen[entry.path().parent_path().filename().string()] = true;
+            libraries_seen[path_to_utf8(entry_path.parent_path().filename())] = true;
         } else if (ext == ".proplaylist") {
             ++summary.playlist_or_schedule_count;
         } else if (ext == ".protheme") {
@@ -406,13 +428,13 @@ MigrationScanSummary scan_propresenter_workspace(const std::string& root_dir) {
     return summary;
 }
 
-MigrationImportReport import_propresenter_workspace(db::Database& db, const std::string& root_dir) {
+MigrationImportReport import_propresenter_workspace(db::ImportSink& db, const std::string& root_dir) {
     namespace fs = std::filesystem;
     MigrationImportReport report;
     report.source_kind = "propresenter";
 
     std::error_code ec;
-    const fs::path root(root_dir);
+    const fs::path root = path_from_utf8(root_dir);
     if (!fs::exists(root, ec)) {
         report.error_message = "ProPresenter workspace not found: " + root_dir;
         return report;
@@ -423,13 +445,12 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
     std::vector<fs::path> prop_files;
     std::vector<fs::path> stage_files;
 
-    for (const auto& entry : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        const std::string ext = to_lower(entry.path().extension().string());
-        if (ext == ".pro" || ext == ".pro6") pres_files.push_back(entry.path());
-        else if (ext == ".protheme") theme_files.push_back(entry.path());
-        else if (ext == ".proprops") prop_files.push_back(entry.path());
-        else if (ext == ".prostage") stage_files.push_back(entry.path());
+    for (const fs::path& entry_path : importers::list_regular_files_recursive(root)) {
+        const std::string ext = to_lower(path_to_utf8(entry_path.extension()));
+        if (ext == ".pro" || ext == ".pro6") pres_files.push_back(entry_path);
+        else if (ext == ".protheme") theme_files.push_back(entry_path);
+        else if (ext == ".proprops") prop_files.push_back(entry_path);
+        else if (ext == ".prostage") stage_files.push_back(entry_path);
     }
     std::sort(pres_files.begin(), pres_files.end());
     std::sort(theme_files.begin(), theme_files.end());
@@ -442,14 +463,14 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
     }
 
     for (const auto& file : pres_files) {
-        const std::string ext = to_lower(file.extension().string());
-        const std::string lib_name = file.parent_path().filename().string().empty()
+        const std::string ext = to_lower(path_to_utf8(file.extension()));
+        const std::string lib_name = path_to_utf8(file.parent_path().filename()).empty()
             ? "ProPresenter"
-            : file.parent_path().filename().string();
-        const std::string fallback_title = file.stem().string();
+            : path_to_utf8(file.parent_path().filename());
+        const std::string fallback_title = path_to_utf8(file.stem());
         const std::string raw = read_bytes_string(file);
         if (raw.empty()) {
-            report.warnings.push_back("Empty file skipped: " + file.filename().string());
+            report.warnings.push_back("Empty or oversized file skipped: " + path_to_utf8(file.filename()));
             continue;
         }
 
@@ -461,7 +482,7 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
                   lib_name);
 
         if (song.slides.empty()) {
-            report.warnings.push_back("No text slides extracted from: " + file.filename().string());
+            report.warnings.push_back("No text slides extracted from: " + path_to_utf8(file.filename()));
             continue;
         }
 
@@ -482,7 +503,7 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
     // Phase 2: Import .proTheme templates (schema-tolerant Protobuf)
     for (const auto& tf : theme_files) {
         const std::string raw = read_bytes_string(tf);
-        std::string theme_name = tf.stem().string();
+        std::string theme_name = path_to_utf8(tf.stem());
         if (!raw.empty()) {
             ProtoReader r(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
             ProtoField f;
@@ -494,6 +515,7 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
                 }
             }
         }
+        sanitize_utf8(theme_name);
         const std::string low = to_lower(theme_name);
         db::ThemeRecord theme;
         theme.name = theme_name;
@@ -524,12 +546,13 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
                 while (pr.next_field(pf2)) {
                     if (pf2.field_number == 2 && pf2.wire_type == WireType::LengthDelimited) {
                         prop_name = trim(pf2.as_string());
+                        sanitize_utf8(prop_name);
                     }
                 }
                 scan_embedded_rtf_fallback(f.bytes, 1, texts);
                 if (!prop_name.empty() || !texts.empty()) {
                     db::PropRecord prop;
-                    prop.name = prop_name.empty() ? pf.stem().string() : prop_name;
+                    prop.name = prop_name.empty() ? path_to_utf8(pf.stem()) : prop_name;
                     prop.text_content = texts.empty() ? prop.name : texts[0];
                     prop.position = "bottom_left";
                     prop.source_origin = "propresenter";
@@ -542,7 +565,7 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
         }
         if (extracted == 0) {
             db::PropRecord prop;
-            prop.name = pf.stem().string();
+            prop.name = path_to_utf8(pf.stem());
             prop.text_content = prop.name;
             prop.source_origin = "propresenter";
             if (db.upsert_prop(prop)) ++report.props_imported;
@@ -564,6 +587,7 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
                     while (lr.next_field(lf)) {
                         if (lf.field_number == 2 && lf.wire_type == WireType::LengthDelimited) {
                             layout_name = trim(lf.as_string());
+                            sanitize_utf8(layout_name);
                             break;
                         }
                     }
@@ -581,7 +605,7 @@ MigrationImportReport import_propresenter_workspace(db::Database& db, const std:
         }
         if (imported_here == 0) {
             db::StageLayoutRecord lay;
-            lay.name = sf.stem().string();
+            lay.name = path_to_utf8(sf.stem());
             lay.source_origin = "propresenter";
             if (db.upsert_stage_layout(lay)) ++report.stage_layouts_imported;
         }

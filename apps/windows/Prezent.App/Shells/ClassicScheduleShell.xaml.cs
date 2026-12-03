@@ -11,16 +11,14 @@ namespace Prezent.App.Shells;
 public sealed partial class ClassicScheduleShell : UserControl
 {
     private readonly EngineViewModel _vm;
-    private bool _blackout;
-    private bool _logo;
     private int _draggedScheduleIndex = -1;
     private readonly SolidColorBrush _dropHighlightBrush = new(ColorHelper.FromArgb(255, 34, 211, 238));
     public bool AdvanceScheduleAfterGoLive { get; set; }
 
     public ClassicScheduleShell(EngineViewModel vm)
     {
+        _vm = vm;   // before InitializeComponent: handlers wired in XAML can fire while it runs
         InitializeComponent();
-        _vm = vm;
         ScheduleView.ItemsSource = _vm.ScheduleItems;
         PreviewSlidesList.ItemsSource = _vm.SelectedSlides;
         LiveSlidesList.ItemsSource = _vm.LiveSlides;
@@ -107,7 +105,12 @@ public sealed partial class ClassicScheduleShell : UserControl
     private void UpdateMonitors()
     {
         PreviewMonitorText.Text = string.IsNullOrEmpty(_vm.PreviewSlideText) ? "Select an item in Schedule to preview" : _vm.PreviewSlideText;
-        LiveMonitorText.Text = string.IsNullOrEmpty(_vm.LiveSlideText) ? "(Live Output Clear)" : _vm.LiveSlideText;
+        if (_vm.IsBlackout)
+            LiveMonitorText.Text = "[BLACKOUT ACTIVE — Audience Output is Black]";
+        else if (_vm.IsLogoActive)
+            LiveMonitorText.Text = "[LOGO ACTIVE — Showing Logo on Audience Output]";
+        else
+            LiveMonitorText.Text = string.IsNullOrEmpty(_vm.LiveSlideText) ? "(No slide text is live)" : _vm.LiveSlideText;
     }
 
     private void OnScheduleSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -238,20 +241,15 @@ public sealed partial class ClassicScheduleShell : UserControl
         if (_draggedScheduleIndex >= 0) return;
 
         int insertIndex = GetDropInsertionIndex(ScheduleView, e);
+        var files = new List<string>();
         var deferral = e.GetDeferral();
         try
         {
             if (e.DataView.Contains(StandardDataFormats.StorageItems))
             {
-                var items = await e.DataView.GetStorageItemsAsync();
-                int offset = 0;
-                foreach (var storageItem in items)
+                foreach (var storageItem in await e.DataView.GetStorageItemsAsync())
                 {
-                    if (storageItem is StorageFile file)
-                    {
-                        var handled = _vm.HandleDroppedFile(file.Path, preferAudioBus: false, insertScheduleAt: insertIndex + offset);
-                        if (handled == "item") offset++;
-                    }
+                    if (storageItem is StorageFile file) files.Add(file.Path);
                 }
             }
             else if (e.DataView.Contains(StandardDataFormats.Text))
@@ -260,9 +258,30 @@ public sealed partial class ClassicScheduleShell : UserControl
                 _vm.HandleScheduleDropText(payload, insertIndex);
             }
         }
+        catch (Exception ex)
+        {
+            // async void: nothing else would catch an unreadable file or a failed import.
+            CrashLog.Write("schedule drop", ex);
+        }
         finally
         {
+            // The program the files were dragged from waits for this. A bundle or a deck can take
+            // minutes to import, so the drop is finished first and the files are imported after it.
             deferral.Complete();
+        }
+
+        try
+        {
+            int offset = 0;
+            foreach (var path in files)
+            {
+                var handled = await _vm.HandleDroppedFileAsync(path, preferAudioBus: false, insertScheduleAt: insertIndex + offset);
+                if (handled == "item") offset++;
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("schedule drop import", ex);
         }
     }
 
@@ -318,18 +337,15 @@ public sealed partial class ClassicScheduleShell : UserControl
     private async void OnMonitorDrop(object sender, DragEventArgs e)
     {
         OnMonitorDragLeave(sender, e);
+        var files = new List<string>();
         var deferral = e.GetDeferral();
         try
         {
             if (e.DataView.Contains(StandardDataFormats.StorageItems))
             {
-                var items = await e.DataView.GetStorageItemsAsync();
-                foreach (var storageItem in items)
+                foreach (var storageItem in await e.DataView.GetStorageItemsAsync())
                 {
-                    if (storageItem is StorageFile file)
-                    {
-                        _vm.HandleDroppedFile(file.Path);
-                    }
+                    if (storageItem is StorageFile file) files.Add(file.Path);
                 }
             }
             else if (e.DataView.Contains(StandardDataFormats.Text))
@@ -338,13 +354,27 @@ public sealed partial class ClassicScheduleShell : UserControl
                 _vm.HandleScheduleDropText(payload);
             }
         }
+        catch (Exception ex)
+        {
+            CrashLog.Write("monitor drop", ex);
+        }
         finally
         {
-            deferral.Complete();
+            deferral.Complete();   // before the import: see OnScheduleDrop
+        }
+
+        try
+        {
+            foreach (var path in files) await _vm.HandleDroppedFileAsync(path);
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("monitor drop import", ex);
         }
     }
 
     private void OnClearSlide(object sender, RoutedEventArgs e) => _vm.ClearLayers(PrezentLayerFlags.Slide);
-    private void OnToggleBlackout(object sender, RoutedEventArgs e) { _blackout = !_blackout; _vm.SetBlackout(_blackout); }
-    private void OnToggleLogo(object sender, RoutedEventArgs e) { _logo = !_logo; _vm.SetLogo(_logo); }
+    // Toggle what the core says is on screen: MIDI, macros and the web remote change blackout / logo too.
+    private void OnToggleBlackout(object sender, RoutedEventArgs e) => _vm.SetBlackout(!_vm.IsBlackout);
+    private void OnToggleLogo(object sender, RoutedEventArgs e) => _vm.SetLogo(!_vm.IsLogoActive);
 }

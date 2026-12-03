@@ -43,7 +43,7 @@ ImportedBible parse_zefania_xml(std::string_view xml, std::string_view abbrev_hi
 
 // Auto-detects file/directory format and imports transactionally into SQLite + FTS5.
 BibleImportReport import_bible_from_path(
-    db::Database& db,
+    db::ImportSink& db,
     const std::string& path,
     std::string_view abbrev_override = {},
     std::string_view name_override = {});

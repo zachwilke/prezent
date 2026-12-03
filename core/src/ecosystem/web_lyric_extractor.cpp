@@ -1,5 +1,6 @@
 #include "ecosystem/web_lyric_extractor.hpp"
 #include "ecosystem/song_providers.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -12,9 +13,19 @@ namespace prezent::ecosystem {
 
 namespace {
 
+using importers::sanitize_utf8;
+using importers::utf8_truncated_length;
+
+// A fetched page larger than this is refused (lyric pages are well under 1 MB), and at most
+// kFragmentWorkBase + kFragmentWorkFactor x page bytes of candidate containers are scored per
+// strategy, so nested containers cannot make extraction quadratic.
+constexpr size_t kMaxPageBytes = 8 * 1024 * 1024;
+constexpr size_t kFragmentWorkBase = 4 * 1024 * 1024;
+constexpr size_t kFragmentWorkFactor = 4;
+
 void write_cstr(char* dst, size_t cap, std::string_view src) {
     if (!dst || cap == 0) return;
-    const size_t n = std::min(cap - 1, src.size());
+    const size_t n = utf8_truncated_length(src, cap - 1);  // never cut a UTF-8 sequence in half
     std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
 }
@@ -81,7 +92,10 @@ std::string decode_html_entities(std::string_view in) {
     out.reserve(in.size());
     for (size_t i = 0; i < in.size(); ++i) {
         if (in[i] == '&') {
-            const size_t semi = in.find(';', i + 1);
+            // Entities are at most 12 chars: only look that far (a search to the end of the text
+            // for every bare '&' is quadratic).
+            const size_t rel = in.substr(i + 1, 12).find(';');
+            const size_t semi = rel == std::string_view::npos ? rel : i + 1 + rel;
             if (semi != std::string_view::npos && semi - i <= 12) {
                 const std::string_view ent = in.substr(i + 1, semi - i - 1);
                 if (ent == "amp") { out.push_back('&'); i = semi; continue; }
@@ -128,23 +142,165 @@ std::string decode_html_entities(std::string_view in) {
     return out;
 }
 
-bool is_private_or_loopback_host(std::string_view host) {
-    const std::string low = to_lower(host);
-    if (low.empty()) return true;
-    if (low == "localhost" || low == "0.0.0.0" || low == "::1" || low == "[::1]") return true;
-    if (low.rfind("127.", 0) == 0) return true;
-    if (low.rfind("10.", 0) == 0) return true;
-    if (low.rfind("192.168.", 0) == 0) return true;
-    if (low.rfind("169.254.", 0) == 0) return true;
-    if (low.rfind("172.", 0) == 0) {
-        const size_t dot2 = low.find('.', 4);
-        if (dot2 != std::string::npos) {
-            const int second = std::atoi(low.substr(4, dot2 - 4).c_str());
-            if (second >= 16 && second <= 31) return true;
+// ---- validate_public_lyric_url helpers -------------------------------------------------------
+
+// Strict dotted quad only ("93.184.216.34"). Hex, octal, leading-zero, short ("127.1") and
+// single-number ("2130706433") spellings are refused: resolvers accept them, and they are only
+// ever used to slip a private address past a prefix check.
+bool parse_dotted_quad(std::string_view s, uint32_t& out) {
+    uint32_t addr = 0;
+    int parts = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t start = i;
+        uint32_t v = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9' && i - start < 3) v = v * 10 + static_cast<uint32_t>(s[i++] - '0');
+        if (i == start || (i - start > 1 && s[start] == '0') || v > 255 || ++parts > 4) return false;
+        addr = (addr << 8) | v;
+        if (i == s.size()) break;
+        if (s[i++] != '.' || i == s.size()) return false;
+    }
+    out = addr;
+    return parts == 4;
+}
+
+bool is_public_ipv4(uint32_t a) {
+    struct Net { uint32_t base; int bits; };
+    static constexpr Net kNonPublic[] = {
+        {0x00000000u, 8},   // 0.0.0.0/8       "this network"
+        {0x0A000000u, 8},   // 10.0.0.0/8      private
+        {0x64400000u, 10},  // 100.64.0.0/10   carrier-grade NAT
+        {0x7F000000u, 8},   // 127.0.0.0/8     loopback
+        {0xA9FE0000u, 16},  // 169.254.0.0/16  link-local (cloud metadata lives here)
+        {0xAC100000u, 12},  // 172.16.0.0/12   private
+        {0xC0000000u, 24},  // 192.0.0.0/24    IETF protocol assignments
+        {0xC0000200u, 24},  // 192.0.2.0/24    documentation
+        {0xC0A80000u, 16},  // 192.168.0.0/16  private
+        {0xC6120000u, 15},  // 198.18.0.0/15   benchmarking
+        {0xC6336400u, 24},  // 198.51.100.0/24 documentation
+        {0xCB007100u, 24},  // 203.0.113.0/24  documentation
+        {0xE0000000u, 4},   // 224.0.0.0/4     multicast
+        {0xF0000000u, 4},   // 240.0.0.0/4     reserved + broadcast
+    };
+    for (const Net& n : kNonPublic) {
+        if ((a >> (32 - n.bits)) == (n.base >> (32 - n.bits))) return false;
+    }
+    return true;
+}
+
+// Text between '[' and ']' -> eight 16-bit groups (RFC 4291: "::" compression, dotted-quad tail).
+bool parse_ipv6(std::string_view s, uint16_t g[8]) {
+    uint16_t parsed[8] = {};
+    int n = 0;
+    int gap = -1;  // index in `parsed` where "::" stands
+    size_t i = 0;
+    if (s.rfind("::", 0) == 0) {
+        gap = 0;
+        i = 2;
+    } else if (s.empty() || s[0] == ':') {
+        return false;
+    }
+    while (i < s.size()) {
+        if (n == 8) return false;
+        const size_t colon = s.find(':', i);
+        const std::string_view part = s.substr(i, colon == std::string_view::npos ? colon : colon - i);
+        if (part.find('.') != std::string_view::npos) {
+            uint32_t v4 = 0;
+            if (colon != std::string_view::npos || n > 6 || !parse_dotted_quad(part, v4)) return false;
+            parsed[n++] = static_cast<uint16_t>(v4 >> 16);
+            parsed[n++] = static_cast<uint16_t>(v4 & 0xFFFFu);
+            break;
+        }
+        if (part.empty() || part.size() > 4) return false;
+        uint32_t v = 0;
+        for (const char c : part) {
+            if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+            v = (v << 4) | static_cast<uint32_t>(std::isdigit(static_cast<unsigned char>(c)) ? c - '0' : std::tolower(static_cast<unsigned char>(c)) - 'a' + 10);
+        }
+        parsed[n++] = static_cast<uint16_t>(v);
+        if (colon == std::string_view::npos) break;
+        i = colon + 1;
+        if (i == s.size()) return false;  // trailing single ':'
+        if (s[i] == ':') {
+            if (gap >= 0) return false;
+            gap = n;
+            ++i;
         }
     }
-    if (low.size() >= 6 && low.substr(low.size() - 6) == ".local") return true;
-    return false;
+    if (gap < 0 ? n != 8 : n > 7) return false;
+    for (int k = 0; k < 8; ++k) g[k] = 0;
+    for (int k = 0; k < n; ++k) g[k < gap || gap < 0 ? k : 8 - n + k] = parsed[k];
+    return true;
+}
+
+bool is_public_ipv6(const uint16_t g[8]) {
+    // IPv4-mapped (::ffff:a.b.c.d) and NAT64 (64:ff9b::/96) addresses reach the embedded IPv4 host.
+    const bool mapped = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFF;
+    const bool nat64 = g[0] == 0x64 && g[1] == 0xFF9B && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0;
+    if (mapped || nat64) return is_public_ipv4((static_cast<uint32_t>(g[6]) << 16) | g[7]);
+    // Only global unicast (2000::/3) is public. That leaves out ::, ::1, unique-local fc00::/7,
+    // link-local fe80::/10, site-local fec0::/10 and multicast ff00::/8.
+    if ((g[0] & 0xE000) != 0x2000) return false;
+    if (g[0] == 0x2001 && g[1] < 0x0200) return false;   // 2001::/23 Teredo, ORCHID, benchmarking
+    if (g[0] == 0x2001 && g[1] == 0x0DB8) return false;  // 2001:db8::/32 documentation
+    if (g[0] == 0x3FFF && g[1] < 0x1000) return false;   // 3fff::/20 documentation
+    if (g[0] == 0x2002) return is_public_ipv4((static_cast<uint32_t>(g[1]) << 16) | g[2]);  // 6to4 embeds IPv4
+    return true;
+}
+
+// `host` is lower-case, without port, brackets kept on IPv6 literals.
+bool is_public_host(std::string_view host) {
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        uint16_t g[8];
+        return parse_ipv6(host.substr(1, host.size() - 2), g) && is_public_ipv6(g);  // also refuses zone ids
+    }
+    if (host.empty() || host.size() > 253) return false;
+
+    // DNS name: ASCII letters, digits, '-' and '_' in 1-63 char labels. Anything else (percent
+    // escapes, backslashes, non-ASCII look-alike digits and dots that IDNA would fold into an IP
+    // address) is refused; internationalised names must be given in their xn-- form.
+    size_t label_start = 0;
+    int labels = 0;
+    for (size_t i = 0; i <= host.size(); ++i) {
+        if (i < host.size() && host[i] != '.') {
+            const auto c = static_cast<unsigned char>(host[i]);
+            if (!std::isalnum(c) && c != '-' && c != '_') return false;
+            continue;
+        }
+        if (i == label_start || i - label_start > 63) return false;
+        ++labels;
+        label_start = i + 1;
+    }
+    const std::string_view tld = host.substr(host.rfind('.') + 1);
+
+    // A name whose last label is a number is an IP address to every resolver.
+    const bool numeric_tld = std::all_of(tld.begin(), tld.end(), [](unsigned char c) { return std::isdigit(c) != 0; }) ||
+                             (tld.size() > 1 && tld[0] == '0' && tld[1] == 'x');
+    if (numeric_tld) {
+        uint32_t v4 = 0;
+        return parse_dotted_quad(host, v4) && is_public_ipv4(v4);
+    }
+
+    // Wildcard-DNS services resolve "192.168.1.1.nip.io" to the address spelled in the name.
+    // Refusing that spelling is best effort only (see the header: the real defence is checking
+    // the resolved address).
+    size_t quad_end = 0;
+    for (int dots = 0; quad_end < host.size(); ++quad_end) {
+        if (host[quad_end] == '.' && ++dots == 4) break;
+    }
+    uint32_t embedded_v4 = 0;
+    if (quad_end < host.size() && parse_dotted_quad(host.substr(0, quad_end), embedded_v4) && !is_public_ipv4(embedded_v4)) {
+        return false;
+    }
+
+    // Single-label names ("printer", "localhost") and special-use / private-network TLDs never
+    // name a public web site.
+    if (labels < 2) return false;
+    static constexpr std::string_view kNonPublicTlds[] = {
+        "localhost", "local", "localdomain", "lan", "internal", "intranet", "private", "corp",
+        "home", "arpa", "test", "example", "invalid", "onion", "alt"
+    };
+    return std::find(std::begin(kNonPublicTlds), std::end(kNonPublicTlds), tld) == std::end(kNonPublicTlds);
 }
 
 std::string color_for_section(std::string_view label) {
@@ -294,7 +450,9 @@ std::string strip_inline_chords(std::string_view line) {
     size_t i = 0;
     while (i < line.size()) {
         if (line[i] == '[') {
-            const size_t close = line.find(']', i + 1);
+            // A chord token is at most 11 chars, so the ']' is looked for only that far.
+            const size_t rel = line.substr(i + 1, 12).find(']');
+            const size_t close = rel == std::string_view::npos ? rel : i + 1 + rel;
             if (close != std::string_view::npos) {
                 const std::string_view inside = line.substr(i + 1, close - i - 1);
                 if (is_chord_token(inside)) {
@@ -508,6 +666,71 @@ size_t find_matching_close_tag(std::string_view lower_html, size_t content_start
     return std::string_view::npos;
 }
 
+// Every `<tag ...>` open tag of one element name with the `</tag` that balances it, found in a
+// single pass over the page. Strategies 3 and 4 look at every container on the page; matching
+// each with its own find_matching_close_tag scan was quadratic for deeply nested or unclosed
+// containers. The matching rules are those of find_matching_close_tag: comments are skipped, and
+// an open tag only adds a nesting level when it has attributes and is not self-closing.
+class TagCloseIndex {
+public:
+    TagCloseIndex(std::string_view lower_html, std::string_view tag_name) {
+        const std::string open_tok = "<" + std::string(tag_name);
+        const std::string close_tok = "</" + std::string(tag_name);
+        const auto at_boundary = [&](size_t after) {
+            return after < lower_html.size() &&
+                   (lower_html[after] == '>' || std::isspace(static_cast<unsigned char>(lower_html[after])));
+        };
+        std::vector<size_t> open_stack;  // indices into spans_
+        bool gt_missing = false;         // no '>' left in the page: stop searching for one
+        size_t pos = 0;
+        while (pos < lower_html.size()) {
+            const size_t lt = lower_html.find('<', pos);
+            if (lt == std::string_view::npos) break;
+            pos = lt + 1;
+            if (lower_html.compare(lt, 4, "<!--") == 0) {
+                const size_t end_c = lower_html.find("-->", lt + 4);
+                pos = (end_c == std::string_view::npos) ? lower_html.size() : (end_c + 3);
+            } else if (lower_html.compare(lt, close_tok.size(), close_tok) == 0) {
+                if (!at_boundary(lt + close_tok.size())) continue;
+                // Closes the innermost nesting open tag and every non-nesting one after it.
+                while (!open_stack.empty()) {
+                    Span& sp = spans_[open_stack.back()];
+                    open_stack.pop_back();
+                    sp.close = lt;
+                    if (sp.nests) break;
+                }
+            } else if (lower_html.compare(lt, open_tok.size(), open_tok) == 0) {
+                const size_t after = lt + open_tok.size();
+                if (!at_boundary(after) || gt_missing) continue;
+                const size_t gt = lower_html.find('>', after);
+                if (gt == std::string_view::npos) {
+                    gt_missing = true;
+                    continue;
+                }
+                open_stack.push_back(spans_.size());
+                spans_.push_back(Span{lt, std::string_view::npos, gt > after && lower_html[gt - 1] != '/'});
+                pos = gt + 1;
+            }
+        }
+    }
+
+    // Position of the close tag balancing the open tag at `open_pos`, or npos. Successive calls
+    // must pass increasing positions.
+    size_t close_for(size_t open_pos) {
+        while (cursor_ < spans_.size() && spans_[cursor_].open < open_pos) ++cursor_;
+        return (cursor_ < spans_.size() && spans_[cursor_].open == open_pos) ? spans_[cursor_].close : std::string_view::npos;
+    }
+
+private:
+    struct Span {
+        size_t open;
+        size_t close;
+        bool nests;
+    };
+    std::vector<Span> spans_;
+    size_t cursor_ = 0;
+};
+
 std::string extract_attr_value(std::string_view tag_inner, std::string_view attr_name) {
     const std::string low = to_lower(tag_inner);
     const std::string needle = to_lower(attr_name) + "=";
@@ -611,12 +834,16 @@ std::string find_json_string_field(std::string_view json, std::string_view key) 
     const std::string needle = "\"" + std::string(key) + "\"";
     size_t pos = 0;
     while ((pos = json.find(needle, pos)) != std::string_view::npos) {
-        size_t p = json.find(':', pos + needle.size());
-        if (p == std::string_view::npos) return {};
-        ++p;
+        // The ':' must follow the key directly; hunting for one anywhere later in the document
+        // made every non-key occurrence rescan to the end.
+        size_t p = pos + needle.size();
         while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p < json.size() && json[p] == '"') {
-            return parse_json_string_at(json, p);
+        if (p < json.size() && json[p] == ':') {
+            ++p;
+            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+            if (p < json.size() && json[p] == '"') {
+                return parse_json_string_at(json, p);
+            }
         }
         pos += needle.size();
     }
@@ -694,6 +921,10 @@ size_t count_anchor_text_chars(std::string_view fragment) {
 void clean_title_and_author(std::string& title, std::string& author) {
     title = collapse_spaces(title);
     author = collapse_spaces(author);
+    // Both land in 256/128-byte fields; capping first keeps the suffix loop below from re-scanning
+    // a megabyte-long "title" once per stripped suffix.
+    title.resize(utf8_truncated_length(title, 512));
+    author.resize(utf8_truncated_length(author, 512));
 
     // Strip common site suffixes like " | Genius Lyrics", " - AZLyrics.com", " Lyrics | WorshipTogether"
     static constexpr const char* kSuffixes[] = {
@@ -810,19 +1041,27 @@ std::optional<std::string> validate_public_lyric_url(std::string_view raw_url, s
 
     size_t host_end = url.find_first_of("/?#", host_start);
     if (host_end == std::string::npos) host_end = url.size();
-    std::string host = url.substr(host_start, host_end - host_start);
+    std::string host = to_lower(std::string_view(url).substr(host_start, host_end - host_start));
 
-    // Strip optional userinfo@ or :port
-    if (const size_t at = host.rfind('@'); at != std::string::npos) return std::nullopt;
-    if (const size_t colon = host.rfind(':'); colon != std::string::npos && host.front() != '[') {
-        host = host.substr(0, colon);
+    // No userinfo ("http://public.example@10.0.0.1/"), and an optional :port that must be a number.
+    if (host.find('@') != std::string::npos) return std::nullopt;
+    const size_t bracket = host.rfind(']');
+    const size_t colon = host.rfind(':');
+    if (colon != std::string::npos && (bracket == std::string::npos || colon > bracket)) {
+        const std::string_view port = std::string_view(host).substr(colon + 1);
+        if (port.empty() || port.size() > 5 ||
+            !std::all_of(port.begin(), port.end(), [](unsigned char c) { return std::isdigit(c) != 0; }) ||
+            std::atoi(std::string(port).c_str()) > 65535) {
+            return std::nullopt;
+        }
+        host.resize(colon);
     }
+    // "localhost." is localhost: one trailing root dot is not part of the name.
+    if (host.size() > 1 && host.back() == '.') host.pop_back();
 
-    if (host.empty() || host.find('.') == std::string::npos || is_private_or_loopback_host(host)) {
-        return std::nullopt;
-    }
+    if (!is_public_host(host)) return std::nullopt;
 
-    if (out_host) *out_host = to_lower(host);
+    if (out_host) *out_host = host;
     return url;
 }
 
@@ -841,6 +1080,11 @@ PrezentExtractedWebLyrics extract_lyrics_from_web_html(
 
     if (html_or_text.size() < 16) {
         write_cstr(out.message, sizeof(out.message), "Fetched page was empty or too short to contain lyrics.");
+        return out;
+    }
+    if (html_or_text.size() > kMaxPageBytes) {
+        write_cstr(out.message, sizeof(out.message),
+                   "This page is too large (over 8 MB) to scan for lyrics. Copy the lyrics and paste them into the editor.");
         return out;
     }
 
@@ -966,8 +1210,10 @@ PrezentExtractedWebLyrics extract_lyrics_from_web_html(
         };
 
         int best_score = 12;
+        size_t work_left = kFragmentWorkBase + kFragmentWorkFactor * html_or_text.size();
         for (const char* tag : kContainerTags) {
             const std::string open_tok = "<" + std::string(tag);
+            std::optional<TagCloseIndex> closes;  // built on the first semantic match only
             size_t pos = 0;
             while ((pos = low_full.find(open_tok, pos)) != std::string::npos) {
                 const size_t after = pos + open_tok.size();
@@ -990,8 +1236,10 @@ PrezentExtractedWebLyrics extract_lyrics_from_web_html(
                     }
                 }
                 if (semantic_match) {
-                    const size_t close = find_matching_close_tag(low_full, gt + 1, tag);
-                    if (close != std::string::npos && close > gt + 1) {
+                    if (!closes) closes.emplace(low_full, tag);
+                    const size_t close = closes->close_for(pos);
+                    if (close != std::string::npos && close > gt + 1 && close - gt <= work_left) {
+                        work_left -= close - gt;
                         const std::string_view frag = html_or_text.substr(gt + 1, close - (gt + 1));
                         const std::string text = html_fragment_to_text(frag, std::strcmp(tag, "pre") == 0);
                         const int sc = score_lyric_candidate(text, count_anchor_text_chars(frag)) + 30;
@@ -1020,8 +1268,10 @@ PrezentExtractedWebLyrics extract_lyrics_from_web_html(
         const std::string low_stripped = to_lower(stripped);
 
         int best_score = 16;
+        size_t work_left = kFragmentWorkBase + kFragmentWorkFactor * html_or_text.size();
         for (const char* tag : {"div", "article", "section", "main"}) {
             const std::string open_tok = "<" + std::string(tag);
+            TagCloseIndex closes(low_stripped, tag);
             size_t pos = 0;
             while ((pos = low_stripped.find(open_tok, pos)) != std::string::npos) {
                 const size_t after = pos + open_tok.size();
@@ -1032,8 +1282,9 @@ PrezentExtractedWebLyrics extract_lyrics_from_web_html(
                 }
                 const size_t gt = low_stripped.find('>', after);
                 if (gt == std::string::npos) break;
-                const size_t close = find_matching_close_tag(low_stripped, gt + 1, tag);
-                if (close != std::string::npos && close > gt + 1 && (close - gt) < 40000) {
+                const size_t close = closes.close_for(pos);
+                if (close != std::string::npos && close > gt + 1 && (close - gt) < 40000 && close - gt <= work_left) {
+                    work_left -= close - gt;
                     const std::string_view frag = std::string_view(stripped).substr(gt + 1, close - (gt + 1));
                     const std::string text = html_fragment_to_text(frag);
                     const int sc = score_lyric_candidate(text, count_anchor_text_chars(frag));
@@ -1073,6 +1324,11 @@ PrezentExtractedWebLyrics extract_lyrics_from_web_html(
 
     clean_title_and_author(title, author);
     if (title.empty()) title = "Imported Web Song";
+    // Pages are not always UTF-8 (Latin-1 / Windows-1252 sites): never hand invalid bytes on.
+    sanitize_utf8(title);
+    sanitize_utf8(author);
+    sanitize_utf8(copyright);
+    sanitize_utf8(best_lyrics);
 
     out.ok = 1;
     write_cstr(out.title, sizeof(out.title), title);
@@ -1205,7 +1461,7 @@ std::string format_lyrics_text(
 }
 
 std::optional<std::string> save_edited_song(
-    db::Database& db,
+    db::ImportSink& db,
     const std::string& schedule_id,
     std::string_view title,
     std::string_view author,
@@ -1267,15 +1523,20 @@ std::optional<std::string> save_edited_song(
     flush();
 
     if (slides.empty()) return std::nullopt;
+    importers::sanitize_slides_utf8(slides);
 
+    const auto clean = [](std::string text) {
+        sanitize_utf8(text);
+        return text;
+    };
     const std::string origin = trim(source_origin).empty() ? "web_editor" : trim(source_origin);
     auto id = db.import_song_item(
         "Songs",
-        clean_title,
-        trim(author),
-        trim(copyright),
-        trim(ccli_number),
-        origin,
+        clean(clean_title),
+        clean(trim(author)),
+        clean(trim(copyright)),
+        clean(trim(ccli_number)),
+        clean(origin),
         slides);
 
     if (id && add_to_schedule && !schedule_id.empty()) {

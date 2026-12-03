@@ -1,27 +1,42 @@
 #include "db/database.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <iterator>
+#include <limits>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace prezent::db {
 
 namespace {
 
-constexpr const char* kInitialSchemaSql = R"SQL(
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
-
-CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
+// Schema version 2: the shape every released build created. Every statement is idempotent so the
+// same script also recreates tables that have gone missing. Later versions are separate steps in
+// Database::init_schema(); schemas/schema.sql is a generated dump of the result, not an input.
+constexpr const char* kBaselineSchemaSql = R"SQL(
 CREATE TABLE IF NOT EXISTS workspace_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -287,14 +302,229 @@ CREATE TABLE IF NOT EXISTS screen_warps (
     led_crop_w REAL NOT NULL DEFAULT 1.0,
     led_crop_h REAL NOT NULL DEFAULT 1.0
 );
-
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (1);
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (2);
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (3);
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (4);
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (5);
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (6);
 )SQL";
+
+// Every table the code queries. One missing table used to make each query touching it fail
+// silently for the whole session.
+constexpr const char* kRequiredTables[] = {
+    "workspace_settings", "libraries", "items", "slides", "items_fts", "schedules", "schedule_items",
+    "bibles", "bible_verses", "bible_verses_fts", "live_state_journal", "themes", "screens",
+    "audience_looks", "look_screen_rules", "timers", "props", "stage_layouts", "macros",
+    "macro_actions", "slide_actions", "audio_buses", "audio_tracks", "ccli_usage_log",
+    "ecosystem_settings", "screen_warps", "app_settings",
+};
+
+// items_fts row(s) rebuilt from the base tables. Scripture schedule entries are not library items
+// and have never been indexed.
+constexpr const char* kItemsFtsInsertSql =
+    "INSERT INTO items_fts (item_id, title, author, lyrics) "
+    "SELECT i.id, i.title, i.author, COALESCE((SELECT GROUP_CONCAT(plain_text, ' ') FROM "
+    "  (SELECT plain_text FROM slides WHERE item_id = i.id ORDER BY sort_order ASC)), '') "
+    "FROM items i WHERE i.kind != 'scripture'";
+
+// Rows the engine and the UIs look up by fixed id, and without which nothing can be added to a
+// library: default schedule, song / scripture libraries, themes, screens, looks, timers, stage
+// layout, audio buses. Structure only: sample songs, verses, props and macros are seed_demo_data().
+// kEssentialRowsPresentSql must name every row inserted here (it lets an open stay read-only).
+constexpr const char* kEssentialRowsSql = R"SQL(
+INSERT INTO libraries (id, name, kind, sort_order)
+    SELECT 'lib_worship', 'Worship Songs', 'songs', 0
+    WHERE NOT EXISTS (SELECT 1 FROM libraries WHERE id = 'lib_worship' OR LOWER(name) = 'worship songs');
+INSERT OR IGNORE INTO libraries (id, name, kind, sort_order) VALUES
+    ('lib_scripture', 'Scripture Readings', 'presentations', 1);
+
+INSERT INTO schedules (id, name, folder_path, service_date)
+    SELECT 'sched_sunday', 'Sunday Morning Service', '2026', '2026-12-06'
+    WHERE NOT EXISTS (SELECT 1 FROM schedules);
+
+INSERT OR IGNORE INTO themes (id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow) VALUES
+    ('theme_fullscreen', 'Sanctuary Full-Screen', 'fullscreen', 0.062, '#F8FAFC', '#00000000', 0, 1),
+    ('theme_lower_third', 'Livestream Lower-Third (Alpha Key)', 'lower_third', 0.044, '#F8FAFC', '#0B0D12CC', 1, 1),
+    ('theme_scripture', 'Scripture Editorial', 'scripture', 0.052, '#F8FAFC', '#0B0D1280', 0, 1);
+
+INSERT OR IGNORE INTO screens (id, name, role, display_index, width, height, sort_order) VALUES
+    ('screen_main', 'Main Sanctuary', 'audience', -1, 1920, 1080, 0),
+    ('screen_livestream', 'Livestream Lower-Third', 'livestream', -1, 1920, 1080, 1),
+    ('screen_lobby', 'Lobby Announcements', 'lobby', -1, 1920, 1080, 2);
+
+INSERT OR IGNORE INTO audience_looks (id, name, is_active) VALUES
+    ('look_worship', 'Worship (Full + Stream Lower-Third)', 1),
+    ('look_sermon', 'Sermon (Full-Screen Everywhere)', 0),
+    ('look_clean', 'Clean Lyrics (No Background Media)', 0);
+
+-- Layer bitmasks: ScreenColor(1) VideoIn(2) Media(4) Slide(8) Announce(16) Props(32) Messages(64) Mask(128)
+INSERT OR IGNORE INTO look_screen_rules (look_id, screen_id, layers_mask, override_theme_id) VALUES
+    ('look_worship', 'screen_main', 239, 'theme_fullscreen'),
+    ('look_worship', 'screen_livestream', 104, 'theme_lower_third'),
+    ('look_worship', 'screen_lobby', 49, 'theme_fullscreen'),
+    ('look_sermon', 'screen_main', 239, 'theme_fullscreen'),
+    ('look_sermon', 'screen_livestream', 239, 'theme_fullscreen'),
+    ('look_sermon', 'screen_lobby', 49, 'theme_fullscreen'),
+    ('look_clean', 'screen_main', 233, 'theme_fullscreen'),
+    ('look_clean', 'screen_livestream', 104, 'theme_lower_third'),
+    ('look_clean', 'screen_lobby', 49, 'theme_fullscreen');
+
+INSERT OR IGNORE INTO timers (id, name, kind, duration_seconds, allow_overrun) VALUES
+    ('timer_countdown', 'Service Countdown', 'countdown', 300, 1),
+    ('timer_sermon', 'Sermon Timer', 'elapsed', 0, 1);
+
+INSERT OR IGNORE INTO stage_layouts (id, name, show_current_slide, show_next_slide, show_notes, show_clock, show_timer, show_stage_message, is_active) VALUES
+    ('stage_worship', 'Worship & Band Confidence', 1, 1, 1, 1, 1, 1, 1);
+
+INSERT OR IGNORE INTO audio_buses (id, name, channel_start, channel_count, gain_db, muted) VALUES
+    ('bus_foh', 'FOH Main L/R (Ch 1-2)', 1, 2, 0.0, 0),
+    ('bus_stream', 'Livestream Mix-Minus (Ch 3-4)', 3, 2, 0.0, 0),
+    ('bus_stage', 'Stage / In-Ears Guide (Ch 5-6)', 5, 2, -3.0, 0);
+)SQL";
+
+constexpr const char* kEssentialRowsPresentSql =
+    "SELECT EXISTS (SELECT 1 FROM libraries WHERE id = 'lib_worship' OR LOWER(name) = 'worship songs')"
+    " AND EXISTS (SELECT 1 FROM libraries WHERE id = 'lib_scripture')"
+    " AND EXISTS (SELECT 1 FROM schedules)"
+    " AND (SELECT COUNT(*) FROM themes WHERE id IN ('theme_fullscreen', 'theme_lower_third', 'theme_scripture')) = 3"
+    " AND (SELECT COUNT(*) FROM screens WHERE id IN ('screen_main', 'screen_livestream', 'screen_lobby')) = 3"
+    " AND (SELECT COUNT(*) FROM audience_looks WHERE id IN ('look_worship', 'look_sermon', 'look_clean')) = 3"
+    " AND (SELECT COUNT(*) FROM look_screen_rules WHERE look_id IN ('look_worship', 'look_sermon', 'look_clean')"
+    "      AND screen_id IN ('screen_main', 'screen_livestream', 'screen_lobby')) = 9"
+    " AND (SELECT COUNT(*) FROM timers WHERE id IN ('timer_countdown', 'timer_sermon')) = 2"
+    " AND EXISTS (SELECT 1 FROM stage_layouts WHERE id = 'stage_worship')"
+    " AND (SELECT COUNT(*) FROM audio_buses WHERE id IN ('bus_foh', 'bus_stream', 'bus_stage')) = 3;";
+
+// Startup may wait for another connection (nothing is on screen yet). Once the show is running no
+// write may wait for another program: every write happens under the engine mutex, so a wait
+// freezes the render path (see Database::on_busy() for the one bounded exception).
+constexpr int kStartupBusyTimeoutMs = 3000;
+
+// store_bible_verses_detached(): how much one of its transactions writes (each stays well under
+// a millisecond), how long a write on the library connection waits for one, and how long the
+// import itself waits for the write lock.
+constexpr int kDetachedTxnVerses = 128;
+constexpr auto kDetachedTxnBudget = std::chrono::microseconds(500);
+constexpr const char* kDetachedMergeStepSql = "INSERT INTO bible_verses_fts(bible_verses_fts, rank) VALUES('merge', 32);";
+constexpr const char* kFtsAutomergeOffSql = "INSERT INTO bible_verses_fts(bible_verses_fts, rank) VALUES('automerge', 0);";
+constexpr const char* kFtsAutomergeOnSql = "INSERT INTO bible_verses_fts(bible_verses_fts, rank) VALUES('automerge', 4);";  // FTS5's default
+constexpr auto kMaxWaitForDetachedTxn = std::chrono::milliseconds(2);
+constexpr auto kDetachedLockTimeout = std::chrono::seconds(10);
+constexpr int kWalCheckpointFrames = 1000;  // SQLite's own default for wal_autocheckpoint
+
+// Durability settings of every connection to a library; the reasons are in Database::open().
+#ifdef __APPLE__
+#define PREZENT_SQLITE_SYNCHRONOUS "FULL"
+#else
+#define PREZENT_SQLITE_SYNCHRONOUS "NORMAL"
+#endif
+constexpr const char* kDurabilityPragmas =
+    "PRAGMA synchronous=" PREZENT_SQLITE_SYNCHRONOUS ";"
+    "PRAGMA checkpoint_fullfsync=ON;"
+    "PRAGMA temp_store=MEMORY;"
+    "PRAGMA mmap_size=0;";
+#undef PREZENT_SQLITE_SYNCHRONOUS
+
+std::filesystem::path utf8_path(const std::string& utf8) {
+    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+}
+
+// Which recovery a failed open should offer, from the SQLite result code that stopped it.
+PrezentCreateError classify_sqlite_failure(int rc) {
+    switch (rc & 0xff) {
+        case SQLITE_NOTADB:
+        case SQLITE_CORRUPT:
+            return PREZENT_CREATE_ERR_CORRUPT;
+        case SQLITE_READONLY:
+        case SQLITE_PERM:
+            return PREZENT_CREATE_ERR_READ_ONLY;
+        default:
+            return PREZENT_CREATE_ERR_IO;
+    }
+}
+
+// Takes the exclusive advisory lock on "<canonical_parent>/<filename>.lock". Returns -1 with
+// `error` and `code` set when another process holds it or the lock file cannot be created. The
+// lock dies with the process, so a crash never leaves the library locked.
+intptr_t lock_library(const std::string& db_path, std::string& error, PrezentCreateError& code) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path raw_fs = utf8_path(db_path);
+    if (fs::is_directory(raw_fs, ec)) {
+        error = "cannot open library '" + db_path + "': path is a directory";
+        code = PREZENT_CREATE_ERR_IO;
+        return -1;
+    }
+    // Canonicalize the parent directory so symlinks to the same library file resolve to the same lock.
+    fs::path abs_fs = fs::absolute(raw_fs, ec);
+    if (!ec && abs_fs.has_parent_path()) {
+        std::error_code can_ec;
+        fs::path can_parent = fs::weakly_canonical(abs_fs.parent_path(), can_ec);
+        if (!can_ec && !can_parent.empty()) abs_fs = can_parent / abs_fs.filename();
+    }
+    const auto u8_abs = abs_fs.u8string();
+    const std::string canonical_db = u8_abs.empty() ? db_path : std::string(u8_abs.begin(), u8_abs.end());
+    const std::string lock_path = canonical_db + ".lock";
+    const std::string held = "library '" + db_path + "' is already open in another running copy of Prezent";
+#ifdef _WIN32
+    const HANDLE h = CreateFileW(utf8_path(lock_path).c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD os_error = GetLastError();
+        error = "cannot create lock file '" + lock_path + "' (Windows error " + std::to_string(os_error) +
+                "); the library folder must be writable";
+        code = (os_error == ERROR_ACCESS_DENIED || os_error == ERROR_WRITE_PROTECT) ? PREZENT_CREATE_ERR_READ_ONLY
+                                                                                    : PREZENT_CREATE_ERR_IO;
+        return -1;
+    }
+    // Only "someone else holds it" refuses the open (see the POSIX branch). A lock request that
+    // cannot be granted immediately fails with ERROR_LOCK_VIOLATION, or ERROR_IO_PENDING on a
+    // handle the filesystem treats as asynchronous.
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        const DWORD os_error = GetLastError();
+        if (os_error == ERROR_LOCK_VIOLATION || os_error == ERROR_IO_PENDING) {
+            error = held;
+            code = PREZENT_CREATE_ERR_ALREADY_OPEN;
+            CloseHandle(h);
+            return -1;
+        }
+    }
+    return reinterpret_cast<intptr_t>(h);
+#else
+    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        const int os_error = errno;
+        error = "cannot create lock file '" + lock_path + "': " + std::strerror(os_error) +
+                "; the library folder must be writable";
+        code = (os_error == EACCES || os_error == EPERM || os_error == EROFS) ? PREZENT_CREATE_ERR_READ_ONLY
+                                                                             : PREZENT_CREATE_ERR_IO;
+        return -1;
+    }
+    // Only "someone else holds it" refuses the open: a filesystem without flock support must not
+    // lock the operator out of their own library. Retry EINTR so signals never drop the lock check.
+    int flock_rc = 0;
+    do {
+        flock_rc = ::flock(fd, LOCK_EX | LOCK_NB);
+    } while (flock_rc != 0 && errno == EINTR);
+    if (flock_rc != 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+        error = held;
+        code = PREZENT_CREATE_ERR_ALREADY_OPEN;
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+#endif
+}
+
+void unlock_library(intptr_t handle) {
+#ifdef _WIN32
+    CloseHandle(reinterpret_cast<HANDLE>(handle));
+#else
+    ::close(static_cast<int>(handle));
+#endif
+}
+
+// `limit * 2` overflowed (undefined behaviour) for limits above INT32_MAX / 2.
+int32_t doubled_limit(int32_t limit) {
+    return limit > std::numeric_limits<int32_t>::max() / 2 ? std::numeric_limits<int32_t>::max() : limit * 2;
+}
 
 std::string make_uid(const char* prefix) {
     static std::atomic<uint64_t> counter{1};
@@ -307,6 +537,17 @@ std::string col_text(sqlite3_stmt* stmt, int idx) {
     return txt ? reinterpret_cast<const char*>(txt) : std::string{};
 }
 
+bool is_unicode_separator_cp(uint32_t cp) {
+    // Common non-ASCII punctuation / spaces that unicode61 treats as separators:
+    // U+00A0..U+00BF (NBSP, ©, «, », ·, etc.), U+2000..U+206F (en/em dash, smart quotes, bullet, ellipsis),
+    // U+3000..U+303F (CJK punctuation), U+FE50..U+FE6F, U+FF00..U+FF0F / FF1A..FF20 / FF3B..FF40 / FF5B..FF65.
+    if (cp >= 0x00A0u && cp <= 0x00BFu) return true;
+    if (cp >= 0x2000u && cp <= 0x206Fu) return true;
+    if (cp >= 0x3000u && cp <= 0x303Fu) return true;
+    if (cp >= 0xFE50u && cp <= 0xFE6Fu) return true;
+    return false;
+}
+
 std::string sanitize_fts_query(std::string_view raw) {
     std::string out;
     std::string token;
@@ -317,12 +558,44 @@ std::string sanitize_fts_query(std::string_view raw) {
             token.clear();
         }
     };
-    for (unsigned char c : raw) {
-        if (std::isalnum(c)) {
-            token.push_back(static_cast<char>(c));
+    for (size_t i = 0; i < raw.size();) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c < 0x80) {
+            if (std::isalnum(c)) token.push_back(static_cast<char>(c));
+            else flush();
+            ++i;
+            continue;
+        }
+        // Decode UTF-8 sequence so Unicode letters ("Señor", "Großer", CJK) stay intact while
+        // Unicode punctuation (em-dash, smart quotes, bullets, copyright) cleanly splits tokens.
+        auto is_cont = [&](size_t idx) {
+            return (static_cast<unsigned char>(raw[idx]) & 0xC0u) == 0x80u;
+        };
+        size_t len = 1;
+        uint32_t cp = 0;
+        if ((c & 0xE0u) == 0xC0u && i + 1 < raw.size() && is_cont(i + 1)) {
+            len = 2;
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(raw[i + 1]) & 0x3Fu);
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < raw.size() && is_cont(i + 1) && is_cont(i + 2)) {
+            len = 3;
+            cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(raw[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(raw[i + 2]) & 0x3Fu);
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < raw.size() && is_cont(i + 1) && is_cont(i + 2) && is_cont(i + 3)) {
+            len = 4;
+            cp = ((c & 0x07u) << 18) | ((static_cast<unsigned char>(raw[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(raw[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(raw[i + 3]) & 0x3Fu);
         } else {
             flush();
+            ++i;
+            continue;
         }
+        if (is_unicode_separator_cp(cp)) {
+            flush();
+        } else {
+            token.append(raw.data() + i, len);
+        }
+        i += len;
     }
     flush();
     return out;
@@ -334,28 +607,171 @@ Database::~Database() {
     close();
 }
 
+// Rolls the transaction back on every exit path that does not reach a successful commit().
+class Database::Transaction {
+public:
+    explicit Transaction(Database& db) : db_(db), open_(db.exec_sql("BEGIN IMMEDIATE;")) {}
+    ~Transaction() {
+        // SQLite has already rolled back by itself after some errors (disk full, I/O error).
+        if (open_ && sqlite3_get_autocommit(db_.db_) == 0) {
+            sqlite3_exec(db_.db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+    }
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+
+    explicit operator bool() const { return open_; }
+    bool commit() {
+        if (!open_) return false;
+        open_ = false;  // exec_sql rolls a failed COMMIT back itself
+        return db_.exec_sql("COMMIT;");
+    }
+
+private:
+    Database& db_;
+    bool open_;
+};
+
 bool Database::open(const std::string& path) {
     close();
-    const char* target = path.empty() ? ":memory:" : path.c_str();
+    open_error_.clear();
+    open_error_code_ = PREZENT_CREATE_OK;
+    failed_writes_ = 0;
+    last_write_failed_ = false;
+    last_error_.clear();
+    last_error_rc_ = 0;
+    slides_generation_ = 0;
+    detached_txn_not_waited_for_ = 0;
+    detached_.wal_frames_checkpointed.store(0, std::memory_order_relaxed);
+    detached_.wal_frames_pending.store(0, std::memory_order_relaxed);
+    detached_.cancel_requested.store(false, std::memory_order_relaxed);
+    detached_.automerge_restore_needed.store(false, std::memory_order_relaxed);
+    if (path.empty()) {
+        return fail_open(PREZENT_CREATE_ERR_IO,
+                         "cannot open library: path is empty (pass ':memory:' for a throw-away library)");
+    }
+    in_memory_ = (path == ":memory:");
+    path_ = path;
+    if (!in_memory_) {
+        std::error_code ec;
+        const auto folder = std::filesystem::absolute(utf8_path(path), ec).parent_path();
+        if (!std::filesystem::is_directory(folder, ec)) {
+            return fail_open(PREZENT_CREATE_ERR_IO, "cannot open library '" + path + "': its folder does not exist");
+        }
+        // Two running copies on one library overwrite each other's crash journal and block each
+        // other's writes. The second one must fail fast and say why.
+        PrezentCreateError lock_code = PREZENT_CREATE_ERR_IO;
+        instance_lock_ = lock_library(path, open_error_, lock_code);
+        if (instance_lock_ == -1) {
+            open_error_code_ = lock_code;
+            return false;
+        }
+    }
     const int rc = sqlite3_open_v2(
-        target,
+        path_.c_str(),
         &db_,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
         nullptr);
     if (rc != SQLITE_OK) {
+        return fail_open(classify_sqlite_failure(rc),
+                         "cannot open library '" + path_ + "': " + (db_ ? sqlite3_errmsg(db_) : sqlite3_errstr(rc)));
+    }
+    // SQLite silently falls back to a read-only handle; a show run on it would save nothing.
+    if (sqlite3_db_readonly(db_, "main") == 1) {
+        return fail_open(PREZENT_CREATE_ERR_READ_ONLY,
+                         "library '" + path_ + "' is read-only (check the file's permissions); nothing could be saved");
+    }
+    sqlite3_busy_timeout(db_, kStartupBusyTimeoutMs);
+    // Verify WAL mode actually took effect on on-disk libraries (SQLite returns the active journal
+    // mode row; on read-only/network filesystems it can silently stay in "delete").
+    {
+        sqlite3_stmt* jm = nullptr;
+        const int jm_rc = sqlite3_prepare_v2(db_, "PRAGMA journal_mode=WAL;", -1, &jm, nullptr);
+        if (jm_rc != SQLITE_OK) {
+            std::string message = "cannot use '" + path_ + "' as a Prezent library: " + sqlite3_errmsg(db_);
+            return fail_open(classify_sqlite_failure(jm_rc), std::move(message));
+        }
+        std::string mode;
+        const int step_rc = sqlite3_step(jm);
+        if (step_rc == SQLITE_ROW) mode = col_text(jm, 0);
+        sqlite3_finalize(jm);
+        if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
+            std::string message = "cannot use '" + path_ + "' as a Prezent library: " + sqlite3_errmsg(db_);
+            return fail_open(classify_sqlite_failure(step_rc), std::move(message));
+        }
+        if (!in_memory_ && mode != "wal" && mode != "WAL") {
+            return fail_open(PREZENT_CREATE_ERR_IO,
+                             "library '" + path_ + "' could not enable WAL journal mode (SQLite reported '" + mode + "')");
+        }
+    }
+    char* err = nullptr;
+    const std::string pragmas = std::string(kDurabilityPragmas) +
+                                "PRAGMA cache_size=-16000;"
+                                "PRAGMA foreign_keys=ON;";
+    const int pragma_rc = sqlite3_exec(db_, pragmas.c_str(), nullptr, nullptr, &err);
+    if (pragma_rc != SQLITE_OK) {
+        std::string message = "cannot use '" + path_ + "' as a Prezent library: " + (err ? err : sqlite3_errmsg(db_));
+        sqlite3_free(err);
+        return fail_open(classify_sqlite_failure(pragma_rc), std::move(message));
+    }
+    // Catch damaged B-tree pages on startup before the show begins (sub-millisecond on typical
+    // church libraries; returns a single row "ok" on healthy databases).
+    if (!in_memory_) {
+        sqlite3_stmt* qc = nullptr;
+        const int qc_rc = sqlite3_prepare_v2(db_, "PRAGMA quick_check(1);", -1, &qc, nullptr);
+        if (qc_rc != SQLITE_OK) {
+            return fail_open(classify_sqlite_failure(qc_rc),
+                             "cannot verify library '" + path_ + "': " + sqlite3_errmsg(db_));
+        }
+        std::string qc_res;
+        const int qc_step = sqlite3_step(qc);
+        if (qc_step == SQLITE_ROW) qc_res = col_text(qc, 0);
+        sqlite3_finalize(qc);
+        if (qc_step != SQLITE_ROW) {
+            return fail_open(classify_sqlite_failure(qc_step),
+                             "cannot verify library '" + path_ + "': " + sqlite3_errmsg(db_));
+        }
+        if (qc_res != "ok") {
+            return fail_open(PREZENT_CREATE_ERR_CORRUPT,
+                             "library '" + path_ + "' failed integrity check: " + qc_res);
+        }
+    }
+    // A writable file is not the whole story: in a folder that cannot be written SQLite cannot
+    // create the -wal/-shm files, so reads work and every write of the session would be lost.
+    // (A write lock held by someone else is not a reason to refuse or to wait: that passes.)
+    sqlite3_busy_timeout(db_, 0);
+    const int probe_rc = in_memory_ ? SQLITE_OK : sqlite3_exec(db_, "BEGIN IMMEDIATE; ROLLBACK;", nullptr, nullptr, nullptr);
+    sqlite3_busy_timeout(db_, kStartupBusyTimeoutMs);
+    const int probe_primary = probe_rc & 0xff;
+    if (probe_primary == SQLITE_READONLY || probe_primary == SQLITE_CANTOPEN) {
+        return fail_open(PREZENT_CREATE_ERR_READ_ONLY,
+                         "library '" + path_ + "' cannot be written (check the permissions of its folder): " +
+                             sqlite3_errmsg(db_));
+    }
+    if (probe_primary == SQLITE_FULL || probe_primary == SQLITE_IOERR || probe_primary == SQLITE_CORRUPT || probe_primary == SQLITE_NOTADB) {
+        return fail_open(classify_sqlite_failure(probe_rc),
+                         "library '" + path_ + "' failed writeability probe: " + sqlite3_errmsg(db_));
+    }
+    if (!init_schema()) {
         close();
         return false;
     }
-    sqlite3_busy_timeout(db_, 3000);
-    // High-performance crash-safe SQLite configuration for sub-1s startup & low memory churn
-    exec_sql(
-        "PRAGMA journal_mode=WAL;"
-        "PRAGMA synchronous=NORMAL;"
-        "PRAGMA temp_store=MEMORY;"
-        "PRAGMA mmap_size=67108864;"
-        "PRAGMA cache_size=-16000;"
-        "PRAGMA foreign_keys=ON;");
-    return init_schema();
+    finish_interrupted_bible_import();
+    if (!ensure_essential_rows()) {
+        return fail_open(classify_sqlite_failure(last_error_rc_),
+                         "library '" + path_ + "' has no default schedule, screens or themes and they could not be created: " + last_error_);
+    }
+    sqlite3_busy_handler(db_, &Database::on_busy, this);
+    sqlite3_wal_hook(db_, &Database::on_wal_commit, this);
+    return true;
+}
+
+// Records why open() failed and releases everything it had acquired.
+bool Database::fail_open(PrezentCreateError code, std::string message) {
+    open_error_ = std::move(message);
+    open_error_code_ = code;
+    close();
+    return false;
 }
 
 void Database::close() {
@@ -363,38 +779,377 @@ void Database::close() {
         sqlite3_close_v2(db_);
         db_ = nullptr;
     }
+    if (instance_lock_ != -1) {
+        unlock_library(instance_lock_);
+        instance_lock_ = -1;
+    }
+}
+
+bool Database::is_read_only() const {
+    return db_ && sqlite3_db_readonly(db_, "main") == 1;
+}
+
+bool Database::quarantine(const std::string& path, std::string* out_new_path, std::string* out_error) {
+    namespace fs = std::filesystem;
+    const auto fail = [&](std::string message) {
+        if (out_error) *out_error = std::move(message);
+        return false;
+    };
+    std::error_code ec;
+    if (path.empty() || !fs::is_regular_file(utf8_path(path), ec)) return fail("'" + path + "' is not a file");
+    // Never pull a library out from under a running engine.
+    std::string lock_error;
+    PrezentCreateError lock_code = PREZENT_CREATE_ERR_IO;
+    const intptr_t lock = lock_library(path, lock_error, lock_code);
+    if (lock == -1) return fail(lock_error);
+
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &now);
+#else
+    gmtime_r(&now, &utc);
+#endif
+    char stamp[32]{};
+    std::strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%SZ", &utc);
+    // The -wal/-shm/-journal sidecars must travel with the file: a stale WAL or rollback journal
+    // left behind would be replayed into the fresh library created at the old path.
+    const char* const suffixes[] = {"", "-wal", "-shm", "-journal"};
+    const auto target_collides = [&](const std::string& base) {
+        for (const char* suf : suffixes) {
+            std::error_code ex_ec;
+            if (fs::exists(utf8_path(base + suf), ex_ec)) return true;
+        }
+        return false;
+    };
+    std::string target = path + ".corrupt-" + stamp;
+    // rename() replaces an existing file: never overwrite an earlier quarantine or sidecar from the same second.
+    for (int n = 2; target_collides(target); ++n) {
+        target = path + ".corrupt-" + stamp + "-" + std::to_string(n);
+    }
+
+    size_t moved = 0;
+    ec.clear();
+    for (; moved < 4; ++moved) {
+        const fs::path from = utf8_path(path + suffixes[moved]);
+        std::error_code exists_ec;
+        if (!fs::exists(from, exists_ec)) continue;
+        fs::rename(from, utf8_path(target + suffixes[moved]), ec);
+        if (ec) break;
+    }
+    if (ec) {
+        const std::string reason = ec.message();
+        for (size_t i = 0; i < moved; ++i) {  // put back what was already moved
+            std::error_code undo_ec;
+            fs::rename(utf8_path(target + suffixes[i]), utf8_path(path + suffixes[i]), undo_ec);
+        }
+        unlock_library(lock);
+        return fail("cannot move '" + path + suffixes[moved] + "' aside: " + reason);
+    }
+    unlock_library(lock);
+    if (out_new_path) *out_new_path = target;
+    return true;
+}
+
+void Database::note_write_result(int rc) {
+    if (rc == SQLITE_OK || rc == SQLITE_DONE) {
+        last_write_failed_ = false;
+        return;
+    }
+    // Rejected input (duplicate key, dangling reference, oversized value) says nothing about
+    // whether the library can still be saved.
+    const int primary = rc & 0xff;
+    if (primary == SQLITE_CONSTRAINT || primary == SQLITE_TOOBIG) return;
+    ++failed_writes_;
+    last_write_failed_ = true;
+    last_error_ = sqlite3_errmsg(db_);
+    last_error_rc_ = rc;
+}
+
+void Database::note_external_write_error(int rc, std::string message) {
+    const int primary = rc & 0xff;
+    if (rc == SQLITE_OK || rc == SQLITE_DONE || primary == SQLITE_CONSTRAINT || primary == SQLITE_TOOBIG) return;
+    ++failed_writes_;
+    last_write_failed_ = true;
+    last_error_ = std::move(message);
+    last_error_rc_ = rc;
+}
+
+bool Database::prepare_write(const char* sql, sqlite3_stmt** out) {
+    if (!db_) return false;
+    const int rc = sqlite3_prepare_v2(db_, sql, -1, out, nullptr);
+    if (rc != SQLITE_OK) {
+        note_write_result(rc);
+        return false;
+    }
+    return true;
+}
+
+bool Database::step_done(sqlite3_stmt* stmt) {
+    const int rc = sqlite3_step(stmt);
+    note_write_result(rc);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::can_write_now() {
+    if (!db_ || sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return true;
+}
+
+void Database::set_busy_timeout_ms(int32_t ms) {
+    if (db_) sqlite3_busy_timeout(db_, ms);
+}
+
+// SQLite calls this when a write on the library connection finds the write lock taken. Another
+// program holding it is never waited for (the caller holds the engine mutex). Our own detached
+// Bible import holds it for one short transaction at a time, and waiting for that one, briefly,
+// is what lets an edit made during an import succeed instead of failing with SQLITE_BUSY.
+int Database::on_busy(void* self, int attempts) {
+    Database& db = *static_cast<Database*>(self);
+    if (!db.detached_.active || attempts >= 3) return 0;
+    const uint64_t txn = db.detached_.txn_seq;
+    if (txn == db.detached_txn_not_waited_for_) return 0;  // a slow one costs the live path one wait, not one per write
+    if (db.detached_.txn_mu.try_lock_for(kMaxWaitForDetachedTxn)) {
+        db.detached_.txn_mu.unlock();
+        return 1;
+    }
+    db.detached_txn_not_waited_for_ = txn;
+    return 0;
+}
+
+// Never checkpoint synchronously inside the commit hook (it runs under ShowEngine::mu_ on live
+// slide changes and calls F_FULLFSYNC on macOS). Record the WAL size here and let ShowEngine's
+// background retry thread run SQLITE_CHECKPOINT_PASSIVE on a separate connection outside mu_.
+int Database::on_wal_commit(void* self, sqlite3*, const char*, int wal_frames) {
+    DetachedWriteState& shared = static_cast<Database*>(self)->detached_;
+    if (shared.active.load(std::memory_order_relaxed)) return SQLITE_OK;
+    if (wal_frames < shared.wal_frames_checkpointed.load(std::memory_order_relaxed)) {
+        shared.wal_frames_checkpointed.store(0, std::memory_order_relaxed);
+    }
+    shared.wal_frames_pending.store(wal_frames, std::memory_order_relaxed);
+    return SQLITE_OK;
+}
+
+bool Database::needs_wal_checkpoint() const {
+    if (in_memory_ || path_.empty() || detached_.active.load(std::memory_order_relaxed)) return false;
+    const int pending = detached_.wal_frames_pending.load(std::memory_order_relaxed);
+    const int ckpt = detached_.wal_frames_checkpointed.load(std::memory_order_relaxed);
+    return pending >= kWalCheckpointFrames && (pending - ckpt) >= kWalCheckpointFrames;
+}
+
+bool Database::checkpoint_wal_detached() {
+    if (!needs_wal_checkpoint()) return true;
+    sqlite3* ckpt_db = nullptr;
+    int rc = sqlite3_open_v2(path_.c_str(), &ckpt_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nullptr);
+    if (rc != SQLITE_OK || !ckpt_db) {
+        if (ckpt_db) sqlite3_close(ckpt_db);
+        return false;
+    }
+    sqlite3_busy_timeout(ckpt_db, 0);
+    sqlite3_exec(ckpt_db, "PRAGMA checkpoint_fullfsync=ON;", nullptr, nullptr, nullptr);
+    int log_frames = 0;
+    int ckpt_frames = 0;
+    rc = sqlite3_wal_checkpoint_v2(ckpt_db, nullptr, SQLITE_CHECKPOINT_PASSIVE, &log_frames, &ckpt_frames);
+    sqlite3_close(ckpt_db);
+    if (rc != SQLITE_OK) return false;
+    detached_.wal_frames_checkpointed.store(std::max(0, ckpt_frames), std::memory_order_relaxed);
+    if (log_frames <= ckpt_frames) {
+        detached_.wal_frames_pending.store(std::max(0, ckpt_frames), std::memory_order_relaxed);
+        return true;
+    }
+    // A reader pinned older frames; keep pending updated so the caller backs off and retries later.
+    detached_.wal_frames_pending.store(log_frames, std::memory_order_relaxed);
+    return false;
+}
+
+bool Database::restore_fts_automerge_if_needed() {
+    if (!detached_.automerge_restore_needed.load(std::memory_order_acquire)) return true;
+    if (!db_) return false;
+    if (exec_sql(kFtsAutomergeOnSql)) {
+        detached_.automerge_restore_needed.store(false, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+uint64_t Database::slides_epoch() const {
+    uint64_t foreign_commits = 0;
+    sqlite3_stmt* st = nullptr;
+    if (db_ && sqlite3_prepare_v2(db_, "PRAGMA data_version;", -1, &st, nullptr) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        foreign_commits = static_cast<uint64_t>(sqlite3_column_int64(st, 0));
+    }
+    sqlite3_finalize(st);
+    return foreign_commits + slides_generation_;  // both only ever increase
 }
 
 bool Database::exec_sql(const char* sql) {
     if (!db_) return false;
-    char* err = nullptr;
-    const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
-    if (err) {
-        sqlite3_free(err);
+    const bool was_autocommit = sqlite3_get_autocommit(db_) != 0;
+    const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, nullptr);
+    // Record the reason before the rollback below replaces the connection's error message.
+    // (Success is not recorded here: a BEGIN or ROLLBACK that works proves nothing was saved.)
+    if (rc != SQLITE_OK) note_write_result(rc);
+    // sqlite3_exec stops at the first failing statement. If this script opened a transaction
+    // (BEGIN ... COMMIT) or was a COMMIT that failed, the connection is left inside a transaction
+    // that nothing will ever commit: every later write would appear to succeed and then vanish
+    // when the app exits. Always leave the connection in autocommit mode on failure.
+    if (rc != SQLITE_OK && sqlite3_get_autocommit(db_) == 0 &&
+        (was_autocommit || std::strncmp(sql, "COMMIT", 6) == 0)) {
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     }
     return rc == SQLITE_OK;
 }
 
+bool Database::add_column_if_missing(const char* table, const char* column, const char* declaration) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2;", -1, &st, nullptr) != SQLITE_OK) {
+        note_write_result(sqlite3_errcode(db_));
+        return false;
+    }
+    sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, column, -1, SQLITE_STATIC);
+    const bool present = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    if (present) return true;
+    const std::string sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + declaration + ";";
+    return exec_sql(sql.c_str());
+}
+
+bool Database::apply_schema_v2() {
+    // Phase 0 databases predate live_state_journal.active_media_path.
+    return exec_sql(kBaselineSchemaSql) &&
+           add_column_if_missing("live_state_journal", "active_media_path", "TEXT NOT NULL DEFAULT ''");
+}
+
+// Idempotent part of version 3, shared by the migration and by the missing-table repair.
+bool Database::ensure_v3_objects() {
+    // app_settings used to be created lazily by get_setting()/set_setting().
+    return exec_sql("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);") &&
+           add_column_if_missing("live_state_journal", "announcement_text", "TEXT NOT NULL DEFAULT ''") &&
+           add_column_if_missing("live_state_journal", "active_message_text", "TEXT NOT NULL DEFAULT ''") &&
+           add_column_if_missing("live_state_journal", "message_expires_at_ms", "INTEGER NOT NULL DEFAULT 0") &&
+           add_column_if_missing("live_state_journal", "mask_enabled", "INTEGER NOT NULL DEFAULT 0") &&
+           add_column_if_missing("live_state_journal", "live_video_input_enabled", "INTEGER NOT NULL DEFAULT 0") &&
+           add_column_if_missing("live_state_journal", "timers_state", "TEXT NOT NULL DEFAULT ''");
+}
+
+// Both FTS indexes are derived data. bible_verses_fts rows carry rowid == bible_verses.id so a
+// verse's index row can be replaced without scanning the whole index.
+bool Database::rebuild_search_indexes() {
+    const std::string sql = std::string(
+        "DROP TABLE IF EXISTS bible_verses_fts;"
+        "CREATE VIRTUAL TABLE bible_verses_fts USING fts5("
+        "    bible_id UNINDEXED, book_num UNINDEXED, chapter UNINDEXED, verse UNINDEXED, text, tokenize = 'unicode61');"
+        "INSERT INTO bible_verses_fts (rowid, bible_id, book_num, chapter, verse, text) "
+        "    SELECT id, bible_id, book_num, chapter, verse, text FROM bible_verses;"
+        "DROP TABLE IF EXISTS items_fts;"
+        "CREATE VIRTUAL TABLE items_fts USING fts5(item_id UNINDEXED, title, author, lyrics, tokenize = 'unicode61');") +
+        kItemsFtsInsertSql + ";";
+    return exec_sql(sql.c_str());
+}
+
+bool Database::apply_schema_v3() {
+    // schema_migrations was written and never read; PRAGMA user_version is the only version record.
+    // Rebuilding the indexes aligns verse rowids and drops lyrics left stale by old slide edits.
+    return ensure_v3_objects() && exec_sql("DROP TABLE IF EXISTS schema_migrations;") && rebuild_search_indexes();
+}
+
 bool Database::init_schema() {
-    // Fast-path: skip 200+ lines of DDL & migration checks once schema v2 is already initialized!
-    int32_t user_version = 0;
+    int32_t user_version = -1;
     {
         sqlite3_stmt* st = nullptr;
-        if (sqlite3_prepare_v2(db_, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK) {
-            if (sqlite3_step(st) == SQLITE_ROW) {
-                user_version = sqlite3_column_int(st, 0);
-            }
-            sqlite3_finalize(st);
+        if (sqlite3_prepare_v2(db_, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            user_version = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    if (user_version < 0) {
+        open_error_code_ = classify_sqlite_failure(sqlite3_errcode(db_));
+        open_error_ = "cannot read library '" + path_ + "': " + sqlite3_errmsg(db_);
+        return false;
+    }
+    // A newer build may have changed tables this build writes to; running on it would corrupt
+    // the library or silently lose every write.
+    if (user_version > kSchemaVersion) {
+        open_error_code_ = PREZENT_CREATE_ERR_NEWER_SCHEMA;
+        open_error_ = "library '" + path_ + "' was saved by a newer version of Prezent (schema " +
+                      std::to_string(user_version) + ", this build supports up to " +
+                      std::to_string(kSchemaVersion) + "); update Prezent to open it";
+        return false;
+    }
+
+    struct Step {
+        int32_t version;
+        bool (Database::*apply)();
+    };
+    static constexpr Step kSteps[] = {
+        {2, &Database::apply_schema_v2},
+        {3, &Database::apply_schema_v3},
+    };
+    // Each step commits together with its version number: a crash mid-upgrade leaves the library
+    // at the previous version, never half-migrated.
+    for (const Step& step : kSteps) {
+        if (user_version >= step.version) continue;
+        const std::string set_version = "PRAGMA user_version = " + std::to_string(step.version) + ";";
+        Transaction txn(*this);
+        if (!txn || !(this->*step.apply)() || !exec_sql(set_version.c_str()) || !txn.commit()) {
+            open_error_code_ = classify_sqlite_failure(last_error_rc_);
+            open_error_ = "cannot upgrade library '" + path_ + "' to schema " + std::to_string(step.version) +
+                          ": " + last_error_;
+            return false;
+        }
+        user_version = step.version;
+    }
+
+    // The version number alone does not prove the tables exist (damaged file, external tool).
+    std::string names;
+    for (const char* table : kRequiredTables) {
+        names += names.empty() ? "'" : ",'";
+        names += table;
+        names += "'";
+    }
+    const std::string count_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (" + names + ");";
+    int present = -1;
+    {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, count_sql.c_str(), -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+            present = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    if (present < 0) {
+        open_error_code_ = classify_sqlite_failure(sqlite3_errcode(db_));
+        open_error_ = "cannot read library '" + path_ + "': " + sqlite3_errmsg(db_);
+        return false;
+    }
+    if (present != static_cast<int>(std::size(kRequiredTables))) {
+        Transaction txn(*this);
+        if (!txn || !exec_sql(kBaselineSchemaSql) || !ensure_v3_objects() || !rebuild_search_indexes() || !txn.commit()) {
+            open_error_code_ = classify_sqlite_failure(last_error_rc_);
+            open_error_ = "library '" + path_ + "' is missing tables that could not be recreated: " + last_error_;
+            return false;
         }
     }
-    if (user_version >= 2) {
-        return true;
-    }
-    if (!exec_sql(kInitialSchemaSql)) return false;
-    // Forward migration: add active_media_path to older Phase 0 databases if missing
-    exec_sql("ALTER TABLE live_state_journal ADD COLUMN active_media_path TEXT NOT NULL DEFAULT '';");
-    exec_sql("PRAGMA user_version = 2;");
+    ++slides_generation_;
     return true;
+}
+
+// Every opened library can have songs created, scheduled and shown without seed_demo_data().
+// Adds what is missing and never changes a row that exists.
+bool Database::ensure_essential_rows() {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, kEssentialRowsPresentSql, -1, &st, nullptr) != SQLITE_OK) {
+        note_write_result(sqlite3_errcode(db_));
+        return false;
+    }
+    const bool present = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) != 0;
+    sqlite3_finalize(st);
+    if (present) return true;  // the usual case: no write, so no write lock is needed to open
+    Transaction txn(*this);
+    return txn && exec_sql(kEssentialRowsSql) && txn.commit();
 }
 
 bool Database::seed_demo_data() {
@@ -411,7 +1166,7 @@ bool Database::seed_demo_data() {
                 "AND (SELECT COUNT(*) FROM themes) > 0 "
                 "AND (SELECT COUNT(*) FROM bible_verses) > 0 "
                 "AND (SELECT COUNT(*) FROM macros) > 0, "
-                "(SELECT COUNT(*) FROM bible_verses WHERE bible_id = 'bible_bsb') >= 60;",
+                "(SELECT COUNT(*) FROM bible_verses WHERE bible_id = (SELECT id FROM bibles WHERE abbreviation = 'BSB')) >= 60;",
                 -1, &st, nullptr) == SQLITE_OK) {
             if (sqlite3_step(st) == SQLITE_ROW) {
                 already_seeded = (sqlite3_column_int(st, 0) != 0);
@@ -422,13 +1177,17 @@ bool Database::seed_demo_data() {
         }
     }
 
+    // A translation's verses live under whatever id its `bibles` row holds (an import through
+    // store_bible_verses_detached() gives it a new one), so the rows below are filed by
+    // abbreviation; their first column only says which translation they belong to.
     auto seed_starter_bsb = [&]() -> bool {
         const char* bsb_sql = R"SQL(
 BEGIN IMMEDIATE;
 INSERT OR IGNORE INTO bibles (id, abbreviation, name, language, license, copyright_notice) VALUES
     ('bible_bsb', 'BSB', 'Berean Standard Bible', 'en', 'CC0 Public Domain', 'Berean Standard Bible (BSB) — Public Domain (CC0)');
 
-INSERT OR IGNORE INTO bible_verses (bible_id, book_num, chapter, verse, text) VALUES
+INSERT OR IGNORE INTO bible_verses (bible_id, book_num, chapter, verse, text)
+SELECT (SELECT id FROM bibles WHERE abbreviation = 'BSB'), column2, column3, column4, column5 FROM (VALUES
     ('bible_bsb', 1, 1, 1, 'In the beginning God created the heavens and the earth.'),
     ('bible_bsb', 1, 1, 2, 'Now the earth was formless and void, and darkness was over the surface of the deep. And the Spirit of God was hovering over the surface of the waters.'),
     ('bible_bsb', 1, 1, 3, 'And God said, "Let there be light," and there was light.'),
@@ -521,19 +1280,21 @@ INSERT OR IGNORE INTO bible_verses (bible_id, book_num, chapter, verse, text) VA
     ('bible_bsb', 62, 1, 9, 'If we confess our sins, He is faithful and just to forgive us our sins and to cleanse us from all unrighteousness.'),
     ('bible_bsb', 62, 4, 8, 'Whoever does not love does not know God, because God is love.'),
     ('bible_bsb', 62, 4, 19, 'We love because He first loved us.'),
-    ('bible_bsb', 66, 21, 4, 'He will wipe away every tear from their eyes, and there will be no more death or mourning or crying or pain, for the former things have passed away.');
+    ('bible_bsb', 66, 21, 4, 'He will wipe away every tear from their eyes, and there will be no more death or mourning or crying or pain, for the former things have passed away.'));
 
-DELETE FROM bible_verses_fts WHERE bible_id = 'bible_bsb';
-INSERT INTO bible_verses_fts (bible_id, book_num, chapter, verse, text)
-    SELECT bible_id, book_num, chapter, verse, text FROM bible_verses WHERE bible_id = 'bible_bsb';
+DELETE FROM bible_verses_fts WHERE rowid IN (SELECT id FROM bible_verses WHERE bible_id = (SELECT id FROM bibles WHERE abbreviation = 'BSB'));
+INSERT INTO bible_verses_fts (rowid, bible_id, book_num, chapter, verse, text)
+    SELECT id, bible_id, book_num, chapter, verse, text FROM bible_verses WHERE bible_id = (SELECT id FROM bibles WHERE abbreviation = 'BSB');
 COMMIT;
 )SQL";
         return exec_sql(bsb_sql);
     };
 
+    ++slides_generation_;
     if (already_seeded) {
         return seed_starter_bsb();
     }
+    if (!ensure_essential_rows()) return false;  // the sample rows below refer to them
 
     const char* sql = R"SQL(
 BEGIN IMMEDIATE;
@@ -580,7 +1341,8 @@ INSERT OR IGNORE INTO bibles (id, abbreviation, name, language, license, copyrig
     ('bible_bsb', 'BSB', 'Berean Standard Bible', 'en', 'CC0 Public Domain', 'Berean Standard Bible (BSB) — Public Domain (CC0)'),
     ('bible_web', 'WEB', 'World English Bible', 'en', 'Public Domain', 'World English Bible (WEB) — Public Domain');
 
-INSERT OR IGNORE INTO bible_verses (bible_id, book_num, chapter, verse, text) VALUES
+INSERT OR IGNORE INTO bible_verses (bible_id, book_num, chapter, verse, text)
+SELECT (SELECT id FROM bibles WHERE abbreviation = UPPER(SUBSTR(column1, 7))), column2, column3, column4, column5 FROM (VALUES
     ('bible_bsb', 1, 1, 1, 'In the beginning God created the heavens and the earth.'),
     ('bible_bsb', 19, 23, 1, 'The LORD is my shepherd; I shall not want.'),
     ('bible_bsb', 19, 23, 2, 'He makes me lie down in green pastures; He leads me beside quiet waters.'),
@@ -590,12 +1352,12 @@ INSERT OR IGNORE INTO bible_verses (bible_id, book_num, chapter, verse, text) VA
     ('bible_bsb', 45, 8, 28, 'And we know that God works all things together for the good of those who love Him, who are called according to His purpose.'),
     ('bible_bsb', 46, 13, 4, 'Love is patient, love is kind. It does not envy, it does not boast, it is not proud.'),
     ('bible_bsb', 46, 13, 5, 'It is not rude, it is not self-seeking, it is not easily angered, it keeps no account of wrongs.'),
-    ('bible_web', 43, 3, 16, 'For God so loved the world, that he gave his only born Son, that whoever believes in him should not perish, but have eternal life.');
+    ('bible_web', 43, 3, 16, 'For God so loved the world, that he gave his only born Son, that whoever believes in him should not perish, but have eternal life.'));
 
 -- Synchronize FTS5 indexes for demo data when empty
-DELETE FROM bible_verses_fts WHERE bible_id IN ('bible_bsb', 'bible_web');
-INSERT INTO bible_verses_fts (bible_id, book_num, chapter, verse, text)
-    SELECT bible_id, book_num, chapter, verse, text FROM bible_verses WHERE bible_id IN ('bible_bsb', 'bible_web');
+DELETE FROM bible_verses_fts WHERE rowid IN (SELECT id FROM bible_verses WHERE bible_id IN (SELECT id FROM bibles WHERE abbreviation IN ('BSB', 'WEB')));
+INSERT INTO bible_verses_fts (rowid, bible_id, book_num, chapter, verse, text)
+    SELECT id, bible_id, book_num, chapter, verse, text FROM bible_verses WHERE bible_id IN (SELECT id FROM bibles WHERE abbreviation IN ('BSB', 'WEB'));
 
 DELETE FROM items_fts WHERE item_id IN ('item_amazing_grace', 'item_be_thou_my_vision', 'item_welcome');
 INSERT INTO items_fts (item_id, title, author, lyrics)
@@ -604,46 +1366,12 @@ INSERT INTO items_fts (item_id, title, author, lyrics)
     WHERE i.id IN ('item_amazing_grace', 'item_be_thou_my_vision', 'item_welcome')
     GROUP BY i.id;
 
--- Phase 2 defaults: Themes, Multi-Screens, Audience Looks, Timers, Props & Stage Layout
-INSERT OR IGNORE INTO themes (id, name, layout_style, font_size_ratio, text_color, scrim_color, transparent_bg, draw_shadow) VALUES
-    ('theme_fullscreen', 'Sanctuary Full-Screen', 'fullscreen', 0.062, '#F8FAFC', '#00000000', 0, 1),
-    ('theme_lower_third', 'Livestream Lower-Third (Alpha Key)', 'lower_third', 0.044, '#F8FAFC', '#0B0D12CC', 1, 1),
-    ('theme_scripture', 'Scripture Editorial', 'scripture', 0.052, '#F8FAFC', '#0B0D1280', 0, 1);
-
-INSERT OR IGNORE INTO screens (id, name, role, display_index, width, height, sort_order) VALUES
-    ('screen_main', 'Main Sanctuary', 'audience', -1, 1920, 1080, 0),
-    ('screen_livestream', 'Livestream Lower-Third', 'livestream', -1, 1920, 1080, 1),
-    ('screen_lobby', 'Lobby Announcements', 'lobby', -1, 1920, 1080, 2);
-
-INSERT OR IGNORE INTO audience_looks (id, name, is_active) VALUES
-    ('look_worship', 'Worship (Full + Stream Lower-Third)', 1),
-    ('look_sermon', 'Sermon (Full-Screen Everywhere)', 0),
-    ('look_clean', 'Clean Lyrics (No Background Media)', 0);
-
--- Layer bitmasks: ScreenColor(1) VideoIn(2) Media(4) Slide(8) Announce(16) Props(32) Messages(64) Mask(128)
-INSERT OR IGNORE INTO look_screen_rules (look_id, screen_id, layers_mask, override_theme_id) VALUES
-    ('look_worship', 'screen_main', 239, 'theme_fullscreen'),
-    ('look_worship', 'screen_livestream', 104, 'theme_lower_third'),
-    ('look_worship', 'screen_lobby', 49, 'theme_fullscreen'),
-    ('look_sermon', 'screen_main', 239, 'theme_fullscreen'),
-    ('look_sermon', 'screen_livestream', 239, 'theme_fullscreen'),
-    ('look_sermon', 'screen_lobby', 49, 'theme_fullscreen'),
-    ('look_clean', 'screen_main', 233, 'theme_fullscreen'),
-    ('look_clean', 'screen_livestream', 104, 'theme_lower_third'),
-    ('look_clean', 'screen_lobby', 49, 'theme_fullscreen');
-
-INSERT OR IGNORE INTO timers (id, name, kind, duration_seconds, allow_overrun) VALUES
-    ('timer_countdown', 'Service Countdown', 'countdown', 300, 1),
-    ('timer_sermon', 'Sermon Timer', 'elapsed', 0, 1);
-
+-- Sample props and Sunday-ready macros (themes, screens, looks, timers, the stage layout and the
+-- audio buses they refer to are kEssentialRowsSql)
 INSERT OR IGNORE INTO props (id, name, text_content, position, is_active) VALUES
     ('prop_bug', 'Live Watermark Bug', 'PREZENT LIVE', 'top_right', 0),
     ('prop_countdown', 'Pre-Service Countdown Banner', 'Service begins in {timer:countdown}', 'bottom_left', 0);
 
-INSERT OR IGNORE INTO stage_layouts (id, name, show_current_slide, show_next_slide, show_notes, show_clock, show_timer, show_stage_message, is_active) VALUES
-    ('stage_worship', 'Worship & Band Confidence', 1, 1, 1, 1, 1, 1, 1);
-
--- Phase 3 defaults: Sunday-Ready Macros & Multi-Channel Audio Routing Buses
 INSERT OR IGNORE INTO macros (id, name, color, sort_order) VALUES
     ('macro_worship_mode', 'Worship + Stream Lower-Third', '#22D3EE', 0),
     ('macro_sermon_mode', 'Sermon Full-Screen + Start Timer', '#FB923C', 1),
@@ -663,11 +1391,6 @@ INSERT OR IGNORE INTO macro_actions (id, macro_id, sort_order, action_kind, targ
     ('ma_10', 'macro_preservice', 3, 'set_prop', 'prop_countdown', '1'),
     ('ma_11', 'macro_emergency_clear', 0, 'clear_layers', '', '255'),
     ('ma_12', 'macro_emergency_clear', 1, 'audio_stop', '', '');
-
-INSERT OR IGNORE INTO audio_buses (id, name, channel_start, channel_count, gain_db, muted) VALUES
-    ('bus_foh', 'FOH Main L/R (Ch 1-2)', 1, 2, 0.0, 0),
-    ('bus_stream', 'Livestream Mix-Minus (Ch 3-4)', 3, 2, 0.0, 0),
-    ('bus_stage', 'Stage / In-Ears Guide (Ch 5-6)', 5, 2, -3.0, 0);
 
 COMMIT;
 )SQL";
@@ -693,7 +1416,7 @@ std::string Database::ensure_library_id(const std::string& library_name) {
     if (sqlite3_prepare_v2(db_, "INSERT INTO libraries (id, name, kind, sort_order) VALUES (?1, ?2, 'songs', 10);", -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, new_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, name.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
+        step_done(stmt);
         sqlite3_finalize(stmt);
     }
     return new_id;
@@ -711,6 +1434,18 @@ std::string Database::get_default_schedule_id() const {
     }
     sqlite3_finalize(stmt);
     return id;
+}
+
+bool Database::schedule_exists(const std::string& schedule_id) const {
+    if (!db_ || schedule_id.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT 1 FROM schedules WHERE id = ?1 LIMIT 1;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool found = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return found;
 }
 
 std::vector<ScheduleEntry> Database::list_schedule_entries(const std::string& schedule_id) const {
@@ -744,7 +1479,8 @@ bool Database::add_item_to_schedule(const std::string& schedule_id, const std::s
     auto title = get_item_title(item_id);
     if (!title) return false;
 
-    if (!exec_sql("BEGIN IMMEDIATE;")) return false;
+    Transaction txn(*this);
+    if (!txn) return false;
     auto entries = list_schedule_entries(schedule_id);
     int32_t target = static_cast<int32_t>(entries.size());
     if (insert_index >= 0 && insert_index < target) {
@@ -766,13 +1502,10 @@ bool Database::add_item_to_schedule(const std::string& schedule_id, const std::s
         sqlite3_bind_text(stmt, 3, item_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 4, title->c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 5, target);
-        ok = sqlite3_step(stmt) == SQLITE_DONE;
+        ok = step_done(stmt);
         sqlite3_finalize(stmt);
     }
-    if (!ok) {
-        exec_sql("ROLLBACK;");
-        return false;
-    }
+    if (!ok) return false;
 
     // Re-number strictly contiguous 0..N sort_order values to guarantee zero gaps or collisions
     ScheduleEntry inserted;
@@ -780,21 +1513,16 @@ bool Database::add_item_to_schedule(const std::string& schedule_id, const std::s
     entries.insert(entries.begin() + target, std::move(inserted));
     sqlite3_stmt* upd = nullptr;
     if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", -1, &upd, nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
         return false;
     }
-    for (int32_t i = 0; i < static_cast<int32_t>(entries.size()); ++i) {
+    for (int32_t i = 0; ok && i < static_cast<int32_t>(entries.size()); ++i) {
         sqlite3_reset(upd);
         sqlite3_bind_int(upd, 1, i);
         sqlite3_bind_text(upd, 2, entries[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(upd) != SQLITE_DONE) {
-            sqlite3_finalize(upd);
-            exec_sql("ROLLBACK;");
-            return false;
-        }
+        ok = step_done(upd);
     }
     sqlite3_finalize(upd);
-    return exec_sql("COMMIT;");
+    return ok && txn.commit();
 }
 
 bool Database::reorder_schedule_item(const std::string& schedule_id, int32_t from_index, int32_t to_index) {
@@ -808,24 +1536,21 @@ bool Database::reorder_schedule_item(const std::string& schedule_id, int32_t fro
     entries.erase(entries.begin() + from_index);
     entries.insert(entries.begin() + to_index, std::move(moved));
 
-    if (!exec_sql("BEGIN IMMEDIATE;")) return false;
+    Transaction txn(*this);
+    if (!txn) return false;
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", -1, &stmt, nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
         return false;
     }
-    for (int32_t i = 0; i < static_cast<int32_t>(entries.size()); ++i) {
+    bool ok = true;
+    for (int32_t i = 0; ok && i < static_cast<int32_t>(entries.size()); ++i) {
         sqlite3_reset(stmt);
         sqlite3_bind_int(stmt, 1, i);
         sqlite3_bind_text(stmt, 2, entries[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) != SQLITE_DONE) {
-            sqlite3_finalize(stmt);
-            exec_sql("ROLLBACK;");
-            return false;
-        }
+        ok = step_done(stmt);
     }
     sqlite3_finalize(stmt);
-    return exec_sql("COMMIT;");
+    return ok && txn.commit();
 }
 
 bool Database::remove_schedule_item(const std::string& schedule_id, int32_t index) {
@@ -833,42 +1558,81 @@ bool Database::remove_schedule_item(const std::string& schedule_id, int32_t inde
     auto entries = list_schedule_entries(schedule_id);
     if (index < 0 || static_cast<size_t>(index) >= entries.size()) return false;
 
-    if (!exec_sql("BEGIN IMMEDIATE;")) return false;
+    Transaction txn(*this);
+    if (!txn) return false;
     sqlite3_stmt* del = nullptr;
     if (sqlite3_prepare_v2(db_, "DELETE FROM schedule_items WHERE id = ?1;", -1, &del, nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
         return false;
     }
     sqlite3_bind_text(del, 1, entries[static_cast<size_t>(index)].id.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(del) == SQLITE_DONE;
+    bool ok = step_done(del);
     sqlite3_finalize(del);
-    if (!ok) {
-        exec_sql("ROLLBACK;");
-        return false;
-    }
+    if (!ok) return false;
 
     // Compact sort orders
     entries.erase(entries.begin() + index);
     sqlite3_stmt* upd = nullptr;
-    if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", -1, &upd, nullptr) == SQLITE_OK) {
-        for (int32_t i = 0; i < static_cast<int32_t>(entries.size()); ++i) {
-            sqlite3_reset(upd);
-            sqlite3_bind_int(upd, 1, i);
-            sqlite3_bind_text(upd, 2, entries[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(upd);
-        }
-        sqlite3_finalize(upd);
+    if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", -1, &upd, nullptr) != SQLITE_OK) {
+        return false;
     }
-    return exec_sql("COMMIT;");
+    for (int32_t i = 0; ok && i < static_cast<int32_t>(entries.size()); ++i) {
+        sqlite3_reset(upd);
+        sqlite3_bind_int(upd, 1, i);
+        sqlite3_bind_text(upd, 2, entries[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
+        ok = step_done(upd);
+    }
+    sqlite3_finalize(upd);
+    return ok && txn.commit();
 }
 
 std::vector<LibraryItemRecord> Database::search_library_items(std::string_view query, int32_t max_results) const {
     std::vector<LibraryItemRecord> out;
     if (!db_ || max_results <= 0) return out;
 
-    const std::string fts = sanitize_fts_query(query);
+    // Appends the statement's rows, skipping items the first `known` entries of `out` already hold.
+    auto append_rows = [&](sqlite3_stmt* stmt, size_t known) {
+        while (out.size() < static_cast<size_t>(max_results) && sqlite3_step(stmt) == SQLITE_ROW) {
+            LibraryItemRecord r;
+            r.item_id = col_text(stmt, 0);
+            r.library_name = col_text(stmt, 1);
+            r.kind = col_text(stmt, 2);
+            r.title = col_text(stmt, 3);
+            r.author = col_text(stmt, 4);
+            r.ccli_number = col_text(stmt, 5);
+            r.source_origin = col_text(stmt, 6);
+            const auto known_end = out.begin() + static_cast<std::ptrdiff_t>(known);
+            if (std::none_of(out.begin(), known_end, [&](const LibraryItemRecord& o) { return o.item_id == r.item_id; })) {
+                out.push_back(std::move(r));
+            }
+        }
+        sqlite3_finalize(stmt);
+    };
+
+    // A CCLI song number ("22025", "#22025") is not in the full-text index, which covers title,
+    // author and lyrics only: match items.ccli_number first, the exact number before longer ones.
+    std::string_view number = query;
+    while (!number.empty() && (number.front() == ' ' || number.front() == '#')) number.remove_prefix(1);
+    while (!number.empty() && number.back() == ' ') number.remove_suffix(1);
+    const bool is_number = !number.empty() && std::all_of(number.begin(), number.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
     sqlite3_stmt* stmt = nullptr;
+    if (is_number) {
+        const char* sql =
+            "SELECT i.id, l.name, i.kind, i.title, i.author, i.ccli_number, i.source_origin "
+            "FROM items i JOIN libraries l ON l.id = i.library_id "
+            "WHERE i.ccli_number LIKE ?1 || '%' "
+            "ORDER BY (i.ccli_number = ?1) DESC, i.title ASC LIMIT ?2;";
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+        sqlite3_bind_text(stmt, 1, number.data(), static_cast<int>(number.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 2, max_results);
+        append_rows(stmt, 0);
+        stmt = nullptr;
+    }
+    const size_t ccli_matches = out.size();
+
+    const bool query_blank = std::all_of(query.begin(), query.end(), [](unsigned char c) { return std::isspace(c) != 0; });
+    const std::string fts = sanitize_fts_query(query);
     if (fts.empty()) {
+        if (!query_blank) return out;
         const char* sql =
             "SELECT i.id, l.name, i.kind, i.title, i.author, i.ccli_number, i.source_origin "
             "FROM items i JOIN libraries l ON l.id = i.library_id "
@@ -887,19 +1651,7 @@ std::vector<LibraryItemRecord> Database::search_library_items(std::string_view q
         sqlite3_bind_text(stmt, 1, fts.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 2, max_results);
     }
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        LibraryItemRecord r;
-        r.item_id = col_text(stmt, 0);
-        r.library_name = col_text(stmt, 1);
-        r.kind = col_text(stmt, 2);
-        r.title = col_text(stmt, 3);
-        r.author = col_text(stmt, 4);
-        r.ccli_number = col_text(stmt, 5);
-        r.source_origin = col_text(stmt, 6);
-        out.push_back(std::move(r));
-    }
-    sqlite3_finalize(stmt);
+    append_rows(stmt, ccli_matches);
     return out;
 }
 
@@ -946,21 +1698,42 @@ std::optional<std::string> Database::get_item_title(const std::string& item_id) 
     return title;
 }
 
+bool Database::refresh_item_fts(const std::string& item_id) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM items_fts WHERE item_id = ?1;", -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    if (!ok) return false;
+
+    const std::string insert_sql = std::string(kItemsFtsInsertSql) + " AND i.id = ?1;";
+    if (sqlite3_prepare_v2(db_, insert_sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 bool Database::update_slide_text(const std::string& item_id, int32_t slide_index, std::string_view new_text) {
     if (!db_ || item_id.empty()) return false;
     auto slides = list_item_slides(item_id);
     if (slide_index < 0 || static_cast<size_t>(slide_index) >= slides.size()) return false;
 
     const std::string slide_id = slides[static_cast<size_t>(slide_index)].id;
+    Transaction txn(*this);
+    if (!txn) return false;
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "UPDATE slides SET plain_text = ?1 WHERE id = ?2;", -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
     sqlite3_bind_text(stmt, 1, new_text.data(), static_cast<int>(new_text.size()), SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, slide_id.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
-    return ok;
+    ++slides_generation_;
+    // The search index must change with the text: edited lyrics used to stay unsearchable while
+    // the old words still matched.
+    return ok && refresh_item_fts(item_id) && txn.commit();
 }
 
 std::optional<std::string> Database::import_song_item(
@@ -973,19 +1746,16 @@ std::optional<std::string> Database::import_song_item(
     const std::vector<SlideInput>& slides) {
     if (!db_ || title.empty() || slides.empty()) return std::nullopt;
 
-    if (!exec_sql("BEGIN IMMEDIATE;")) return std::nullopt;
+    Transaction txn(*this);
+    if (!txn) return std::nullopt;
     const std::string lib_id = ensure_library_id(library_name);
     const std::string item_id = make_uid("song");
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            db_,
+    if (!prepare_write(
             "INSERT INTO items (id, library_id, kind, title, author, copyright, ccli_number, source_origin) "
             "VALUES (?1, ?2, 'song', ?3, ?4, ?5, ?6, ?7);",
-            -1,
-            &stmt,
-            nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
+            &stmt)) {
         return std::nullopt;
     }
     sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -995,22 +1765,15 @@ std::optional<std::string> Database::import_song_item(
     sqlite3_bind_text(stmt, 5, copyright.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 6, ccli_number.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 7, source_origin.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok_item = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok_item = step_done(stmt);
     sqlite3_finalize(stmt);
-    if (!ok_item) {
-        exec_sql("ROLLBACK;");
-        return std::nullopt;
-    }
+    if (!ok_item) return std::nullopt;
 
     std::ostringstream all_lyrics;
-    if (sqlite3_prepare_v2(
-            db_,
+    if (!prepare_write(
             "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, notes, background_media_path) "
             "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
-            -1,
-            &stmt,
-            nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
+            &stmt)) {
         return std::nullopt;
     }
 
@@ -1026,9 +1789,8 @@ std::optional<std::string> Database::import_song_item(
         sqlite3_bind_text(stmt, 6, sl.plain_text.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 7, sl.notes.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 8, sl.background_media_path.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) != SQLITE_DONE) {
+        if (!step_done(stmt)) {
             sqlite3_finalize(stmt);
-            exec_sql("ROLLBACK;");
             return std::nullopt;
         }
         all_lyrics << sl.plain_text << " ";
@@ -1036,25 +1798,22 @@ std::optional<std::string> Database::import_song_item(
     sqlite3_finalize(stmt);
 
     // Index in items_fts for sub-millisecond search
-    if (sqlite3_prepare_v2(
-            db_,
+    if (!prepare_write(
             "INSERT INTO items_fts (item_id, title, author, lyrics) VALUES (?1, ?2, ?3, ?4);",
-            -1,
-            &stmt,
-            nullptr) == SQLITE_OK) {
-        const std::string lyrics = all_lyrics.str();
-        sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, title.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 3, author.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 4, lyrics.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-
-    if (!exec_sql("COMMIT;")) {
-        exec_sql("ROLLBACK;");
+            &stmt)) {
         return std::nullopt;
     }
+    const std::string lyrics = all_lyrics.str();
+    sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, author.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, lyrics.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok_fts = step_done(stmt);
+    sqlite3_finalize(stmt);
+    if (!ok_fts) return std::nullopt;
+
+    if (!txn.commit()) return std::nullopt;
+    ++slides_generation_;
     return item_id;
 }
 
@@ -1190,7 +1949,7 @@ std::vector<ScriptureSearchHitRecord> Database::list_verses_for_book_chapter(
     sqlite3_bind_int(stmt, 2, book_num);
     sqlite3_bind_int(stmt, 3, chapter_or_zero);
     sqlite3_bind_int(stmt, 4, include_other_translations ? 1 : 0);
-    sqlite3_bind_int(stmt, 5, limit * 2); // headroom before cross-translation deduplication
+    sqlite3_bind_int(stmt, 5, doubled_limit(limit)); // headroom before cross-translation deduplication
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         ScriptureSearchHitRecord h;
@@ -1398,7 +2157,7 @@ std::vector<ScriptureSearchHitRecord> Database::list_quick_starter_verses(
         "LIMIT ?2;";
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
     sqlite3_bind_text(stmt, 1, abbrev.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 2, limit * 2);
+    sqlite3_bind_int(stmt, 2, doubled_limit(limit));
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         ScriptureSearchHitRecord h;
@@ -1415,6 +2174,403 @@ std::vector<ScriptureSearchHitRecord> Database::list_quick_starter_verses(
     return out;
 }
 
+namespace {
+
+// One verse and its index row. The verse keeps its id when it already exists, and its index row
+// lives at rowid == id, so replacing it is two primary-key operations. (Deleting index rows by
+// their UNINDEXED columns scanned every verse of every installed Bible, once per verse.)
+class VerseWriter {
+public:
+    explicit VerseWriter(sqlite3* db) : db_(db) {
+        ready_ =
+            sqlite3_prepare_v2(
+                db_,
+                "INSERT INTO bible_verses (bible_id, book_num, chapter, verse, text) VALUES (?1, ?2, ?3, ?4, ?5) "
+                "ON CONFLICT(bible_id, book_num, chapter, verse) DO UPDATE SET text = excluded.text;",
+                -1, &ins_v_, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(
+                db_, "SELECT id FROM bible_verses WHERE bible_id = ?1 AND book_num = ?2 AND chapter = ?3 AND verse = ?4;",
+                -1, &sel_id_, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(db_, "DELETE FROM bible_verses_fts WHERE rowid = ?1;", -1, &del_fts_, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(
+                db_,
+                "INSERT INTO bible_verses_fts (rowid, bible_id, book_num, chapter, verse, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+                -1, &ins_fts_, nullptr) == SQLITE_OK;
+    }
+    ~VerseWriter() {
+        sqlite3_finalize(ins_v_);
+        sqlite3_finalize(sel_id_);
+        sqlite3_finalize(del_fts_);
+        sqlite3_finalize(ins_fts_);
+    }
+    VerseWriter(const VerseWriter&) = delete;
+    VerseWriter& operator=(const VerseWriter&) = delete;
+
+    bool ready() const { return ready_; }
+
+    // SQLITE_OK, or the result code of the statement that failed.
+    int write(const std::string& bible_id, const BibleVerseInput& v) {
+        sqlite3_set_last_insert_rowid(db_, 0);  // stays 0 when the verse existed and was updated
+        sqlite3_reset(ins_v_);
+        sqlite3_bind_text(ins_v_, 1, bible_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(ins_v_, 2, v.book_num);
+        sqlite3_bind_int(ins_v_, 3, v.chapter);
+        sqlite3_bind_int(ins_v_, 4, v.verse);
+        sqlite3_bind_text(ins_v_, 5, v.text.c_str(), -1, SQLITE_TRANSIENT);
+        if (const int rc = sqlite3_step(ins_v_); rc != SQLITE_DONE) return rc;
+
+        sqlite3_int64 verse_id = sqlite3_last_insert_rowid(db_);
+        if (verse_id == 0) {
+            sqlite3_reset(sel_id_);
+            sqlite3_bind_text(sel_id_, 1, bible_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(sel_id_, 2, v.book_num);
+            sqlite3_bind_int(sel_id_, 3, v.chapter);
+            sqlite3_bind_int(sel_id_, 4, v.verse);
+            if (const int rc = sqlite3_step(sel_id_); rc != SQLITE_ROW) return rc == SQLITE_DONE ? SQLITE_CORRUPT : rc;
+            verse_id = sqlite3_column_int64(sel_id_, 0);
+            sqlite3_reset(sel_id_);
+
+            sqlite3_reset(del_fts_);
+            sqlite3_bind_int64(del_fts_, 1, verse_id);
+            if (const int rc = sqlite3_step(del_fts_); rc != SQLITE_DONE) return rc;
+        }
+
+        sqlite3_reset(ins_fts_);
+        sqlite3_bind_int64(ins_fts_, 1, verse_id);
+        sqlite3_bind_text(ins_fts_, 2, bible_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(ins_fts_, 3, v.book_num);
+        sqlite3_bind_int(ins_fts_, 4, v.chapter);
+        sqlite3_bind_int(ins_fts_, 5, v.verse);
+        sqlite3_bind_text(ins_fts_, 6, v.text.c_str(), -1, SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(ins_fts_);
+        return rc == SQLITE_DONE ? SQLITE_OK : rc;
+    }
+
+private:
+    sqlite3* db_;
+    sqlite3_stmt* ins_v_ = nullptr;
+    sqlite3_stmt* sel_id_ = nullptr;
+    sqlite3_stmt* del_fts_ = nullptr;
+    sqlite3_stmt* ins_fts_ = nullptr;
+    bool ready_ = false;
+};
+
+// Runs one statement with text parameters ?1.. bound. SQLITE_OK, or the code that stopped it.
+// With `first_column`, a SELECT's first row is returned there (left untouched when there is none).
+int run_sql(sqlite3* db, const char* sql, std::initializer_list<std::string_view> args, std::string* first_column = nullptr) {
+    sqlite3_stmt* st = nullptr;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &st, nullptr);
+    if (rc != SQLITE_OK) return rc;
+    int index = 0;
+    for (const std::string_view arg : args) {
+        sqlite3_bind_text(st, ++index, arg.data(), static_cast<int>(arg.size()), SQLITE_TRANSIENT);
+    }
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW && first_column) *first_column = col_text(st, 0);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE || rc == SQLITE_ROW ? SQLITE_OK : rc;
+}
+
+// Bible ids that verses are filed under although no `bibles` row has them: what a detached import
+// stages, what it has replaced, and what it leaves behind when the process is killed. Every query
+// joins `bibles`, so such verses are invisible. (One index probe per id, not a scan of the verses.)
+std::vector<std::string> unreferenced_bible_ids(sqlite3* db) {
+    std::vector<std::string> ids;
+    sqlite3_stmt* st = nullptr;
+    const char* sql =
+        "WITH RECURSIVE used(id) AS ("
+        "  SELECT MIN(bible_id) FROM bible_verses"
+        "  UNION ALL"
+        "  SELECT (SELECT MIN(bible_id) FROM bible_verses WHERE bible_id > used.id) FROM used WHERE used.id IS NOT NULL) "
+        "SELECT id FROM used WHERE id IS NOT NULL AND id NOT IN (SELECT id FROM bibles);";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(col_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    return ids;
+}
+
+// Deletes up to `limit` verses filed under `bible_id`, with their index rows, in the caller's
+// transaction. *deleted says how many there were.
+int delete_verses(sqlite3* db, const std::string& bible_id, int limit, int* deleted) {
+    std::vector<sqlite3_int64> verse_ids;
+    sqlite3_stmt* st = nullptr;
+    int rc = sqlite3_prepare_v2(db, "SELECT id FROM bible_verses WHERE bible_id = ?1 LIMIT ?2;", -1, &st, nullptr);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, bible_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 2, limit);
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) verse_ids.push_back(sqlite3_column_int64(st, 0));
+        if (rc == SQLITE_DONE) rc = SQLITE_OK;
+    }
+    sqlite3_finalize(st);
+    *deleted = static_cast<int>(verse_ids.size());
+
+    for (const char* sql : {"DELETE FROM bible_verses_fts WHERE rowid = ?1;", "DELETE FROM bible_verses WHERE id = ?1;"}) {
+        if (rc != SQLITE_OK) break;
+        rc = sqlite3_prepare_v2(db, sql, -1, &st, nullptr);
+        for (size_t i = 0; rc == SQLITE_OK && i < verse_ids.size(); ++i) {
+            sqlite3_reset(st);
+            sqlite3_bind_int64(st, 1, verse_ids[i]);
+            rc = sqlite3_step(st) == SQLITE_DONE ? SQLITE_OK : sqlite3_errcode(db);
+        }
+        sqlite3_finalize(st);
+    }
+    return rc;
+}
+
+// The second connection of Database::store_bible_verses_detached(), and the rules every one of
+// its transactions follows so that the library connection is never kept waiting for long.
+class DetachedWriter {
+public:
+    DetachedWriter(DetachedWriteState& shared, const std::function<void()>& between_transactions)
+        : shared_(shared), between_transactions_(between_transactions) {}
+    ~DetachedWriter() {
+        if (!db_) return;
+        // Leave nothing for the library connection's own (under-the-engine-mutex) checkpoint.
+        checkpoint();
+        sqlite3_close(db_);
+    }
+    DetachedWriter(const DetachedWriter&) = delete;
+    DetachedWriter& operator=(const DetachedWriter&) = delete;
+
+    sqlite3* db() const { return db_; }
+
+    // No CREATE, no schema work and no instance lock: the engine has the library open already.
+    int open(const std::string& path) {
+        int rc = sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr);
+        if (rc != SQLITE_OK) return rc;
+        // foreign_keys stays OFF on this connection: staged verses belong to no `bibles` row
+        // until the final transaction hands their id to one.
+        rc = sqlite3_exec(db_, (std::string(kDurabilityPragmas) + "PRAGMA foreign_keys=OFF;").c_str(), nullptr, nullptr, nullptr);
+        // Takes the place of wal_autocheckpoint, which checkpoints inside COMMIT: that would
+        // count against txn_mu.
+        sqlite3_wal_hook(db_, [](void* self, sqlite3*, const char*, int frames) {
+            static_cast<DetachedWriter*>(self)->wal_frames_ = frames;
+            return SQLITE_OK;
+        }, this);
+        return rc;
+    }
+
+    // Runs `body` (returning an SQLite result code) in one transaction and commits it. txn_mu is
+    // held exactly while this connection holds SQLite's write lock, and never while waiting for
+    // it: the library connection's short writes, or another program, may have it right now.
+    template <class Body>
+    int transaction(Body&& body, std::chrono::milliseconds timeout = std::chrono::duration_cast<std::chrono::milliseconds>(kDetachedLockTimeout), bool honor_cancel = true) {
+        if (honor_cancel && shared_.cancel_requested.load(std::memory_order_acquire)) return SQLITE_INTERRUPT;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::unique_lock<std::timed_mutex> held(shared_.txn_mu);
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr)) != SQLITE_OK) {
+            held.unlock();
+            if (honor_cancel && shared_.cancel_requested.load(std::memory_order_acquire)) return SQLITE_INTERRUPT;
+            if ((rc & 0xff) != SQLITE_BUSY || std::chrono::steady_clock::now() >= deadline) return rc;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            held.lock();
+        }
+        ++shared_.txn_seq;
+        rc = body();
+        if (rc == SQLITE_OK) rc = sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+        if (sqlite3_get_autocommit(db_) == 0) sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        held.unlock();
+
+        if (wal_frames_ < shared_.wal_frames_checkpointed.load(std::memory_order_relaxed)) {
+            shared_.wal_frames_checkpointed.store(0, std::memory_order_relaxed);
+        }
+        if (wal_frames_ - shared_.wal_frames_checkpointed.load(std::memory_order_relaxed) >= kWalCheckpointFrames) checkpoint();
+        between_transactions_();
+        return rc;
+    }
+
+    // Rows written to the search index, then one bounded piece of the merging that FTS5 would
+    // otherwise do inside some of those commits, several milliseconds at a time (automerge is off
+    // while this connection works; see store_bible_verses_detached()).
+    template <class Body>
+    int index_transaction(Body&& body) {
+        const int rc = transaction(body);
+        return rc == SQLITE_OK ? merge_step(nullptr) : rc;
+    }
+
+    int merge_step(bool* merged_something) {
+        const int changes = sqlite3_total_changes(db_);
+        const int rc = transaction([&] { return sqlite3_exec(db_, kDetachedMergeStepSql, nullptr, nullptr, nullptr); });
+        // FTS5's documented way to tell: a 'merge' that found work changes at least two rows.
+        if (merged_something) *merged_something = rc == SQLITE_OK && sqlite3_total_changes(db_) - changes >= 2;
+        return rc;
+    }
+
+private:
+    void checkpoint() {
+        int log_frames = 0;
+        int ckpt_frames = 0;
+        const int rc = sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &log_frames, &ckpt_frames);
+        if (rc == SQLITE_OK) {
+            shared_.wal_frames_checkpointed.store(std::max(0, ckpt_frames), std::memory_order_relaxed);
+            shared_.wal_frames_pending.store(log_frames <= ckpt_frames ? std::max(0, ckpt_frames) : log_frames, std::memory_order_relaxed);
+        }
+    }
+
+    DetachedWriteState& shared_;
+    const std::function<void()>& between_transactions_;
+    sqlite3* db_ = nullptr;
+    int wal_frames_ = 0;  // size of the WAL after this connection's last commit
+};
+
+// Removes every verse no `bibles` row names, a short transaction at a time.
+int remove_unreferenced_verses(DetachedWriter& writer) {
+    for (const std::string& bible_id : unreferenced_bible_ids(writer.db())) {
+        for (int deleted = kDetachedTxnVerses; deleted == kDetachedTxnVerses;) {
+            const int rc = writer.index_transaction([&] { return delete_verses(writer.db(), bible_id, kDetachedTxnVerses, &deleted); });
+            if (rc != SQLITE_OK) return rc;
+        }
+    }
+    return SQLITE_OK;
+}
+
+// Files `verses` under `bible_id`, a short transaction at a time.
+int stage_verses(DetachedWriter& writer, VerseWriter& rows, const std::string& bible_id, const std::vector<BibleVerseInput>& verses) {
+    for (size_t next = 0; next < verses.size();) {
+        const int rc = writer.index_transaction([&] {
+            const auto started = std::chrono::steady_clock::now();
+            for (int n = 1; next < verses.size() && n <= kDetachedTxnVerses; ++n, ++next) {
+                if (const int rc = rows.write(bible_id, verses[next]); rc != SQLITE_OK) return rc;
+                if (n % 16 == 0 && std::chrono::steady_clock::now() - started >= kDetachedTxnBudget) {
+                    ++next;
+                    break;
+                }
+            }
+            return SQLITE_OK;
+        });
+        if (rc != SQLITE_OK) return rc;
+    }
+    return SQLITE_OK;
+}
+
+} // namespace
+
+// What a detached import leaves behind when the process is killed in the middle of it: verses no
+// `bibles` row names (see unreferenced_bible_ids()) and FTS5's automerge switched off.
+void Database::finish_interrupted_bible_import() {
+    std::string automerge_off;
+    run_sql(db_, "SELECT 1 FROM bible_verses_fts_config WHERE k = 'automerge' AND v = 0;", {}, &automerge_off);
+    if (!automerge_off.empty()) exec_sql(kFtsAutomergeOnSql);
+
+    const std::vector<std::string> bible_ids = unreferenced_bible_ids(db_);
+    if (bible_ids.empty()) return;
+    Transaction txn(*this);
+    if (!txn) return;
+    for (const std::string& bible_id : bible_ids) {
+        int deleted = 0;
+        if (delete_verses(db_, bible_id, std::numeric_limits<int>::max(), &deleted) != SQLITE_OK) return;
+    }
+    txn.commit();
+}
+
+int32_t Database::store_bible_verses_detached(
+    const std::string& abbreviation,
+    const std::string& name,
+    const std::string& language,
+    const std::string& license,
+    const std::string& copyright_notice,
+    const std::vector<BibleVerseInput>& verses,
+    bool replace_existing,
+    const std::function<void()>& between_transactions,
+    bool* out_storage_failed) {
+    *out_storage_failed = false;
+    if (in_memory_ || abbreviation.empty() || verses.empty()) return 0;
+
+    std::string upper_abbrev = abbreviation;
+    std::transform(upper_abbrev.begin(), upper_abbrev.end(), upper_abbrev.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+    detached_.active = true;
+    const struct Finished {
+        std::atomic<bool>& active;
+        ~Finished() { active = false; }
+    } finished{detached_.active};  // declared first: reset only after the writer's last checkpoint
+    DetachedWriter writer(detached_, between_transactions);
+    int rc = writer.open(path_);
+    if (rc != SQLITE_OK) {
+        *out_storage_failed = true;
+        return 0;
+    }
+    // FTS5 merges index segments inside whichever commit crosses its threshold, 4-6 ms at a time
+    // with a few Bibles installed, far too long to keep the write lock. Until the end of this
+    // function the same merging is done by index_transaction(), a few pages per transaction.
+    rc = writer.transaction([&] { return sqlite3_exec(writer.db(), kFtsAutomergeOffSql, nullptr, nullptr, nullptr); });
+    if (rc == SQLITE_OK) rc = remove_unreferenced_verses(writer);  // from here on only this import's rows are unreferenced
+
+    // An incremental upsert keeps the translation's other verses: they are staged first and the
+    // new ones laid over them.
+    std::vector<BibleVerseInput> kept;
+    if (rc == SQLITE_OK && !replace_existing) {
+        sqlite3_stmt* st = nullptr;
+        rc = sqlite3_prepare_v2(
+            writer.db(),
+            "SELECT v.book_num, v.chapter, v.verse, v.text FROM bible_verses v JOIN bibles b ON b.id = v.bible_id "
+            "WHERE UPPER(b.abbreviation) = UPPER(?1);",
+            -1, &st, nullptr);
+        if (rc == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, upper_abbrev.c_str(), -1, SQLITE_TRANSIENT);
+            while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+                kept.push_back({sqlite3_column_int(st, 0), sqlite3_column_int(st, 1), sqlite3_column_int(st, 2), col_text(st, 3)});
+            }
+            if (rc == SQLITE_DONE) rc = SQLITE_OK;
+        }
+        sqlite3_finalize(st);
+    }
+
+    std::string staged_id;
+    for (std::string taken = "1"; rc == SQLITE_OK && !taken.empty();) {
+        staged_id = make_uid("bibleset");  // never "bible_<ABBREV>", the id the direct path and the seed use
+        taken.clear();
+        rc = run_sql(writer.db(), "SELECT 1 FROM bibles WHERE id = ?1 UNION ALL SELECT 1 FROM bible_verses WHERE bible_id = ?1 LIMIT 1;",
+                     {staged_id}, &taken);
+    }
+
+    if (rc == SQLITE_OK) {
+        VerseWriter rows(writer.db());
+        rc = rows.ready() ? SQLITE_OK : sqlite3_errcode(writer.db());
+        if (rc == SQLITE_OK) rc = stage_verses(writer, rows, staged_id, kept);
+        if (rc == SQLITE_OK) rc = stage_verses(writer, rows, staged_id, verses);
+    }
+
+    // The switch: the translation's row takes the staged id, which makes the staged verses the
+    // translation and its previous verses unreferenced, both at once.
+    if (rc == SQLITE_OK) {
+        rc = writer.transaction([&] {
+            std::string current_id;
+            const int found = run_sql(writer.db(), "SELECT id FROM bibles WHERE UPPER(abbreviation) = UPPER(?1);", {upper_abbrev}, &current_id);
+            if (found != SQLITE_OK) return found;
+            if (current_id.empty()) {
+                return run_sql(writer.db(),
+                               "INSERT INTO bibles (id, abbreviation, name, language, license, copyright_notice) "
+                               "VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+                               {staged_id, upper_abbrev, name, language, license, copyright_notice});
+            }
+            return run_sql(writer.db(),
+                           "UPDATE bibles SET id = ?1, abbreviation = ?2, name = ?3, language = ?4, license = ?5, copyright_notice = ?6 WHERE id = ?7;",
+                           {staged_id, upper_abbrev, name, language, license, copyright_notice, current_id});
+        });
+    }
+
+    // Cleanup & FTS5 automerge restoration: never leak automerge=0 permanently after SQLITE_BUSY.
+    if ((rc & 0xff) != SQLITE_BUSY && rc != SQLITE_INTERRUPT) {
+        remove_unreferenced_verses(writer);
+        for (bool merged = true; merged;) writer.merge_step(&merged);
+    }
+    const int restore_rc = writer.transaction(
+        [&] { return sqlite3_exec(writer.db(), kFtsAutomergeOnSql, nullptr, nullptr, nullptr); },
+        std::chrono::milliseconds(50),
+        false);
+    if (restore_rc != SQLITE_OK) {
+        detached_.automerge_restore_needed.store(true, std::memory_order_release);
+    }
+
+    const int primary = rc & 0xff;
+    *out_storage_failed = rc != SQLITE_OK && rc != SQLITE_INTERRUPT && primary != SQLITE_CONSTRAINT && primary != SQLITE_TOOBIG;
+    return rc == SQLITE_OK ? static_cast<int32_t>(verses.size()) : 0;
+}
+
 int32_t Database::import_bible_verses(
     const std::string& abbreviation,
     const std::string& name,
@@ -1422,6 +2578,29 @@ int32_t Database::import_bible_verses(
     const std::string& license,
     const std::string& copyright_notice,
     const std::vector<BibleVerseInput>& verses) {
+    return store_bible_verses(abbreviation, name, language, license, copyright_notice, verses, true);
+}
+
+int32_t Database::upsert_bible_verses_incremental(
+    const std::string& abbreviation,
+    const std::string& name,
+    const std::string& language,
+    const std::string& license,
+    const std::string& copyright_notice,
+    const std::vector<BibleVerseInput>& verses) {
+    return store_bible_verses(abbreviation, name, language, license, copyright_notice, verses, false);
+}
+
+// All or nothing: after a hard error SQLite may already have rolled the transaction back, and
+// carrying on would commit the remaining verses one by one into a half-imported Bible.
+int32_t Database::store_bible_verses(
+    const std::string& abbreviation,
+    const std::string& name,
+    const std::string& language,
+    const std::string& license,
+    const std::string& copyright_notice,
+    const std::vector<BibleVerseInput>& verses,
+    bool replace_existing) {
     if (!db_ || abbreviation.empty() || verses.empty()) return 0;
 
     std::string upper_abbrev = abbreviation;
@@ -1429,7 +2608,18 @@ int32_t Database::import_bible_verses(
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     const std::string bible_id = "bible_" + upper_abbrev;
 
-    if (!exec_sql("BEGIN IMMEDIATE;")) return 0;
+    Transaction txn(*this);
+    if (!txn) return 0;
+
+    // Runs one statement bound to (?1 = text) and finalizes it.
+    const auto run = [this](const char* sql, const std::string& arg) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+        sqlite3_bind_text(st, 1, arg.c_str(), -1, SQLITE_TRANSIENT);
+        const bool ok = step_done(st);
+        sqlite3_finalize(st);
+        return ok;
+    };
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(
@@ -1440,7 +2630,6 @@ int32_t Database::import_bible_verses(
             -1,
             &stmt,
             nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
         return 0;
     }
     sqlite3_bind_text(stmt, 1, bible_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -1449,8 +2638,9 @@ int32_t Database::import_bible_verses(
     sqlite3_bind_text(stmt, 4, language.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 5, license.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 6, copyright_notice.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
+    const bool ok_bible = step_done(stmt);
     sqlite3_finalize(stmt);
+    if (!ok_bible) return 0;
 
     // Fetch canonical bible_id (in case an existing abbreviation conflicted)
     std::string actual_id = bible_id;
@@ -1460,60 +2650,23 @@ int32_t Database::import_bible_verses(
         sqlite3_finalize(stmt);
     }
 
-    if (sqlite3_prepare_v2(db_, "DELETE FROM bible_verses WHERE bible_id = ?1;", -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, actual_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-    if (sqlite3_prepare_v2(db_, "DELETE FROM bible_verses_fts WHERE bible_id = ?1;", -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, actual_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-    }
-
-    sqlite3_stmt* ins_v = nullptr;
-    sqlite3_stmt* ins_fts = nullptr;
-    if (sqlite3_prepare_v2(
-            db_,
-            "INSERT OR REPLACE INTO bible_verses (bible_id, book_num, chapter, verse, text) VALUES (?1, ?2, ?3, ?4, ?5);",
-            -1, &ins_v, nullptr) != SQLITE_OK ||
-        sqlite3_prepare_v2(
-            db_,
-            "INSERT INTO bible_verses_fts (bible_id, book_num, chapter, verse, text) VALUES (?1, ?2, ?3, ?4, ?5);",
-            -1, &ins_fts, nullptr) != SQLITE_OK) {
-        if (ins_v) sqlite3_finalize(ins_v);
-        if (ins_fts) sqlite3_finalize(ins_fts);
-        exec_sql("ROLLBACK;");
+    if (replace_existing &&
+        (!run("DELETE FROM bible_verses_fts WHERE rowid IN (SELECT id FROM bible_verses WHERE bible_id = ?1);", actual_id) ||
+         !run("DELETE FROM bible_verses WHERE bible_id = ?1;", actual_id))) {
         return 0;
     }
 
+    VerseWriter writer(db_);
+    bool ok = writer.ready();
     int32_t count = 0;
-    for (const auto& v : verses) {
-        sqlite3_reset(ins_v);
-        sqlite3_bind_text(ins_v, 1, actual_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(ins_v, 2, v.book_num);
-        sqlite3_bind_int(ins_v, 3, v.chapter);
-        sqlite3_bind_int(ins_v, 4, v.verse);
-        sqlite3_bind_text(ins_v, 5, v.text.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(ins_v) == SQLITE_DONE) {
-            sqlite3_reset(ins_fts);
-            sqlite3_bind_text(ins_fts, 1, actual_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int(ins_fts, 2, v.book_num);
-            sqlite3_bind_int(ins_fts, 3, v.chapter);
-            sqlite3_bind_int(ins_fts, 4, v.verse);
-            sqlite3_bind_text(ins_fts, 5, v.text.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(ins_fts);
-            ++count;
-        }
+    for (size_t i = 0; ok && i < verses.size(); ++i) {
+        const int rc = writer.write(actual_id, verses[i]);
+        note_write_result(rc);
+        ok = rc == SQLITE_OK;
+        ++count;
     }
-    sqlite3_finalize(ins_v);
-    sqlite3_finalize(ins_fts);
 
-    if (!exec_sql("COMMIT;")) {
-        exec_sql("ROLLBACK;");
-        return 0;
-    }
-    return count;
+    return ok && txn.commit() ? count : 0;
 }
 
 std::optional<std::string> Database::insert_scripture_into_schedule(
@@ -1522,60 +2675,50 @@ std::optional<std::string> Database::insert_scripture_into_schedule(
     int32_t insert_index) {
     if (!db_ || schedule_id.empty() || lookup.verses.empty()) return std::nullopt;
 
-    if (!exec_sql("BEGIN IMMEDIATE;")) return std::nullopt;
+    Transaction txn(*this);
+    if (!txn) return std::nullopt;
 
     const std::string item_id = make_uid("scr");
     const std::string sched_item_id = make_uid("si");
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            db_,
+    if (!prepare_write(
             "INSERT INTO items (id, library_id, kind, title, author) VALUES (?1, 'lib_scripture', 'scripture', ?2, ?3);",
-            -1,
-            &stmt,
-            nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
+            &stmt)) {
         return std::nullopt;
     }
     sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, lookup.reference.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, lookup.bible_abbrev.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok_item = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok_item = step_done(stmt);
     sqlite3_finalize(stmt);
-    if (!ok_item) {
-        exec_sql("ROLLBACK;");
+    if (!ok_item) return std::nullopt;
+
+    if (!prepare_write(
+            "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, notes) "
+            "VALUES (?1, ?2, ?3, ?4, '#D97706', ?5, ?6);",
+            &stmt)) {
         return std::nullopt;
     }
-
     for (size_t i = 0; i < lookup.verses.size(); ++i) {
         const auto& [vnum, vtext] = lookup.verses[i];
         const std::string slide_id = make_uid("sl");
         const std::string label = "Scripture v" + std::to_string(vnum);
         const std::string formatted = std::to_string(vnum) + "  " + vtext;
 
-        if (sqlite3_prepare_v2(
-                db_,
-                "INSERT INTO slides (id, item_id, sort_order, group_label, group_color, plain_text, notes) "
-                "VALUES (?1, ?2, ?3, ?4, '#D97706', ?5, ?6);",
-                -1,
-                &stmt,
-                nullptr) != SQLITE_OK) {
-            exec_sql("ROLLBACK;");
-            return std::nullopt;
-        }
+        sqlite3_reset(stmt);
         sqlite3_bind_text(stmt, 1, slide_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 3, static_cast<int>(i));
         sqlite3_bind_text(stmt, 4, label.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 5, formatted.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 6, lookup.reference.c_str(), -1, SQLITE_TRANSIENT);
-        const bool ok_sl = sqlite3_step(stmt) == SQLITE_DONE;
-        sqlite3_finalize(stmt);
-        if (!ok_sl) {
-            exec_sql("ROLLBACK;");
+        if (!step_done(stmt)) {
+            sqlite3_finalize(stmt);
             return std::nullopt;
         }
     }
+    sqlite3_finalize(stmt);
 
     auto current = list_schedule_entries(schedule_id);
     int32_t target_order = static_cast<int32_t>(current.size());
@@ -1583,14 +2726,10 @@ std::optional<std::string> Database::insert_scripture_into_schedule(
         target_order = insert_index;
     }
 
-    if (sqlite3_prepare_v2(
-            db_,
+    if (!prepare_write(
             "INSERT INTO schedule_items (id, schedule_id, item_id, entry_kind, display_title, sort_order) "
             "VALUES (?1, ?2, ?3, 'scripture', ?4, ?5);",
-            -1,
-            &stmt,
-            nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
+            &stmt)) {
         return std::nullopt;
     }
     sqlite3_bind_text(stmt, 1, sched_item_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -1598,38 +2737,31 @@ std::optional<std::string> Database::insert_scripture_into_schedule(
     sqlite3_bind_text(stmt, 3, item_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, lookup.reference.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 5, target_order);
-    const bool ok_si = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok_si = step_done(stmt);
     sqlite3_finalize(stmt);
-    if (!ok_si) {
-        exec_sql("ROLLBACK;");
-        return std::nullopt;
-    }
+    if (!ok_si) return std::nullopt;
 
     // Re-number contiguous 0..N sort_order values atomically
     ScheduleEntry inserted;
     inserted.id = sched_item_id;
     current.insert(current.begin() + target_order, std::move(inserted));
     sqlite3_stmt* upd = nullptr;
-    if (sqlite3_prepare_v2(db_, "UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", -1, &upd, nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
+    if (!prepare_write("UPDATE schedule_items SET sort_order = ?1 WHERE id = ?2;", &upd)) {
         return std::nullopt;
     }
     for (int32_t i = 0; i < static_cast<int32_t>(current.size()); ++i) {
         sqlite3_reset(upd);
         sqlite3_bind_int(upd, 1, i);
         sqlite3_bind_text(upd, 2, current[static_cast<size_t>(i)].id.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(upd) != SQLITE_DONE) {
+        if (!step_done(upd)) {
             sqlite3_finalize(upd);
-            exec_sql("ROLLBACK;");
             return std::nullopt;
         }
     }
     sqlite3_finalize(upd);
 
-    if (!exec_sql("COMMIT;")) {
-        exec_sql("ROLLBACK;");
-        return std::nullopt;
-    }
+    if (!txn.commit()) return std::nullopt;
+    ++slides_generation_;
     return item_id;
 }
 
@@ -1661,8 +2793,10 @@ bool Database::save_journal(const JournalState& state) {
     const char* sql =
         "INSERT INTO live_state_journal "
         "(slot, workspace_mode, active_schedule_id, live_item_id, live_slide_index, "
-        " preview_item_id, preview_slide_index, active_media_path, cleared_layers_mask, is_blackout, is_logo_active, updated_at) "
-        "VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now')) "
+        " preview_item_id, preview_slide_index, active_media_path, cleared_layers_mask, is_blackout, is_logo_active, "
+        " announcement_text, active_message_text, message_expires_at_ms, mask_enabled, live_video_input_enabled, "
+        " timers_state, updated_at) "
+        "VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, datetime('now')) "
         "ON CONFLICT(slot) DO UPDATE SET "
         " workspace_mode = excluded.workspace_mode, "
         " active_schedule_id = excluded.active_schedule_id, "
@@ -1674,9 +2808,16 @@ bool Database::save_journal(const JournalState& state) {
         " cleared_layers_mask = excluded.cleared_layers_mask, "
         " is_blackout = excluded.is_blackout, "
         " is_logo_active = excluded.is_logo_active, "
+        " announcement_text = excluded.announcement_text, "
+        " active_message_text = excluded.active_message_text, "
+        " message_expires_at_ms = excluded.message_expires_at_ms, "
+        " mask_enabled = excluded.mask_enabled, "
+        " live_video_input_enabled = excluded.live_video_input_enabled, "
+        " timers_state = excluded.timers_state, "
         " updated_at = datetime('now');";
 
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        note_write_result(sqlite3_errcode(db_));
         return false;
     }
     const char* mode_str = (state.workspace_mode == PREZENT_WORKSPACE_CLASSIC) ? "classic" : "studio";
@@ -1690,8 +2831,14 @@ bool Database::save_journal(const JournalState& state) {
     sqlite3_bind_int(stmt, 8, static_cast<int>(state.cleared_layers_mask));
     sqlite3_bind_int(stmt, 9, state.is_blackout ? 1 : 0);
     sqlite3_bind_int(stmt, 10, state.is_logo_active ? 1 : 0);
+    sqlite3_bind_text(stmt, 11, state.announcement_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 12, state.active_message_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 13, state.message_expires_at_ms);
+    sqlite3_bind_int(stmt, 14, state.mask_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt, 15, state.live_video_input_enabled ? 1 : 0);
+    sqlite3_bind_text(stmt, 16, state.timers_state.c_str(), -1, SQLITE_TRANSIENT);
 
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -1702,7 +2849,9 @@ std::optional<JournalState> Database::load_journal() const {
     const char* sql =
         "SELECT workspace_mode, active_schedule_id, live_item_id, live_slide_index, "
         "       preview_item_id, preview_slide_index, COALESCE(active_media_path, ''), "
-        "       cleared_layers_mask, is_blackout, is_logo_active "
+        "       cleared_layers_mask, is_blackout, is_logo_active, "
+        "       announcement_text, active_message_text, message_expires_at_ms, mask_enabled, "
+        "       live_video_input_enabled, timers_state "
         "FROM live_state_journal WHERE slot = 1;";
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
@@ -1720,6 +2869,12 @@ std::optional<JournalState> Database::load_journal() const {
         s.cleared_layers_mask = static_cast<uint32_t>(sqlite3_column_int(stmt, 7));
         s.is_blackout = sqlite3_column_int(stmt, 8) != 0;
         s.is_logo_active = sqlite3_column_int(stmt, 9) != 0;
+        s.announcement_text = col_text(stmt, 10);
+        s.active_message_text = col_text(stmt, 11);
+        s.message_expires_at_ms = sqlite3_column_int64(stmt, 12);
+        s.mask_enabled = sqlite3_column_int(stmt, 13) != 0;
+        s.live_video_input_enabled = sqlite3_column_int(stmt, 14) != 0;
+        s.timers_state = col_text(stmt, 15);
         res = std::move(s);
     }
     sqlite3_finalize(stmt);
@@ -1813,7 +2968,7 @@ bool Database::upsert_theme(const ThemeRecord& theme) {
     sqlite3_bind_int(stmt, 7, theme.transparent_bg ? 1 : 0);
     sqlite3_bind_int(stmt, 8, theme.draw_shadow ? 1 : 0);
     sqlite3_bind_text(stmt, 9, theme.source_origin.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -1859,16 +3014,16 @@ std::vector<LookRecord> Database::list_looks() const {
 
 bool Database::set_active_look(const std::string& look_id) {
     if (!db_ || look_id.empty()) return false;
-    if (!exec_sql("BEGIN IMMEDIATE;")) return false;
-    exec_sql("UPDATE audience_looks SET is_active = 0;");
+    Transaction txn(*this);
+    if (!txn || !exec_sql("UPDATE audience_looks SET is_active = 0;")) return false;
     sqlite3_stmt* stmt = nullptr;
     bool ok = false;
-    if (sqlite3_prepare_v2(db_, "UPDATE audience_looks SET is_active = 1 WHERE id = ?1;", -1, &stmt, nullptr) == SQLITE_OK) {
+    if (prepare_write("UPDATE audience_looks SET is_active = 1 WHERE id = ?1;", &stmt)) {
         sqlite3_bind_text(stmt, 1, look_id.c_str(), -1, SQLITE_TRANSIENT);
-        ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) > 0;
+        ok = step_done(stmt) && sqlite3_changes(db_) > 0;
         sqlite3_finalize(stmt);
     }
-    return ok ? exec_sql("COMMIT;") : (exec_sql("ROLLBACK;"), false);
+    return ok && txn.commit();
 }
 
 std::optional<LookScreenRuleRecord> Database::get_look_rule(const std::string& look_id, const std::string& screen_id) const {
@@ -1891,6 +3046,25 @@ std::optional<LookScreenRuleRecord> Database::get_look_rule(const std::string& l
     }
     sqlite3_finalize(stmt);
     return res;
+}
+
+std::vector<LookScreenRuleRecord> Database::list_look_rules() const {
+    std::vector<LookScreenRuleRecord> out;
+    if (!db_) return out;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT look_id, screen_id, layers_mask, override_theme_id FROM look_screen_rules;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return out;
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        LookScreenRuleRecord r;
+        r.look_id = col_text(stmt, 0);
+        r.screen_id = col_text(stmt, 1);
+        r.layers_mask = static_cast<uint32_t>(sqlite3_column_int(stmt, 2));
+        r.override_theme_id = col_text(stmt, 3);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return out;
 }
 
 std::vector<TimerRecord> Database::list_timers() const {
@@ -1916,10 +3090,10 @@ std::vector<TimerRecord> Database::list_timers() const {
 bool Database::update_timer_duration(const std::string& timer_id, int32_t duration_seconds) {
     if (!db_ || timer_id.empty()) return false;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "UPDATE timers SET duration_seconds = ?1 WHERE id = ?2;", -1, &stmt, nullptr) != SQLITE_OK) return false;
+    if (!prepare_write("UPDATE timers SET duration_seconds = ?1 WHERE id = ?2;", &stmt)) return false;
     sqlite3_bind_int(stmt, 1, duration_seconds);
     sqlite3_bind_text(stmt, 2, timer_id.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -1949,10 +3123,10 @@ std::vector<PropRecord> Database::list_props() const {
 bool Database::set_prop_active(const std::string& prop_id, bool active) {
     if (!db_ || prop_id.empty()) return false;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "UPDATE props SET is_active = ?1 WHERE id = ?2;", -1, &stmt, nullptr) != SQLITE_OK) return false;
+    if (!prepare_write("UPDATE props SET is_active = ?1 WHERE id = ?2;", &stmt)) return false;
     sqlite3_bind_int(stmt, 1, active ? 1 : 0);
     sqlite3_bind_text(stmt, 2, prop_id.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) > 0;
+    const bool ok = step_done(stmt) && sqlite3_changes(db_) > 0;
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -1966,7 +3140,7 @@ std::optional<std::string> Database::upsert_prop(const PropRecord& prop) {
         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) "
         "ON CONFLICT(id) DO UPDATE SET name = excluded.name, text_content = excluded.text_content, "
         "position = excluded.position, is_active = excluded.is_active;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
+    if (!prepare_write(sql, &stmt)) return std::nullopt;
     sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, prop.name.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, prop.text_content.c_str(), -1, SQLITE_TRANSIENT);
@@ -1975,7 +3149,7 @@ std::optional<std::string> Database::upsert_prop(const PropRecord& prop) {
     sqlite3_bind_text(stmt, 6, prop.text_color.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 7, prop.is_active ? 1 : 0);
     sqlite3_bind_text(stmt, 8, prop.source_origin.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok ? std::optional<std::string>(id) : std::nullopt;
 }
@@ -2025,7 +3199,7 @@ bool Database::upsert_stage_layout(const StageLayoutRecord& layout) {
     sqlite3_bind_int(stmt, 8, layout.show_stage_message ? 1 : 0);
     sqlite3_bind_int(stmt, 9, layout.is_active ? 1 : 0);
     sqlite3_bind_text(stmt, 10, layout.source_origin.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -2070,10 +3244,42 @@ std::vector<MacroRecord> Database::list_macros() const {
 }
 
 std::optional<MacroRecord> Database::get_macro(const std::string& macro_id) const {
-    for (auto& m : list_macros()) {
-        if (m.id == macro_id) return m;
+    if (!db_ || macro_id.empty()) return std::nullopt;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT id, name, color FROM macros WHERE id = ?1 LIMIT 1;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    sqlite3_bind_text(stmt, 1, macro_id.c_str(), -1, SQLITE_TRANSIENT);
+    std::optional<MacroRecord> out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        MacroRecord m;
+        m.id = col_text(stmt, 0);
+        m.name = col_text(stmt, 1);
+        m.color = col_text(stmt, 2);
+        out = std::move(m);
+    }
+    sqlite3_finalize(stmt);
+    if (!out) return std::nullopt;
+
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT id, macro_id, sort_order, action_kind, target_id, payload "
+            "FROM macro_actions WHERE macro_id = ?1 ORDER BY sort_order ASC;",
+            -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, out->id.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            MacroActionRecord a;
+            a.id = col_text(stmt, 0);
+            a.macro_id = col_text(stmt, 1);
+            a.sort_order = sqlite3_column_int(stmt, 2);
+            a.action_kind = col_text(stmt, 3);
+            a.target_id = col_text(stmt, 4);
+            a.payload = col_text(stmt, 5);
+            out->actions.push_back(std::move(a));
+        }
+        sqlite3_finalize(stmt);
+    }
+    return out;
 }
 
 bool Database::attach_macro_to_slide(const std::string& item_id, int32_t slide_index, const std::string& macro_id) {
@@ -2087,7 +3293,7 @@ bool Database::attach_macro_to_slide(const std::string& item_id, int32_t slide_i
     sqlite3_bind_text(stmt, 2, item_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 3, slide_index);
     sqlite3_bind_text(stmt, 4, macro_id.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -2106,6 +3312,20 @@ std::vector<std::string> Database::list_slide_macro_ids(const std::string& item_
     }
     sqlite3_finalize(stmt);
     return ids;
+}
+
+bool Database::list_slide_media_paths(std::vector<std::string>& out) const {
+    if (!db_) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT DISTINCT background_media_path FROM slides WHERE background_media_path <> '';", -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        out.push_back(col_text(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
 }
 
 std::vector<AudioBusRecord> Database::list_audio_buses() const {
@@ -2173,7 +3393,7 @@ std::optional<std::string> Database::add_audio_track(const AudioTrackRecord& tra
     sqlite3_bind_text(stmt, 5, bus.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 6, track.fade_ms);
     sqlite3_bind_int(stmt, 7, track.loop_enabled ? 1 : 0);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok ? std::optional<std::string>(id) : std::nullopt;
 }
@@ -2202,121 +3422,56 @@ std::optional<LibraryItemRecord> Database::get_library_item(const std::string& i
     return out;
 }
 
-int32_t Database::upsert_bible_verses_incremental(
-    const std::string& abbreviation,
-    const std::string& name,
-    const std::string& language,
-    const std::string& license,
-    const std::string& copyright_notice,
-    const std::vector<BibleVerseInput>& verses) {
-    if (!db_ || abbreviation.empty() || verses.empty()) return 0;
+bool Database::record_ccli_usage(const std::string& item_id, const std::string& service_date_override, int32_t count) {
+    if (!db_) return false;
+    if (item_id.empty() || count <= 0) return true;
 
-    std::string upper_abbrev = abbreviation;
-    std::transform(upper_abbrev.begin(), upper_abbrev.end(), upper_abbrev.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    const std::string bible_id = "bible_" + upper_abbrev;
-
-    if (!exec_sql("BEGIN IMMEDIATE;")) return 0;
-
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            db_,
-            "INSERT INTO bibles (id, abbreviation, name, language, license, copyright_notice) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
-            "ON CONFLICT(abbreviation) DO UPDATE SET name = excluded.name, license = excluded.license;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
-        return 0;
+    // Distinguish "item does not exist / is not a song" (nothing to log -> true) from a SQLite
+    // read error (I/O error, busy -> false so the caller retries later rather than dropping usage).
+    sqlite3_stmt* lookup_stmt = nullptr;
+    const int prep_rc = sqlite3_prepare_v2(
+        db_,
+        "SELECT id, kind, title, author, ccli_number FROM items WHERE id = ?1;",
+        -1, &lookup_stmt, nullptr);
+    if (prep_rc != SQLITE_OK) {
+        note_write_result(prep_rc);
+        return false;
     }
-    sqlite3_bind_text(stmt, 1, bible_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, upper_abbrev.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 4, language.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 5, license.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 6, copyright_notice.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    std::string actual_id = bible_id;
-    if (sqlite3_prepare_v2(db_, "SELECT id FROM bibles WHERE UPPER(abbreviation) = UPPER(?1);", -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, upper_abbrev.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) == SQLITE_ROW) actual_id = col_text(stmt, 0);
-        sqlite3_finalize(stmt);
+    sqlite3_bind_text(lookup_stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    const int step_rc = sqlite3_step(lookup_stmt);
+    if (step_rc != SQLITE_ROW) {
+        sqlite3_finalize(lookup_stmt);
+        if (step_rc == SQLITE_DONE) return true;  // item does not exist
+        note_write_result(step_rc);
+        return false;
     }
-
-    sqlite3_stmt* ins_v = nullptr;
-    sqlite3_stmt* del_fts = nullptr;
-    sqlite3_stmt* ins_fts = nullptr;
-    if (sqlite3_prepare_v2(db_, "INSERT OR REPLACE INTO bible_verses (bible_id, book_num, chapter, verse, text) VALUES (?1, ?2, ?3, ?4, ?5);", -1, &ins_v, nullptr) != SQLITE_OK ||
-        sqlite3_prepare_v2(db_, "DELETE FROM bible_verses_fts WHERE bible_id = ?1 AND book_num = ?2 AND chapter = ?3 AND verse = ?4;", -1, &del_fts, nullptr) != SQLITE_OK ||
-        sqlite3_prepare_v2(db_, "INSERT INTO bible_verses_fts (bible_id, book_num, chapter, verse, text) VALUES (?1, ?2, ?3, ?4, ?5);", -1, &ins_fts, nullptr) != SQLITE_OK) {
-        if (ins_v) sqlite3_finalize(ins_v);
-        if (del_fts) sqlite3_finalize(del_fts);
-        if (ins_fts) sqlite3_finalize(ins_fts);
-        exec_sql("ROLLBACK;");
-        return 0;
-    }
-
-    int32_t count = 0;
-    for (const auto& v : verses) {
-        sqlite3_reset(ins_v);
-        sqlite3_bind_text(ins_v, 1, actual_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(ins_v, 2, v.book_num);
-        sqlite3_bind_int(ins_v, 3, v.chapter);
-        sqlite3_bind_int(ins_v, 4, v.verse);
-        sqlite3_bind_text(ins_v, 5, v.text.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(ins_v) == SQLITE_DONE) {
-            sqlite3_reset(del_fts);
-            sqlite3_bind_text(del_fts, 1, actual_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int(del_fts, 2, v.book_num);
-            sqlite3_bind_int(del_fts, 3, v.chapter);
-            sqlite3_bind_int(del_fts, 4, v.verse);
-            sqlite3_step(del_fts);
-
-            sqlite3_reset(ins_fts);
-            sqlite3_bind_text(ins_fts, 1, actual_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int(ins_fts, 2, v.book_num);
-            sqlite3_bind_int(ins_fts, 3, v.chapter);
-            sqlite3_bind_int(ins_fts, 4, v.verse);
-            sqlite3_bind_text(ins_fts, 5, v.text.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(ins_fts);
-            ++count;
-        }
-    }
-    sqlite3_finalize(ins_v);
-    sqlite3_finalize(del_fts);
-    sqlite3_finalize(ins_fts);
-
-    if (!exec_sql("COMMIT;")) {
-        exec_sql("ROLLBACK;");
-        return 0;
-    }
-    return count;
-}
-
-bool Database::record_ccli_usage(const std::string& item_id, const std::string& service_date_override) {
-    if (!db_ || item_id.empty()) return false;
-    auto item = get_library_item(item_id);
-    if (!item || item->kind != "song") return false;
+    const std::string actual_id = col_text(lookup_stmt, 0);
+    const std::string kind = col_text(lookup_stmt, 1);
+    const std::string title = col_text(lookup_stmt, 2);
+    const std::string author = col_text(lookup_stmt, 3);
+    const std::string ccli_number = col_text(lookup_stmt, 4);
+    sqlite3_finalize(lookup_stmt);
+    if (kind != "song") return true;
 
     const std::string id = make_uid("ccli");
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
         "INSERT INTO ccli_usage_log (id, item_id, song_title, author, ccli_number, service_date, display_count) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(NULLIF(?6, ''), date('now')), 1) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(NULLIF(?6, ''), date('now', 'localtime')), ?7) "
         "ON CONFLICT(item_id, service_date) DO UPDATE SET "
-        "  display_count = display_count + 1, "
+        "  display_count = display_count + excluded.display_count, "
         "  song_title = excluded.song_title, "
         "  ccli_number = excluded.ccli_number, "
         "  last_displayed_at = datetime('now');";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    if (!prepare_write(sql, &stmt)) return false;
     sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, item->item_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, item->title.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 4, item->author.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 5, item->ccli_number.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, actual_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, author.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, ccli_number.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 6, service_date_override.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_bind_int(stmt, 7, count);
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -2345,7 +3500,7 @@ std::vector<CcliUsageRecord> Database::list_ccli_usage() const {
 
 PrezentScreenWarpConfig Database::get_screen_warp(const std::string& screen_id) const {
     PrezentScreenWarpConfig cfg{};
-    const size_t n = std::min(sizeof(cfg.screen_id) - 1, screen_id.size());
+    const size_t n = importers::utf8_truncated_length(screen_id, sizeof(cfg.screen_id) - 1);
     std::memcpy(cfg.screen_id, screen_id.data(), n);
     cfg.screen_id[n] = '\0';
     cfg.tl_x = 0.0f; cfg.tl_y = 0.0f;
@@ -2426,7 +3581,7 @@ bool Database::upsert_screen_warp(const PrezentScreenWarpConfig& cfg) {
     sqlite3_bind_double(stmt, 17, cfg.led_crop_y);
     sqlite3_bind_double(stmt, 18, cfg.led_crop_w > 0.01f ? cfg.led_crop_w : 1.0f);
     sqlite3_bind_double(stmt, 19, cfg.led_crop_h > 0.01f ? cfg.led_crop_h : 1.0f);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -2436,7 +3591,46 @@ bool Database::reset_screen_warp(const std::string& screen_id) {
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "DELETE FROM screen_warps WHERE screen_id = ?1;", -1, &stmt, nullptr) != SQLITE_OK) return false;
     sqlite3_bind_text(stmt, 1, screen_id.c_str(), -1, SQLITE_TRANSIENT);
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool Database::get_setting_checked(std::string_view key, std::string& out_value, bool& out_found) const {
+    out_value.clear();
+    out_found = false;
+    if (!db_) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT value FROM app_settings WHERE key = ?1", -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        const unsigned char* txt = sqlite3_column_text(stmt, 0);
+        out_value = txt ? std::string(reinterpret_cast<const char*>(txt)) : std::string{};
+        out_found = true;
+        sqlite3_finalize(stmt);
+        return true;
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+std::optional<std::string> Database::get_setting(std::string_view key) const {
+    std::string val;
+    bool found = false;
+    if (get_setting_checked(key, val, found) && found) return val;
+    return std::nullopt;
+}
+
+bool Database::set_setting(std::string_view key, std::string_view value) {
+    if (!db_) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("INSERT INTO app_settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", &stmt)) return false;
+    sqlite3_bind_text(stmt, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
     sqlite3_finalize(stmt);
     return ok;
 }

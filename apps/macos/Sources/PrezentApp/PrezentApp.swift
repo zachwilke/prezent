@@ -5,11 +5,13 @@ import UniformTypeIdentifiers
 
 @main
 struct PrezentMacApp: App {
+    @NSApplicationDelegateAdaptor(PrezentAppDelegate.self) private var appDelegate
     @StateObject private var store = EngineStore()
 
     var body: some Scene {
         WindowGroup("Prezent") {
             PrezentMainWindowContent(store: store)
+                .onAppear { appDelegate.store = store }
         }
         .windowStyle(.titleBar)
         .commands {
@@ -24,6 +26,7 @@ struct PrezentMacApp: App {
                     store.openLyricEditor()
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(!store.isLibraryOpen)
 
                 Divider()
 
@@ -38,6 +41,7 @@ struct PrezentMacApp: App {
                     }
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!store.isLibraryOpen)
 
                 Button("Import File (SongSelect, ChordPro, OpenLyrics, PPTX)…") {
                     let panel = NSOpenPanel()
@@ -47,10 +51,12 @@ struct PrezentMacApp: App {
                     }
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(!store.isLibraryOpen)
 
                 Button("Setup & Migration Wizard…") {
                     store.showOnboarding = true
                 }
+                .disabled(!store.isLibraryOpen)
 
                 Divider()
 
@@ -61,6 +67,7 @@ struct PrezentMacApp: App {
                         store.exportServiceBundle(to: url.path, includeMedia: true)
                     }
                 }
+                .disabled(!store.isLibraryOpen)
 
                 Button("Import Service Bundle (.pztpkg)…") {
                     let panel = NSOpenPanel()
@@ -69,6 +76,7 @@ struct PrezentMacApp: App {
                         store.importServiceBundle(from: url.path)
                     }
                 }
+                .disabled(!store.isLibraryOpen)
 
                 if store.showHouseOfWorshipIntegrations {
                     Divider()
@@ -79,6 +87,7 @@ struct PrezentMacApp: App {
                             store.exportCcliReport(to: url.path, format: "csv")
                         }
                     }
+                    .disabled(!store.isLibraryOpen)
                 }
             }
 
@@ -88,56 +97,63 @@ struct PrezentMacApp: App {
                     store.showQuickSearch = true
                 }
                 .keyboardShortcut("f", modifiers: .command)
+                .disabled(!store.isLibraryOpen)
             }
 
             CommandMenu("Presentation") {
-                Button("Next Slide") { store.nextSlide() }
-                    .keyboardShortcut(.rightArrow, modifiers: [])
-                Button("Previous Slide") { store.previousSlide() }
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                Button("Go Live from Preview") { store.goLiveFromPreview() }
-                    .keyboardShortcut(.pageDown, modifiers: [])
-                Button("Next Schedule Item") { store.selectNextScheduleItem() }
-                Button("Previous Schedule Item") { store.selectPreviousScheduleItem() }
+                Group {
+                    Button("Next Slide") { store.nextSlide() }
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                    Button("Previous Slide") { store.previousSlide() }
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("Go Live from Preview") { store.goLiveFromPreview() }
+                        .keyboardShortcut(.pageDown, modifiers: [])
+                    Button("Next Schedule Item") { store.selectNextScheduleItem() }
+                    Button("Previous Schedule Item") { store.selectPreviousScheduleItem() }
+
+                    Divider()
+
+                    Button("Open Alerts (Nursery / Message / Foldback)…") { store.openAlerts(tab: .nursery) }
+                        .keyboardShortcut("n", modifiers: .control)
+                    Button("New Live Message Alert…") { store.openAlerts(tab: .message) }
+                        .keyboardShortcut("m", modifiers: [.control, .shift])
+                    Button("New Foldback Stage Alert…") { store.openAlerts(tab: .foldback) }
+                        .keyboardShortcut("f", modifiers: .control)
+
+                    Divider()
+
+                    Button("Toggle Black Screen") { store.toggleBlackout() }
+                        .keyboardShortcut("b", modifiers: [.command, .option])
+                    Button("Toggle Logo") { store.toggleLogo() }
+                        .keyboardShortcut("l", modifiers: [.command, .option])
+                }
+                .disabled(!store.isLibraryOpen)
 
                 Divider()
 
-                Button("Open Alerts (Nursery / Message / Foldback)…") { store.openAlerts(tab: .nursery) }
-                    .keyboardShortcut("n", modifiers: .control)
-                Button("New Live Message Alert…") { store.openAlerts(tab: .message) }
-                    .keyboardShortcut("m", modifiers: [.control, .shift])
-                Button("New Foldback Stage Alert…") { store.openAlerts(tab: .foldback) }
-                    .keyboardShortcut("f", modifiers: .control)
+                Group {
+                    Button("Clear All Layers") { store.clearAllLayers() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF1FunctionKey)!)), modifiers: [])
+                    Button("Clear Slide Layer") { store.clearSlideLayer() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
+                    Button("Clear Media Layer") { store.clearMediaLayer() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF3FunctionKey)!)), modifiers: [])
+                    Button("Clear Props Layer") { store.clearPropsLayer() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF4FunctionKey)!)), modifiers: [])
+                    Button("Clear Audio Layer") { store.clearAudioLayer() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)), modifiers: [])
+                    Button("Clear Message Layer") { store.clearMessageLayer() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [])
+                    Button("Clear Announcements Layer") { store.clearAnnouncementsLayer() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF7FunctionKey)!)), modifiers: [])
+                    Button("Clear to Logo") { store.clearToLogo() }
 
-                Divider()
+                    Divider()
 
-                Button("Toggle Black Screen") { store.toggleBlackout() }
-                    .keyboardShortcut("b", modifiers: [.command, .option])
-                Button("Toggle Logo") { store.toggleLogo() }
-                    .keyboardShortcut("l", modifiers: [.command, .option])
-
-                Divider()
-
-                Button("Clear All Layers") { store.clearAllLayers() }
-                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF1FunctionKey)!)), modifiers: [])
-                Button("Clear Slide Layer") { store.clearSlideLayer() }
-                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
-                Button("Clear Media Layer") { store.clearMediaLayer() }
-                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF3FunctionKey)!)), modifiers: [])
-                Button("Clear Props Layer") { store.clearPropsLayer() }
-                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF4FunctionKey)!)), modifiers: [])
-                Button("Clear Audio Layer") { store.clearAudioLayer() }
-                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)), modifiers: [])
-                Button("Clear Message Layer") { store.clearMessageLayer() }
-                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [])
-                Button("Clear Announcements Layer") { store.clearAnnouncementsLayer() }
-                    .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF7FunctionKey)!)), modifiers: [])
-                Button("Clear to Logo") { store.clearToLogo() }
-
-                Divider()
-
-                Toggle("Show Slide on Stage Screens Only", isOn: $store.slideDestinationStageOnly)
-                    .keyboardShortcut("0", modifiers: .command)
+                    Toggle("Show Slide on Stage Screens Only", isOn: $store.slideDestinationStageOnly)
+                        .keyboardShortcut("0", modifiers: .command)
+                }
+                .disabled(!store.isLibraryOpen)
             }
 
             CommandMenu("Screens") {
@@ -145,16 +161,19 @@ struct PrezentMacApp: App {
                     store.toggleAudienceOutput()
                 }
                 .keyboardShortcut("1", modifiers: .command)
+                .disabled(!store.isLibraryOpen)
 
                 Button("Edit Looks…") {
                     store.showEditLooks = true
                 }
                 .keyboardShortcut("1", modifiers: [.command, .shift])
+                .disabled(!store.isLibraryOpen)
 
                 Button(store.isStageOutputEnabled ? "Disable Stage Display Screens" : "Enable Stage Display Screens") {
                     store.toggleStageOutput()
                 }
                 .keyboardShortcut("2", modifiers: .command)
+                .disabled(!store.isLibraryOpen)
 
                 Divider()
 
@@ -162,14 +181,18 @@ struct PrezentMacApp: App {
                     store.showConfigureScreens = true
                 }
                 .keyboardShortcut("1", modifiers: [.command, .option])
+                .disabled(!store.isLibraryOpen)
 
                 Button("Capture Settings…") {
                     store.showCaptureSettings = true
                 }
+                .disabled(!store.isLibraryOpen)
 
                 Button(store.productionStatus.isRecording || store.productionStatus.isStreamingRtmp ? "Stop Capture" : "Start Capture") {
                     store.toggleCaptureFromSettings()
                 }
+                // Starting needs a renderer that records; stopping must always stay possible.
+                .disabled(!store.isLibraryOpen || (!store.canRecordProgram && !store.productionStatus.isRecording && !store.productionStatus.isStreamingRtmp))
             }
 
             CommandMenu("View") {
@@ -346,9 +369,14 @@ struct PrezentMainWindowContent: View {
 
                 // Calm Icon-First Top Toolbar Actions (Workspace Mode lives cleanly in Onboarding & Settings > General)
                 HStack(spacing: 6) {
+                    if !store.noticeLog.isEmpty {
+                        OperatorNoticeHistoryButton(store: store)
+                    }
+
                     BoothIconButton(
                         systemImage: "magnifyingglass",
-                        tooltip: "Quick Search Library & SongSelect (⌘F)"
+                        tooltip: "Quick Search Library & SongSelect (⌘F)",
+                        disabled: !store.isLibraryOpen
                     ) {
                         store.showQuickSearch = true
                     }
@@ -357,7 +385,8 @@ struct PrezentMainWindowContent: View {
                         systemImage: "globe",
                         label: "Reflow",
                         tooltip: "Reflow / Public URL Lyric Importer & Editor (⌃R)",
-                        tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor
+                        tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor,
+                        disabled: !store.isLibraryOpen
                     ) {
                         store.openLyricEditor()
                     }
@@ -368,7 +397,8 @@ struct PrezentMainWindowContent: View {
                             label: "Songs",
                             tooltip: "SongSelect, Online Search & Offline Hymnal (⌃B)",
                             tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                            isProminent: true
+                            isProminent: true,
+                            disabled: !store.isLibraryOpen
                         ) {
                             store.showSongSelect = true
                         }
@@ -377,7 +407,8 @@ struct PrezentMainWindowContent: View {
                     BoothIconButton(
                         systemImage: "bell.badge.fill",
                         tooltip: "Alerts (Nursery, Live Message & Foldback Alerts · ⌃N)",
-                        tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                        tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor,
+                        disabled: !store.isLibraryOpen
                     ) {
                         store.openAlerts(tab: .nursery)
                     }
@@ -387,7 +418,8 @@ struct PrezentMainWindowContent: View {
                         label: isCaptureActive ? "Live" : nil,
                         tooltip: "Capture Settings (Disk Recording & RTMP Streaming)",
                         tint: isCaptureActive ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.Surface.textSecondary.swiftUIColor,
-                        isActive: isCaptureActive
+                        isActive: isCaptureActive,
+                        disabled: !store.isLibraryOpen
                     ) {
                         store.showCaptureSettings = true
                     }
@@ -415,6 +447,8 @@ struct PrezentMainWindowContent: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(width: 28, height: 26)
+                    .disabled(!store.isLibraryOpen)
+                    .opacity(store.isLibraryOpen ? 1.0 : 0.45)
                     .help("Screens, Looks & Test Patterns")
 
                     PrezentAppearanceControlButton(store: store)
@@ -434,13 +468,21 @@ struct PrezentMainWindowContent: View {
             // Signature Luminous Prism Cyan -> Coral Brand Hairline
             PrezentBrandAccentLine()
 
+            // Not-saving / projector-lost / last-failure warnings: always in view, above the workspace.
+            OperatorStatusBanners(store: store)
+
             // Hot-Swappable Workspace Shell (same EngineStore + Metal GPU outputs!)
             Group {
-                switch store.workspaceMode {
-                case .studio:
-                    ProStudioShell(store: store)
-                case .classic:
-                    ClassicScheduleShell(store: store)
+                if let failure = store.libraryOpenFailure {
+                    // The library did not open: block the workspace until the operator decides.
+                    LibraryOpenFailureView(store: store, failure: failure)
+                } else {
+                    switch store.workspaceMode {
+                    case .studio:
+                        ProStudioShell(store: store)
+                    case .classic:
+                        ClassicScheduleShell(store: store)
+                    }
                 }
             }
         }

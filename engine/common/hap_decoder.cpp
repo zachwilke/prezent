@@ -28,9 +28,7 @@ uint32_t read_u32_le(const uint8_t* p) {
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
-} // namespace
-
-bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>& out) {
+bool snappy_decompress_into(std::span<const uint8_t> compressed, std::vector<uint8_t>& out) {
     out.clear();
     if (compressed.empty()) return false;
 
@@ -40,6 +38,9 @@ bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>
     if (!read_snappy_varint(compressed, pos, expected_len) || expected_len > (256u * 1024u * 1024u)) {
         return false;
     }
+    // Snappy cannot expand by more than 64 bytes per 3-byte copy element (~21x). A header that
+    // claims more than the input could ever produce is rejected before anything is allocated.
+    if (expected_len / 32 > compressed.size() - pos) return false;
     out.reserve(expected_len);
 
     while (pos < compressed.size()) {
@@ -47,18 +48,19 @@ bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>
         const uint8_t type = tag & 0x03u;
 
         if (type == 0) {
-            // Literal
-            uint32_t len = (tag >> 2) + 1;
+            // Literal (64-bit length: a 4-byte length of 0xFFFFFFFF must not wrap to 0 on the +1)
+            uint64_t len = (tag >> 2) + 1;
             if (len > 60) {
-                const uint32_t extra_bytes = len - 60;
-                if (pos + extra_bytes > compressed.size()) return false;
+                const uint32_t extra_bytes = static_cast<uint32_t>(len - 60);
+                if (extra_bytes > compressed.size() - pos) return false;
                 len = 0;
                 for (uint32_t i = 0; i < extra_bytes; ++i) {
-                    len |= static_cast<uint32_t>(compressed[pos++]) << (i * 8);
+                    len |= static_cast<uint64_t>(compressed[pos++]) << (i * 8);
                 }
                 len += 1;
             }
-            if (pos + len > compressed.size()) return false;
+            if (len > compressed.size() - pos) return false;
+            if (len > expected_len - out.size()) return false;  // would exceed the declared size
             out.insert(out.end(), compressed.begin() + static_cast<ptrdiff_t>(pos),
                        compressed.begin() + static_cast<ptrdiff_t>(pos + len));
             pos += len;
@@ -82,6 +84,7 @@ bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>
                 pos += 4;
             }
             if (offset == 0 || offset > out.size()) return false;
+            if (len > expected_len - out.size()) return false;  // would exceed the declared size
             for (uint32_t i = 0; i < len; ++i) {
                 out.push_back(out[out.size() - offset]);
             }
@@ -91,8 +94,7 @@ bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>
     return out.size() == expected_len;
 }
 
-bool hap_unpack_frame(std::span<const uint8_t> hap_packet, HapDecodedFrame& out_frame) {
-    out_frame = HapDecodedFrame{};
+bool hap_unpack_frame_into(std::span<const uint8_t> hap_packet, HapDecodedFrame& out_frame) {
     if (hap_packet.size() < 4) return false;
 
     uint32_t section_len = read_u24_le(hap_packet.data());
@@ -104,7 +106,7 @@ bool hap_unpack_frame(std::span<const uint8_t> hap_packet, HapDecodedFrame& out_
         section_len = read_u32_le(hap_packet.data() + 4);
         header_len = 8;
     }
-    if (header_len + section_len > hap_packet.size()) return false;
+    if (section_len > hap_packet.size() - header_len) return false;
 
     const std::span<const uint8_t> payload = hap_packet.subspan(header_len, section_len);
     const uint8_t compressor = section_type & 0xF0u;
@@ -128,6 +130,23 @@ bool hap_unpack_frame(std::span<const uint8_t> hap_packet, HapDecodedFrame& out_
         out_frame.was_snappy_compressed = true;
         return snappy_decompress(payload, out_frame.dxt_blocks);
     }
+    // 0xC0 ("complex": decode-instructions container with several independently compressed
+    // chunks) is not supported; such frames are rejected, never partially decoded.
+    return false;
+}
+
+} // namespace
+
+bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>& out) {
+    if (snappy_decompress_into(compressed, out)) return true;
+    out.clear();  // never hand back a partial block
+    return false;
+}
+
+bool hap_unpack_frame(std::span<const uint8_t> hap_packet, HapDecodedFrame& out_frame) {
+    out_frame = HapDecodedFrame{};
+    if (hap_unpack_frame_into(hap_packet, out_frame)) return true;
+    out_frame = HapDecodedFrame{};  // a rejected packet leaves no format or partial blocks behind
     return false;
 }
 
@@ -137,9 +156,10 @@ bool hap_dxt5_to_rgba8(
     uint32_t height,
     std::vector<uint8_t>& out_rgba) {
     if (width == 0 || height == 0) return false;
-    const uint32_t bx_count = (width + 3) / 4;
-    const uint32_t by_count = (height + 3) / 4;
-    if (dxt5_blocks.size() < static_cast<size_t>(bx_count) * by_count * 16) return false;
+    // 64-bit so that neither width + 3 nor the block count can wrap for absurd dimensions.
+    const uint32_t bx_count = static_cast<uint32_t>((static_cast<uint64_t>(width) + 3) / 4);
+    const uint32_t by_count = static_cast<uint32_t>((static_cast<uint64_t>(height) + 3) / 4);
+    if (static_cast<uint64_t>(bx_count) * by_count > dxt5_blocks.size() / 16) return false;
 
     out_rgba.assign(static_cast<size_t>(width) * height * 4, 0);
 

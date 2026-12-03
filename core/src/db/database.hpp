@@ -4,10 +4,14 @@
 #include "scripture/reference_parser.hpp"
 
 #include <sqlite3.h>
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace prezent::db {
@@ -61,6 +65,14 @@ struct JournalState {
     uint32_t cleared_layers_mask = 0;
     bool is_blackout = false;
     bool is_logo_active = false;
+    // Output state that used to live only in memory and was lost by a crash (schema v3).
+    std::string announcement_text;
+    std::string active_message_text;
+    int64_t message_expires_at_ms = 0;   // wall-clock unix ms; 0 = message has no expiry
+    bool mask_enabled = false;
+    bool live_video_input_enabled = false;
+    // One line per non-stopped timer: "<state> <accumulated_ms> <wall-clock start unix ms> <timer id>".
+    std::string timers_state;
 };
 
 struct ScriptureLookupResult {
@@ -204,24 +216,106 @@ struct CcliUsageRecord {
     int32_t display_count = 1;
 };
 
-class Database {
+// The library writes bulk importers perform. Importers parse untrusted files for seconds (a
+// hostile SQLite file runs to its 15 s deadline); they are handed this instead of the Database so
+// the engine can take its mutex around each single write rather than around the whole import.
+class ImportSink {
+public:
+    virtual ~ImportSink() = default;
+
+    virtual std::optional<std::string> import_song_item(
+        const std::string& library_name,
+        const std::string& title,
+        const std::string& author,
+        const std::string& copyright,
+        const std::string& ccli_number,
+        const std::string& source_origin,
+        const std::vector<SlideInput>& slides) = 0;
+    virtual bool add_item_to_schedule(const std::string& schedule_id, const std::string& item_id, int32_t insert_index) = 0;
+    virtual bool upsert_theme(const ThemeRecord& theme) = 0;
+    virtual std::optional<std::string> upsert_prop(const PropRecord& prop) = 0;
+    virtual bool upsert_stage_layout(const StageLayoutRecord& layout) = 0;
+    virtual int32_t import_bible_verses(
+        const std::string& abbreviation,
+        const std::string& name,
+        const std::string& language,
+        const std::string& license,
+        const std::string& copyright_notice,
+        const std::vector<BibleVerseInput>& verses) = 0;
+    virtual int32_t upsert_bible_verses_incremental(
+        const std::string& abbreviation,
+        const std::string& name,
+        const std::string& language,
+        const std::string& license,
+        const std::string& copyright_notice,
+        const std::vector<BibleVerseInput>& verses) = 0;
+};
+
+// What the connection of Database::store_bible_verses_detached() shares with the library connection.
+struct DetachedWriteState {
+    std::atomic<bool> active{false};
+    // Held exactly while the detached connection holds SQLite's write lock (one short transaction
+    // at a time), so a write on the library connection can wait for that instead of failing.
+    std::timed_mutex txn_mu;
+    std::atomic<uint64_t> txn_seq{0};
+    std::atomic<int> wal_frames_checkpointed{0};  // WAL frames actually checkpointed so far
+    std::atomic<int> wal_frames_pending{0};       // Latest WAL size reported by commit hook
+    std::atomic<bool> cancel_requested{false};    // Set during engine teardown so detached imports stop promptly
+    std::atomic<bool> automerge_restore_needed{false};
+};
+
+class Database final : public ImportSink {
 public:
     Database() = default;
-    ~Database();
+    ~Database() override;
 
     Database(const Database&) = delete;
     Database& operator=(const Database&) = delete;
 
+    // Newest PRAGMA user_version this build understands; open() refuses anything newer.
+    static constexpr int32_t kSchemaVersion = 3;
+
     bool open(const std::string& path);
     void close();
     bool is_open() const { return db_ != nullptr; }
+    // Why the most recent open() returned false (what failed and the SQLite / OS reason).
+    const std::string& open_error() const { return open_error_; }
+    // Stable classification of that failure (a PrezentCreateError), recorded where it is detected.
+    int32_t open_error_code() const { return open_error_code_; }
+    bool is_in_memory() const { return in_memory_; }
+    bool is_read_only() const;
+    const std::string& path() const { return path_; }
+
+    // Moves `path` and its -wal/-shm aside as "<path>.corrupt-<UTC timestamp>[-wal|-shm]".
+    // Never deletes or overwrites; refuses while a running engine holds the library lock.
+    static bool quarantine(const std::string& path, std::string* out_new_path, std::string* out_error);
+
+    // Write health. A "failed write" is a statement SQLite could not persist (locked, I/O error,
+    // disk full, read-only); rejected input such as a constraint violation is not counted.
+    int32_t failed_write_count() const { return failed_writes_; }
+    bool last_write_failed() const { return last_write_failed_; }
+    const std::string& last_error() const { return last_error_; }
+    int last_error_rc() const { return last_error_rc_; }
+    void note_external_write_error(int rc, std::string message);
+    // True when the write lock can be taken right now. Never waits and never counts as a failure.
+    bool can_write_now();
+    void set_busy_timeout_ms(int32_t ms);
+    // WAL checkpointing moved off the live commit path onto a background thread (lock-free w.r.t. mu_).
+    bool needs_wal_checkpoint() const;
+    bool checkpoint_wal_detached();
+    void request_cancel_detached() { detached_.cancel_requested.store(true, std::memory_order_release); }
+    bool restore_fts_automerge_if_needed();
+    // Changes whenever slides or items may have changed: bumped by every writer on this connection
+    // and by any commit made through another connection.
+    uint64_t slides_epoch() const;
 
     bool seed_demo_data();
 
     // Schedule / Playlist operations
     std::string get_default_schedule_id() const;
+    bool schedule_exists(const std::string& schedule_id) const;
     std::vector<ScheduleEntry> list_schedule_entries(const std::string& schedule_id) const;
-    bool add_item_to_schedule(const std::string& schedule_id, const std::string& item_id, int32_t insert_index);
+    bool add_item_to_schedule(const std::string& schedule_id, const std::string& item_id, int32_t insert_index) override;
     bool reorder_schedule_item(const std::string& schedule_id, int32_t from_index, int32_t to_index);
     bool remove_schedule_item(const std::string& schedule_id, int32_t index);
 
@@ -239,7 +333,7 @@ public:
         const std::string& copyright,
         const std::string& ccli_number,
         const std::string& source_origin,
-        const std::vector<SlideInput>& slides);
+        const std::vector<SlideInput>& slides) override;
 
     // Scripture lookup, FTS5 keyword search & bulk import
     std::optional<ScriptureLookupResult> lookup_scripture(
@@ -278,7 +372,7 @@ public:
         const std::string& language,
         const std::string& license,
         const std::string& copyright_notice,
-        const std::vector<BibleVerseInput>& verses);
+        const std::vector<BibleVerseInput>& verses) override;
 
     int32_t upsert_bible_verses_incremental(
         const std::string& abbreviation,
@@ -286,7 +380,25 @@ public:
         const std::string& language,
         const std::string& license,
         const std::string& copyright_notice,
-        const std::vector<BibleVerseInput>& verses);
+        const std::vector<BibleVerseInput>& verses) override;
+
+    // import_bible_verses / upsert_bible_verses_incremental for a library that is on screen: the
+    // same result, written through a second connection in many short transactions. Call it
+    // WITHOUT the lock that guards this object, and one call at a time. The verses are staged
+    // under a new bible id that no `bibles` row names (so no query can see them) and become the
+    // translation in one final short transaction: a failure or a kill before that leaves the
+    // previous content untouched. `between_transactions` runs after each transaction, no SQLite
+    // lock held. On-disk libraries only. *out_storage_failed: SQLite could not write (not bad input).
+    int32_t store_bible_verses_detached(
+        const std::string& abbreviation,
+        const std::string& name,
+        const std::string& language,
+        const std::string& license,
+        const std::string& copyright_notice,
+        const std::vector<BibleVerseInput>& verses,
+        bool replace_existing,
+        const std::function<void()>& between_transactions,
+        bool* out_storage_failed);
 
     std::optional<std::string> insert_scripture_into_schedule(
         const std::string& schedule_id,
@@ -298,32 +410,42 @@ public:
     // Crash-safe Sunday-morning journal
     bool save_journal(const JournalState& state);
     std::optional<JournalState> load_journal() const;
+    // Small persistent key/value store for app-level settings (e.g. the LAN remote access token).
+    std::optional<std::string> get_setting(std::string_view key) const;
+    // Distinguishes "row does not exist" (returns true, out_found = false) from a SQLite read error
+    // (returns false), so callers never mistake a transient I/O or lock error for a missing setting.
+    bool get_setting_checked(std::string_view key, std::string& out_value, bool& out_found) const;
+    bool set_setting(std::string_view key, std::string_view value);
 
     // Phase 2: Themes, Screens, Audience Looks, Timers, Props & Stage Layouts
     std::vector<ThemeRecord> list_themes() const;
     std::optional<ThemeRecord> get_theme(const std::string& theme_id) const;
-    bool upsert_theme(const ThemeRecord& theme);
+    bool upsert_theme(const ThemeRecord& theme) override;
 
     std::vector<ScreenRecord> list_screens() const;
     std::vector<LookRecord> list_looks() const;
     bool set_active_look(const std::string& look_id);
     std::optional<LookScreenRuleRecord> get_look_rule(const std::string& look_id, const std::string& screen_id) const;
+    std::vector<LookScreenRuleRecord> list_look_rules() const;
 
     std::vector<TimerRecord> list_timers() const;
     bool update_timer_duration(const std::string& timer_id, int32_t duration_seconds);
 
     std::vector<PropRecord> list_props() const;
     bool set_prop_active(const std::string& prop_id, bool active);
-    std::optional<std::string> upsert_prop(const PropRecord& prop);
+    std::optional<std::string> upsert_prop(const PropRecord& prop) override;
 
     std::vector<StageLayoutRecord> list_stage_layouts() const;
-    bool upsert_stage_layout(const StageLayoutRecord& layout);
+    bool upsert_stage_layout(const StageLayoutRecord& layout) override;
 
     // Phase 3: Macros, Slide Actions & Multi-Channel Audio Buses/Playlists
     std::vector<MacroRecord> list_macros() const;
     std::optional<MacroRecord> get_macro(const std::string& macro_id) const;
     bool attach_macro_to_slide(const std::string& item_id, int32_t slide_index, const std::string& macro_id);
     std::vector<std::string> list_slide_macro_ids(const std::string& item_id, int32_t slide_index) const;
+    // Every non-empty slides.background_media_path. False when the list could not be read (the
+    // caller must then assume any file may be referenced).
+    bool list_slide_media_paths(std::vector<std::string>& out) const;
 
     std::vector<AudioBusRecord> list_audio_buses() const;
     std::vector<AudioTrackRecord> list_audio_tracks() const;
@@ -331,7 +453,8 @@ public:
     std::optional<std::string> add_audio_track(const AudioTrackRecord& track);
 
     // Phase 4: CCLI Auto-Reporting & Ecosystem Settings
-    bool record_ccli_usage(const std::string& item_id, const std::string& service_date_override = "");
+    // Returns false only when the write failed; an item that is not a song is nothing to record.
+    bool record_ccli_usage(const std::string& item_id, const std::string& service_date_override = "", int32_t count = 1);
     std::vector<CcliUsageRecord> list_ccli_usage() const;
 
     // Phase 5: Per-Screen Edge Blend, Corner-Pin Warping & LED Pixel Mapping
@@ -340,11 +463,49 @@ public:
     bool reset_screen_warp(const std::string& screen_id);
 
 private:
+    class Transaction;
+
     bool exec_sql(const char* sql);
+    bool prepare_write(const char* sql, sqlite3_stmt** out);
+    bool fail_open(PrezentCreateError code, std::string message);
+    bool step_done(sqlite3_stmt* stmt);
+    void note_write_result(int rc);
     bool init_schema();
+    bool apply_schema_v2();
+    bool apply_schema_v3();
+    bool ensure_v3_objects();
+    bool add_column_if_missing(const char* table, const char* column, const char* declaration);
+    bool rebuild_search_indexes();
+    bool ensure_essential_rows();
+    void finish_interrupted_bible_import();
+    static int on_busy(void* self, int attempts);
+    static int on_wal_commit(void* self, sqlite3* db, const char* schema, int wal_frames);
+    bool refresh_item_fts(const std::string& item_id);
+    int32_t store_bible_verses(
+        const std::string& abbreviation,
+        const std::string& name,
+        const std::string& language,
+        const std::string& license,
+        const std::string& copyright_notice,
+        const std::vector<BibleVerseInput>& verses,
+        bool replace_existing);
     std::string ensure_library_id(const std::string& library_name);
 
     sqlite3* db_ = nullptr;
+    std::string path_;
+    std::string open_error_;
+    int32_t open_error_code_ = PREZENT_CREATE_OK;
+    bool in_memory_ = false;
+    intptr_t instance_lock_ = -1;   // "<db>.lock" held for the lifetime of the connection
+
+    int32_t failed_writes_ = 0;
+    bool last_write_failed_ = false;
+    std::string last_error_;
+    int last_error_rc_ = 0;         // SQLite result code that produced last_error_
+    uint64_t slides_generation_ = 0;
+
+    DetachedWriteState detached_;
+    uint64_t detached_txn_not_waited_for_ = 0;  // the one on_busy() gave up on (see there)
 };
 
 } // namespace prezent::db

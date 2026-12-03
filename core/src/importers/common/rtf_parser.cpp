@@ -1,4 +1,5 @@
 #include "importers/common/rtf_parser.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -68,7 +69,9 @@ std::string rtf_to_plain_text(std::string_view rtf) {
         ++start;
     }
     if (start >= rtf.size() || rtf[start] != '{') {
-        return std::string(rtf);
+        std::string plain(rtf);
+        sanitize_utf8(plain);
+        return plain;
     }
 
     std::string out;
@@ -80,6 +83,11 @@ std::string rtf_to_plain_text(std::string_view rtf) {
 
     size_t i = start;
     int pending_skip_chars = 0;
+    // \uN carries UTF-16 code units, so an astral character (emoji) arrives as two \u words.
+    // The high half is written as U+FFFD and remembered; a low half that follows with nothing
+    // emitted in between replaces it with the combined code point.
+    uint32_t high_surrogate = 0;
+    size_t high_surrogate_end = 0;
 
     while (i < rtf.size()) {
         const char ch = rtf[i];
@@ -207,7 +215,17 @@ std::string rtf_to_plain_text(std::string_view rtf) {
                 out.push_back('\t');
             } else if (word == "u" && has_param) {
                 uint32_t cp = static_cast<uint32_t>(param < 0 ? (65536 + param) : param);
+                const bool is_high = cp >= 0xD800 && cp <= 0xDBFF;
+                const bool is_low = cp >= 0xDC00 && cp <= 0xDFFF;
+                if (is_low && high_surrogate != 0 && out.size() == high_surrogate_end) {
+                    out.resize(out.size() - 3);
+                    cp = 0x10000 + ((high_surrogate - 0xD800) << 10) + (cp - 0xDC00);
+                } else if (is_high || is_low) {
+                    cp = 0xFFFD;  // unpaired half: never emit CESU-8 surrogate bytes
+                }
                 append_utf8(out, cp);
+                high_surrogate = is_high ? static_cast<uint32_t>(param < 0 ? (65536 + param) : param) : 0;
+                high_surrogate_end = out.size();
                 pending_skip_chars = stack.back().uc_skip;
             } else if (word == "emdash") {
                 append_utf8(out, 0x2014);
@@ -240,6 +258,7 @@ std::string rtf_to_plain_text(std::string_view rtf) {
     while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
         out.pop_back();
     }
+    sanitize_utf8(out);  // raw 8-bit literals in the RTF body
     return out;
 }
 

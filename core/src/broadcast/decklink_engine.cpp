@@ -1,7 +1,9 @@
 #include "broadcast/decklink_engine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <utility>
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
@@ -43,15 +45,6 @@ void* dl_lookup(void* lib, const char* sym) {
 #endif
 }
 
-void dl_close_lib(void* lib) {
-    if (!lib) return;
-#ifdef _WIN32
-    FreeLibrary(reinterpret_cast<HMODULE>(lib));
-#else
-    dlclose(lib);
-#endif
-}
-
 #ifdef __APPLE__
 std::string cf_to_std(CFStringRef s) {
     if (!s) return {};
@@ -62,44 +55,98 @@ std::string cf_to_std(CFStringRef s) {
     return {};
 }
 
-// Binary-compatible prefix of Blackmagic DeckLink SDK COM/CFPlugIn interfaces on macOS
+// Binary-compatible prefix of the Blackmagic DeckLink SDK interfaces on macOS.
+//
+// The SDK declares them as C++ classes deriving from the CFPlugIn COM IUnknown
+// (CoreFoundation/CFPlugInCOM.h), so each object starts with a pointer to this table:
+//   slot 0  HRESULT QueryInterface(REFIID iid, LPVOID* ppv)
+//   slot 1  ULONG   AddRef()
+//   slot 2  ULONG   Release()
+//   slot 3+ the interface's own methods in declaration order (the SDK declares its protected
+//           virtual destructor last, so it sits after them).
+//
+// On macOS REFIID is CFUUIDBytes passed BY VALUE (16 bytes in two registers). Declaring it as a
+// pointer makes the callee read two host pointers as the IID and take ppv from a register the
+// host never set, then store NULL through it.
+//
+// These declarations are macOS-only. Do not reuse them elsewhere:
+//   Windows  real COM: REFIID is `const GUID&` (a pointer), strings are BSTR, and the iterator
+//            comes from CoCreateInstance(CLSID_CDeckLinkIterator), not from an exported function.
+//   Linux    REFIID is a 16-byte struct passed by value (LinuxCOM.h), strings are malloc'ed
+//            `const char*` the caller frees, the iterator comes from libDeckLinkAPI.so.
+using DeckLinkIid = CFUUIDBytes;
+using DeckLinkResult = SInt32; // HRESULT; S_OK == 0
+
 struct MinimalIUnknown {
     struct Vtbl {
-        int32_t (*QueryInterface)(void* self, const uint8_t iid[16], void** ppv);
-        uint32_t (*AddRef)(void* self);
-        uint32_t (*Release)(void* self);
+        DeckLinkResult (*QueryInterface)(void* self, DeckLinkIid iid, void** ppv);
+        UInt32 (*AddRef)(void* self);
+        UInt32 (*Release)(void* self);
     };
     Vtbl* vtbl;
 };
 
 struct MinimalIDeckLink {
     struct Vtbl {
-        int32_t (*QueryInterface)(void* self, const uint8_t iid[16], void** ppv);
-        uint32_t (*AddRef)(void* self);
-        uint32_t (*Release)(void* self);
-        int32_t (*GetModelName)(void* self, CFStringRef* modelName);
-        int32_t (*GetDisplayName)(void* self, CFStringRef* displayName);
+        DeckLinkResult (*QueryInterface)(void* self, DeckLinkIid iid, void** ppv);
+        UInt32 (*AddRef)(void* self);
+        UInt32 (*Release)(void* self);
+        DeckLinkResult (*GetModelName)(void* self, CFStringRef* modelName);
+        DeckLinkResult (*GetDisplayName)(void* self, CFStringRef* displayName);
     };
     Vtbl* vtbl;
 };
 
 struct MinimalIDeckLinkIterator {
     struct Vtbl {
-        int32_t (*QueryInterface)(void* self, const uint8_t iid[16], void** ppv);
-        uint32_t (*AddRef)(void* self);
-        uint32_t (*Release)(void* self);
-        int32_t (*Next)(void* self, MinimalIDeckLink** deckLinkInstance);
+        DeckLinkResult (*QueryInterface)(void* self, DeckLinkIid iid, void** ppv);
+        UInt32 (*AddRef)(void* self);
+        UInt32 (*Release)(void* self);
+        DeckLinkResult (*Next)(void* self, MinimalIDeckLink** deckLinkInstance);
     };
     Vtbl* vtbl;
 };
 
-// Official Blackmagic DeckLink SDK IIDs for runtime interface capability probing
 // IID_IDeckLinkKeyer = 89AFCAF5-65F8-421E-98F7-96FE5F5BFBA3
-static constexpr uint8_t kIidDeckLinkKeyer[16] = {
+constexpr DeckLinkIid kIidDeckLinkKeyer = {
     0x89, 0xAF, 0xCA, 0xF5, 0x65, 0xF8, 0x42, 0x1E,
     0x98, 0xF7, 0x96, 0xFE, 0x5F, 0x5B, 0xFB, 0xA3
 };
+
+// The framework exports its factories with an interface-version suffix; the unsuffixed
+// CreateDeckLinkIteratorInstance exists only in the SDK's DeckLinkAPIDispatch.cpp, which an
+// application compiles in. Newest first. Only versions whose IDeckLinkIterator / IDeckLink
+// layout matches the tables above are listed, so an unknown future revision is never called.
+constexpr const char* kCreateIteratorSymbols[] = {
+    "CreateDeckLinkIteratorInstance_0004", // Desktop Video 12.x and later
+    "CreateDeckLinkIteratorInstance_0003", // 11.x
+    "CreateDeckLinkIteratorInstance_0002", // 10.x
+};
+
+// A misbehaving runtime must not be able to keep the enumeration loop running forever.
+constexpr int32_t kMaxDeckLinkDevices = 64;
+
+template <typename T>
+void com_release(T* obj) {
+    if (obj && obj->vtbl && obj->vtbl->Release) obj->vtbl->Release(obj);
+}
+
+// Calls a `HRESULT Get...Name(CFStringRef*)` slot; empty on any failure.
+std::string com_string(MinimalIDeckLink* dev, DeckLinkResult (*getter)(void*, CFStringRef*)) {
+    if (!getter) return {};
+    CFStringRef cf = nullptr;
+    if (getter(dev, &cf) != 0 || !cf) return {}; // on failure the out value is not ours to release
+    std::string out = cf_to_std(cf);
+    CFRelease(cf);
+    return out;
+}
 #endif
+
+constexpr uint32_t kMaxFrameDim = 8192; // 8K UHD is 7680 x 4320
+
+// With Desktop Video installed but no device attached, look again this often (hot-plugged
+// Thunderbolt units). Never per probe: probe() runs on the render-sync path.
+constexpr auto kRescanInterval = std::chrono::seconds(10);
 
 // Build a valid Blackmagic ATEM UDP protocol command packet (header + 4-char command block)
 std::vector<uint8_t> build_atem_udp_packet(const std::string& command_kind, int32_t param) {
@@ -182,11 +229,10 @@ bool send_udp_nonblocking(const std::string& ip, uint16_t port, const std::vecto
 } // namespace
 
 DeckLinkEngine::~DeckLinkEngine() {
+    // The Desktop Video runtime is deliberately left loaded: it may own driver-notification
+    // threads, and unmapping a vendor library under them at engine teardown can only crash.
     std::lock_guard<std::mutex> lock(mu_);
-    if (dll_handle_) {
-        dl_close_lib(dll_handle_);
-        dll_handle_ = nullptr;
-    }
+    dll_handle_ = nullptr;
 }
 
 bool DeckLinkEngine::probe(bool force) {
@@ -214,8 +260,15 @@ bool DeckLinkEngine::probe(bool force) {
             }
         }
     }
-    if (loaded_ && (devices_.empty() || force)) {
-        enumerate_devices_locked();
+    if (loaded_) {
+        // `devices_.empty()` alone re-enumerated on every call when no device was attached.
+        const auto now = std::chrono::steady_clock::now();
+        const bool rescan_due = devices_.empty() && (now - last_enumeration_ >= kRescanInterval);
+        if (force || !enumerated_ || rescan_due) {
+            enumerate_devices_locked();
+            enumerated_ = true;
+            last_enumeration_ = now;
+        }
     }
     return loaded_;
 }
@@ -225,46 +278,45 @@ void DeckLinkEngine::enumerate_devices_locked() {
 #ifdef __APPLE__
     if (!dll_handle_) return;
     using CreateIterFn = MinimalIDeckLinkIterator* (*)();
-    auto create_iter = reinterpret_cast<CreateIterFn>(dl_lookup(dll_handle_, "CreateDeckLinkIteratorInstance"));
-    if (!create_iter) return;
+    CreateIterFn create_iter = nullptr;
+    for (const char* sym : kCreateIteratorSymbols) {
+        create_iter = reinterpret_cast<CreateIterFn>(dl_lookup(dll_handle_, sym));
+        if (create_iter) break;
+    }
+    if (!create_iter) return; // runtime too old / too new for the layouts above: report no devices
     MinimalIDeckLinkIterator* iter = create_iter();
-    if (!iter || !iter->vtbl || !iter->vtbl->Next) return;
+    if (!iter) return; // drivers not installed or not running
+    if (!iter->vtbl || !iter->vtbl->Next) {
+        com_release(iter);
+        return;
+    }
 
-    int32_t idx = 0;
-    MinimalIDeckLink* dev = nullptr;
-    while (iter->vtbl->Next(iter, &dev) == 0 && dev != nullptr) {
+    for (int32_t idx = 0; idx < kMaxDeckLinkDevices; ++idx) {
+        MinimalIDeckLink* dev = nullptr;
+        if (iter->vtbl->Next(iter, &dev) != 0 || !dev) break; // S_FALSE: end of list
+        if (!dev->vtbl) break;                                 // not an interface we understand
+
         DeckLinkDeviceInfo info;
         info.device_index = idx;
-        CFStringRef cfModel = nullptr;
-        CFStringRef cfDisp = nullptr;
-        if (dev->vtbl && dev->vtbl->GetModelName && dev->vtbl->GetModelName(dev, &cfModel) == 0 && cfModel) {
-            info.model_name = cf_to_std(cfModel);
-            CFRelease(cfModel);
-        }
-        if (dev->vtbl && dev->vtbl->GetDisplayName && dev->vtbl->GetDisplayName(dev, &cfDisp) == 0 && cfDisp) {
-            info.display_name = cf_to_std(cfDisp);
-            CFRelease(cfDisp);
-        }
+        info.model_name = com_string(dev, dev->vtbl->GetModelName);
+        info.display_name = com_string(dev, dev->vtbl->GetDisplayName);
         if (info.display_name.empty()) info.display_name = info.model_name.empty() ? ("DeckLink Device #" + std::to_string(idx + 1)) : info.model_name;
         if (info.model_name.empty()) info.model_name = info.display_name;
 
         info.supports_output = true;
         info.supports_input = true;
         void* keyer = nullptr;
-        if (dev->vtbl && dev->vtbl->QueryInterface &&
+        if (dev->vtbl->QueryInterface &&
             dev->vtbl->QueryInterface(dev, kIidDeckLinkKeyer, &keyer) == 0 && keyer) {
             info.supports_internal_keying = true;
             info.supports_external_keying = true;
-            auto* unk = static_cast<MinimalIUnknown*>(keyer);
-            if (unk->vtbl && unk->vtbl->Release) unk->vtbl->Release(unk);
+            com_release(static_cast<MinimalIUnknown*>(keyer));
         }
         info.is_active_output = config_.enabled && (config_.output_device_index == idx);
         devices_.push_back(std::move(info));
-        if (dev->vtbl && dev->vtbl->Release) dev->vtbl->Release(dev);
-        ++idx;
-        dev = nullptr;
+        com_release(dev);
     }
-    if (iter->vtbl->Release) iter->vtbl->Release(iter);
+    com_release(iter);
 #endif
 }
 
@@ -306,6 +358,8 @@ bool DeckLinkEngine::split_alpha_to_fill_and_key(
     std::vector<uint8_t>& out_fill,
     std::vector<uint8_t>& out_key) {
     if (!rgba_or_bgra || width == 0 || height == 0) return false;
+    // Two scratch planes of width * height * 4 bytes: refuse sizes no SDI format comes close to.
+    if (width > kMaxFrameDim || height > kMaxFrameDim) return false;
     const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t byte_count = pixel_count * 4;
     out_fill.resize(byte_count);
@@ -343,6 +397,7 @@ bool DeckLinkEngine::split_alpha_to_fill_and_key(
 bool DeckLinkEngine::submit_rgba_frame(const uint8_t* rgba, uint32_t width, uint32_t height) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!config_.enabled || !rgba || width == 0 || height == 0) return false;
+    if (width > kMaxFrameDim || height > kMaxFrameDim) return false;
     if (config_.keying_mode == DeckLinkKeyingMode::ExternalKeyAndFill) {
         if (!split_alpha_to_fill_and_key(rgba, width, height, config_.premultiplied_alpha, fill_scratch_, key_scratch_)) {
             return false;

@@ -26,14 +26,14 @@ std::string build_byok_bible_url(
 
 // Parses Crossway ESV JSON, Tyndale NLT HTML/JSON, or API.Bible JSON and caches verses into SQLite + FTS5
 scripture::BibleImportReport ingest_byok_bible_json(
-    db::Database& db,
+    db::ImportSink& db,
     std::string_view provider,
     std::string_view bible_abbrev,
     std::string_view response_body);
 
 // Parses pasted passage text (e.g. from BibleGateway, YouVersion, or Logos) into a specific translation (ESV/NIV/NLT/NASB/etc.)
 scripture::BibleImportReport ingest_scripture_paste(
-    db::Database& db,
+    db::ImportSink& db,
     std::string_view bible_abbrev,
     std::string_view reference_hint,
     std::string_view raw_text);

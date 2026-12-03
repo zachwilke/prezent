@@ -95,9 +95,76 @@ public sealed record GpuAdapterDto(
     string Backend,
     string GpuFamily);
 
+/// <summary>The library at <see cref="DbPath"/> could not be opened (corrupt, read-only, newer than the app, or in use by another running copy).</summary>
+public sealed class EngineCreateException(string dbPath, string reason, PrezentCreateError code)
+    : InvalidOperationException($"Could not open the Prezent library at '{dbPath}': {reason}")
+{
+    public string DbPath { get; } = dbPath;
+    public string Reason { get; } = reason;
+    /// <summary>What kind of failure it was: decides which ways forward are safe to offer.</summary>
+    public PrezentCreateError Code { get; } = code;
+}
+
+/// <summary>A loaded plugin as the core reports it. A plugin whose handler failed is disabled but stays listed.</summary>
+public sealed record PluginDto(string Id, string Name, string Version, string Author, uint EventsReceived, uint Failures, bool Disabled)
+{
+    public string StatusText => Disabled
+        ? $"disabled after an error ({Failures} failure{(Failures == 1 ? "" : "s")})"
+        : $"running ({EventsReceived} event{(EventsReceived == 1 ? "" : "s")} received)";
+}
+
+/// <summary>An attached display. <see cref="Index"/> is what OpenAudienceOutput takes; it changes when displays are plugged in or out.</summary>
+public sealed record DisplayDto(int Index, uint DisplayId, string Name, int Width, int Height, bool IsPrimary)
+{
+    public string Label => $"{Name} — {Width}x{Height}{(IsPrimary ? " (primary)" : "")}";
+}
+
+/// <summary>
+/// The display an operator chose for the audience output, remembered by name and resolution because a
+/// display's index changes when cables move. IsPrimary: it was the operator's own display when chosen.
+/// </summary>
+public sealed record AudienceDisplayChoice(string Name, int Width, int Height, bool IsPrimary)
+{
+    /// <summary>
+    /// The chosen display among those attached now, or null when it is not there. A display that is now the
+    /// primary one only matches when the primary is what was chosen: the output must never end up covering
+    /// the operator's own screen by itself.
+    /// </summary>
+    public DisplayDto? FindIn(IReadOnlyList<DisplayDto> displays)
+    {
+        foreach (var d in displays)
+        {
+            if (d.Name == Name && d.Width == Width && d.Height == Height && (!d.IsPrimary || IsPrimary)) return d;
+        }
+        return null;
+    }
+}
+
 public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 {
-    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    /// <summary>The C ABI this assembly's struct layouts and signatures were written against.</summary>
+    public const uint ExpectedAbiVersion = 11;
+
+    // What the renderer on this machine really implements (prezent_render_get_capabilities). Anything
+    // it lacks is refused here, visibly, instead of setting core state that nothing acts on. Until a
+    // renderer has been asked, nothing is refused: an engine without one only keeps the state.
+    private PrezentRenderCaps _renderCaps = (PrezentRenderCaps)uint.MaxValue;
+    public bool IsAudioPlaybackSupported => (_renderCaps & PrezentRenderCaps.AudioPlayback) != 0;
+    public bool IsProgramRecordingSupported => (_renderCaps & PrezentRenderCaps.ProgramRecording) != 0;
+    public bool IsRtmpStreamSupported => (_renderCaps & PrezentRenderCaps.RtmpStream) != 0;
+    public bool IsLiveCameraSupported => (_renderCaps & PrezentRenderCaps.LiveCamera) != 0;
+    // The Windows renderer reports refused requests in these same words, so the operator sees one notice, not two.
+    public const string AudioUnsupportedNotice = "Audio track playback is not supported on Windows yet.";
+    public const string RecordingUnsupportedNotice = "Program recording is not supported on Windows yet.";
+    public const string RtmpUnsupportedNotice = "RTMP streaming is not supported on Windows yet.";
+    public const string CameraUnsupportedNotice = "The live camera cannot be used on this computer: Windows video support (Media Foundation) is missing or could not start.";
+
+    private const int MaxWebLyricsBodyBytes = 2 * 1024 * 1024;
+    private const int MaxHttpRedirects = 5;
+    private static readonly HttpClient SharedHttp = new(new HttpClientHandler { AllowAutoRedirect = false })
+    {
+        Timeout = TimeSpan.FromSeconds(15)
+    };
     private nint _core;
     private nint _renderer;
     private bool _disposed;
@@ -302,11 +369,62 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    // Comes from the renderer's output status (RefreshStatus), never from what a button press hoped for.
     private bool _isAudienceOutputOpen;
     public bool IsAudienceOutputOpen
     {
         get => _isAudienceOutputOpen;
         private set { if (_isAudienceOutputOpen != value) { _isAudienceOutputOpen = value; OnPropertyChanged(); } }
+    }
+
+    /// <summary>The <see cref="DisplayDto.DisplayId"/> of the display the open audience output is on (0 when it is closed).</summary>
+    public uint AudienceOutputDisplayId { get; private set; }
+
+    // Blackout / logo as the core has them: MIDI, macros and the web remote change them too.
+    private bool _isBlackout;
+    public bool IsBlackout
+    {
+        get => _isBlackout;
+        private set { if (_isBlackout != value) { _isBlackout = value; OnPropertyChanged(); } }
+    }
+
+    private bool _isLogoActive;
+    public bool IsLogoActive
+    {
+        get => _isLogoActive;
+        private set { if (_isLogoActive != value) { _isLogoActive = value; OnPropertyChanged(); } }
+    }
+
+    /// <summary>Ongoing problems the operator must know about (library not saving, projector unplugged, GPU reset). Empty when all is well.</summary>
+    private string _statusWarning = string.Empty;
+    public string StatusWarning
+    {
+        get => _statusWarning;
+        private set { if (_statusWarning != value) { _statusWarning = value; OnPropertyChanged(); } }
+    }
+
+    /// <summary>The most recent one-off message for the operator (an action that could not be carried out).</summary>
+    private string _notice = string.Empty;
+    public string Notice
+    {
+        get => _notice;
+        private set { _notice = value; OnPropertyChanged(); }
+    }
+
+    private bool _gpuPresentFailing;
+    private bool _presenting;
+    private ulong _lastPresentedRevision = ulong.MaxValue;
+    private int _watchTick;
+    private uint _rendererNoticeSerial;
+
+    // Imports and exports that can take minutes run on the thread pool (RunNativeAsync). True while one does.
+    private int _backgroundCalls;
+    private Task _backgroundWork = Task.CompletedTask;
+    private bool _isBusy;
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set { if (_isBusy != value) { _isBusy = value; OnPropertyChanged(); } }
     }
 
     public uint TransitionDurationMs
@@ -326,9 +444,21 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public EngineViewModel(string dbPath, bool enableGpuRenderer = false, bool deferSecondaryRefresh = false)
     {
+        // A native library from another build has different struct layouts and signatures: carrying on
+        // would corrupt memory, so refuse before the first real call.
+        var abi = PrezentNative.AbiVersion();
+        if (abi != ExpectedAbiVersion)
+            throw new InvalidOperationException(
+                $"prezent_core is ABI v{abi} but this app was built for ABI v{ExpectedAbiVersion}. " +
+                "The app and its native libraries are from different versions; reinstall Prezent.");
+
         _core = PrezentNative.EngineCreate(dbPath);
         if (_core == 0)
-            throw new InvalidOperationException($"Failed to initialize prezent-core database at '{dbPath}'.");
+        {
+            // Both are thread-local in the core: read here, on the thread that made the failed call.
+            var code = PrezentNative.GetLastCreateErrorCode();
+            throw new EngineCreateException(dbPath, PrezentNative.GetLastCreateErrorMessage(), code);
+        }
 
         PrezentNative.SeedDemoData(_core);
         ApplySleepPrevention();
@@ -350,7 +480,115 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_renderer != 0 || _core == 0) return;
         _renderer = PrezentNative.RenderCreate(_core);
+        if (_renderer == 0) Notice = "The graphics engine could not start, so there is no audience output. Check the graphics driver and restart Prezent.";
+        // No renderer: nothing can play, record or capture.
+        _renderCaps = _renderer != 0 ? PrezentNative.RenderGetCapabilities(_renderer) : PrezentRenderCaps.None;
         RefreshGpuAdapters();
+        RefreshStatus();
+    }
+
+    /// <summary>
+    /// Call about 30 times a second on the UI thread. Slides also change from MIDI, the web remote, macros and
+    /// timers; this notices (the core's state revision moved), refreshes the bound state and presents a frame.
+    /// </summary>
+    public void WatchCoreState()
+    {
+        if (_core == 0) return;
+        if (PrezentNative.GetStateRevision(_core) != _lastPresentedRevision)
+        {
+            SyncSnapshot();
+            PresentGpuFrame();
+        }
+        if (++_watchTick % 10 == 0) RefreshStatus();
+    }
+
+    /// <summary>Re-reads persistence and output health from the native side and updates the status properties.</summary>
+    public void RefreshStatus()
+    {
+        if (_core == 0) return;
+        var warnings = new List<string>();
+
+        if (PrezentNative.GetPersistenceStatus(_core, out var ps) == PrezentStatus.Ok)
+        {
+            if (ps.IsInMemory != 0)
+                warnings.Add("Temporary session: nothing you change is being saved.");
+            else if (ps.IsReadOnly != 0)
+                warnings.Add("The library is read-only: changes are not being saved.");
+            else if (ps.IsDegraded != 0)
+                warnings.Add($"Saving is failing ({ps.FailedWriteCount} change(s) not written): {ps.GetLastError()}");
+        }
+
+        if (_renderer != 0 && PrezentNative.RenderGetOutputStatus(_renderer, out var os) == PrezentStatus.Ok)
+        {
+            IsAudienceOutputOpen = os.IsOpen != 0;
+            AudienceOutputDisplayId = os.IsOpen != 0 ? os.DisplayId : 0;
+            var display = os.GetDisplayName();
+            var named = display.Length != 0 ? $" ({display})" : "";
+            if (os.IsOpen != 0 && os.DisplayConnected == 0)
+                warnings.Add($"The audience display{named} is disconnected. Output resumes when it is plugged back in.");
+            else if (os.IsOpen != 0 && os.IsOnPrimary != 0)
+                warnings.Add($"The audience output is showing on this computer's main display{named}.");
+        }
+        else
+        {
+            IsAudienceOutputOpen = false;
+            AudienceOutputDisplayId = 0;
+        }
+
+        if (_gpuPresentFailing)
+            warnings.Add("The graphics device stopped responding. Prezent is restoring the output.");
+
+        // Requests that arrive from a macro, MIDI or the web remote bypass the checks in this class.
+        if ((!IsProgramRecordingSupported || !IsRtmpStreamSupported)
+            && PrezentNative.GetProductionStatus(_core, out var prod) == PrezentStatus.Ok)
+        {
+            if (prod.IsRecording != 0 && !IsProgramRecordingSupported)
+            {
+                PrezentNative.StopProgramRecording(_core);
+                Notice = RecordingUnsupportedNotice;
+            }
+            if (prod.IsStreamingRtmp != 0 && !IsRtmpStreamSupported)
+            {
+                PrezentNative.SetRtmpStream(_core, false, "", 0);
+                Notice = RtmpUnsupportedNotice;
+            }
+        }
+        if (!IsAudioPlaybackSupported && PrezentNative.GetBroadcastStatus(_core, out var bs) == PrezentStatus.Ok
+            && bs.GetActiveAudioTrackPath().Length != 0)
+        {
+            PrezentNative.StopAudio(_core);
+            Notice = AudioUnsupportedNotice;
+        }
+
+        StatusWarning = string.Join("\n", warnings);
+        PollRendererNotices();
+    }
+
+    // Problems the renderer ran into on its own (a video that will not open, the camera lost, the GPU
+    // reset): each new one becomes a Notice.
+    private unsafe void PollRendererNotices()
+    {
+        if (_renderer == 0) return;
+        var buf = stackalloc byte[512];
+        // A burst (device lost, then restored) arrives as several notices; the cap keeps one poll short.
+        for (int i = 0; i < 8; ++i)
+        {
+            var serial = PrezentNative.RenderGetLastNotice(_renderer, buf, 512);
+            if (serial == _rendererNoticeSerial) break;
+            _rendererNoticeSerial = serial;
+            var text = Marshal.PtrToStringUTF8((nint)buf) ?? "";
+            if (text.Length != 0) Notice = text;
+        }
+    }
+
+    /// <summary>The file the current or most recent program recording is really written to ("" if none).</summary>
+    public unsafe string GetRecordingPath()
+    {
+        if (_renderer == 0) return "";
+        var buf = stackalloc byte[1024];
+        return PrezentNative.RenderGetRecordingPath(_renderer, buf, 1024) == PrezentStatus.Ok
+            ? Marshal.PtrToStringUTF8((nint)buf) ?? ""
+            : "";
     }
 
     public bool NeedsContinuousGpuPresent =>
@@ -507,9 +745,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
             case ".pztpkg":
             {
-                var extractDir = Path.Combine(Path.GetTempPath(), "PrezentMedia");
-                Directory.CreateDirectory(extractDir);
-                var res = ImportPztpkg(filePath, extractDir);
+                var res = ImportPztpkg(filePath, GetMediaStorageDir());
                 return res.Ok != 0 ? "bundle" : null;
             }
 
@@ -543,6 +779,41 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
                 }
                 return null;
         }
+    }
+
+    /// <summary>
+    /// HandleDroppedFile for drop handlers. A service bundle or a PowerPoint deck can be gigabytes, so
+    /// those are imported on the thread pool, one at a time (IsBusy is set meanwhile and the window
+    /// stays responsive); everything else is quick and handled at once.
+    /// </summary>
+    public async Task<string?> HandleDroppedFileAsync(string filePath, bool preferAudioBus = false, int insertScheduleAt = -1)
+    {
+        if (_disposed) return null;
+        var ext = string.IsNullOrWhiteSpace(filePath) ? "" : Path.GetExtension(filePath).ToLowerInvariant();
+        if (ext is not (".pztpkg" or ".pptx" or ".usfm" or ".osis" or ".zefania"))
+            return HandleDroppedFile(filePath, preferAudioBus, insertScheduleAt);
+
+        var name = Path.GetFileName(filePath);
+        if (IsBusy)
+        {
+            Notice = $"Prezent is still busy with another import or export. Drop {name} again when it has finished.";
+            return null;
+        }
+        if (ext == ".pztpkg")
+        {
+            var res = await ImportPztpkgAsync(filePath, GetMediaStorageDir());
+            if (!_disposed) Notice = res.Ok != 0 ? $"Imported {name}." : $"{name} could not be imported: {res.GetMessage()}";
+            return res.Ok != 0 ? "bundle" : null;
+        }
+        if (ext is ".usfm" or ".osis" or ".zefania")
+        {
+            var res = await ImportBibleAsync(filePath);
+            if (!_disposed) Notice = res.Ok != 0 ? $"Imported Bible {name} ({res.VersesImported} verses)." : $"{name} could not be imported: {res.GetMessage()}";
+            return res.Ok != 0 ? "bible" : null;
+        }
+        var deck = await ImportPowerPointAsync(filePath, addToSchedule: true, insertScheduleAt);
+        if (!_disposed && deck.Ok == 0) Notice = $"{name} could not be imported: {deck.GetMessage()}";
+        return deck.Ok != 0 ? "item" : null;
     }
 
     public unsafe string? CreateSong(string title, string author, string lyrics)
@@ -789,6 +1060,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public bool PlayAudioTrack(string trackId)
     {
+        if (!IsAudioPlaybackSupported) { Notice = AudioUnsupportedNotice; return false; }
         if (PrezentNative.PlayAudioTrack(_core, trackId) != PrezentStatus.Ok) return false;
         RefreshPhase3();
         PresentGpuFrame();
@@ -810,6 +1082,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public bool SetLiveVideoInputEnabled(bool enabled)
     {
+        if (enabled && !IsLiveCameraSupported) { Notice = CameraUnsupportedNotice; return false; }
         if (PrezentNative.SetLiveVideoInputEnabled(_core, enabled) != PrezentStatus.Ok) return false;
         SyncSnapshot();
         PresentGpuFrame();
@@ -983,13 +1256,19 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public bool SetScreenWarp(PrezentScreenWarpConfig cfg) =>
         PrezentNative.SetScreenWarp(_core, in cfg) == PrezentStatus.Ok;
 
-    public bool StartProgramRecording(string outputMp4Path, uint bitrateKbps = 8000, bool useHevc = false) =>
-        PrezentNative.StartProgramRecording(_core, outputMp4Path, bitrateKbps, useHevc) == PrezentStatus.Ok;
+    public bool StartProgramRecording(string outputMp4Path, uint bitrateKbps = 8000, bool useHevc = false)
+    {
+        if (!IsProgramRecordingSupported) { Notice = RecordingUnsupportedNotice; return false; }
+        return PrezentNative.StartProgramRecording(_core, outputMp4Path, bitrateKbps, useHevc) == PrezentStatus.Ok;
+    }
 
     public void StopProgramRecording() => PrezentNative.StopProgramRecording(_core);
 
-    public bool SetRtmpStream(bool enabled, string rtmpUrl, uint bitrateKbps = 6000) =>
-        PrezentNative.SetRtmpStream(_core, enabled, rtmpUrl, bitrateKbps) == PrezentStatus.Ok;
+    public bool SetRtmpStream(bool enabled, string rtmpUrl, uint bitrateKbps = 6000)
+    {
+        if (enabled && !IsRtmpStreamSupported) { Notice = RtmpUnsupportedNotice; return false; }
+        return PrezentNative.SetRtmpStream(_core, enabled, rtmpUrl, bitrateKbps) == PrezentStatus.Ok;
+    }
 
     public bool SetLiveCaptionsEnabled(bool enabled)
     {
@@ -1019,6 +1298,21 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public bool LoadPlugin(string libraryPath) => PrezentNative.LoadPlugin(_core, libraryPath) == PrezentStatus.Ok;
+
+    public unsafe List<PluginDto> ListPlugins()
+    {
+        var list = new List<PluginDto>();
+        if (_core == 0) return list;
+        var buf = new PrezentPluginSummary[32];
+        fixed (PrezentPluginSummary* p = buf)
+        {
+            int n = Math.Min(PrezentNative.ListPlugins(_core, p, buf.Length), buf.Length);
+            for (int i = 0; i < n; ++i)
+                list.Add(new PluginDto(buf[i].GetId(), buf[i].GetName(), buf[i].GetVersion(), buf[i].GetAuthor(),
+                    buf[i].EventsReceived, buf[i].Failures, buf[i].Disabled != 0));
+        }
+        return list;
+    }
 
     public PrezentProductionStatus GetProductionStatus()
     {
@@ -1140,8 +1434,8 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public async Task<WebLyricsDraftDto> FetchLyricsFromUrlAsync(string rawUrl, CancellationToken ct = default)
     {
-        var normalized = ValidatePublicUrl(rawUrl);
-        if (string.IsNullOrEmpty(normalized))
+        var currentUrl = ValidatePublicUrl(rawUrl);
+        if (string.IsNullOrEmpty(currentUrl))
         {
             return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
                 "Invalid or non-public URL. Enter a public http:// or https:// webpage.", "");
@@ -1149,18 +1443,61 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, normalized);
-            req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8");
-            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Prezent/1.3");
-            using var resp = await SharedHttp.SendAsync(req, ct);
-            if (!resp.IsSuccessStatusCode)
+            for (int hop = 0; hop <= MaxHttpRedirects; ++hop)
             {
+                using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+                req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8");
+                req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Prezent/1.3");
+                using var resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
                 var code = (int)resp.StatusCode;
-                return new WebLyricsDraftDto(false, code == 403 || code == 429, "", "", "", "", "", "",
-                    $"Website returned HTTP {code}. Open it in your browser, copy the lyrics, and paste them into the editor.", "");
+                if (code is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location is not null)
+                {
+                    if (hop == MaxHttpRedirects)
+                    {
+                        return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
+                            "Too many HTTP redirects while fetching URL.", "");
+                    }
+                    var nextUri = resp.Headers.Location.IsAbsoluteUri
+                        ? resp.Headers.Location
+                        : new Uri(new Uri(currentUrl), resp.Headers.Location);
+                    var validatedNext = ValidatePublicUrl(nextUri.ToString());
+                    if (string.IsNullOrEmpty(validatedNext))
+                    {
+                        return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
+                            "Blocked redirect to a non-public or unsupported address.", "");
+                    }
+                    currentUrl = validatedNext;
+                    continue;
+                }
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return new WebLyricsDraftDto(false, code == 403 || code == 429, "", "", "", "", "", "",
+                        $"Website returned HTTP {code}. Open it in your browser, copy the lyrics, and paste them into the editor.", "");
+                }
+                if (resp.Content.Headers.ContentLength is long cl && cl > MaxWebLyricsBodyBytes)
+                {
+                    return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
+                        "Page response exceeded the 2 MB download safety limit.", "");
+                }
+
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                using var ms = new MemoryStream();
+                var buffer = new byte[16384];
+                int read;
+                while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+                {
+                    if (ms.Length + read > MaxWebLyricsBodyBytes)
+                    {
+                        return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
+                            "Page response exceeded the 2 MB download safety limit.", "");
+                    }
+                    ms.Write(buffer, 0, read);
+                }
+                var body = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+                return ExtractLyricsFromWebHtml(currentUrl, body);
             }
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            return ExtractLyricsFromWebHtml(normalized, body);
+            return new WebLyricsDraftDto(false, false, "", "", "", "", "", "",
+                "Too many HTTP redirects while fetching URL.", "");
         }
         catch (Exception ex)
         {
@@ -1209,19 +1546,80 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         return null;
     }
 
-    public void ToggleAudienceOutput()
+    /// <summary>The attached displays, in the order <see cref="OpenAudienceOutput"/> counts them (the primary display first).</summary>
+    public unsafe IReadOnlyList<DisplayDto> ListDisplays()
+    {
+        var list = new List<DisplayDto>();
+        if (_renderer == 0) return list;
+        var buf = new PrezentRenderDisplayInfo[16];
+        fixed (PrezentRenderDisplayInfo* p = buf)
+        {
+            int n = PrezentNative.RenderListDisplays(_renderer, p, buf.Length);
+            for (int i = 0; i < n; ++i)
+                list.Add(new DisplayDto(i, buf[i].DisplayId, buf[i].GetName(), buf[i].Width, buf[i].Height, buf[i].IsPrimary != 0));
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Opens the audience output on a display from <see cref="ListDisplays"/>, or moves it there when it is
+    /// already open. -1 lets the engine pick the projector: the first display that is not the operator's.
+    /// </summary>
+    public bool OpenAudienceOutput(int displayIndex)
+    {
+        if (_renderer == 0) return false;
+        var status = PrezentNative.RenderOpenAudienceOutput(_renderer, displayIndex);
+        if (status == PrezentStatus.NotFound)
+            Notice = "No second display was found. Connect the projector or screen, then open the audience output again.";
+        else if (status != PrezentStatus.Ok)
+            Notice = $"The audience output could not be opened ({status}).";
+        RefreshStatus();
+        return status == PrezentStatus.Ok;
+    }
+
+    /// <summary>Closes the audience output, or opens it on <paramref name="displayIndex"/> (see <see cref="OpenAudienceOutput"/>).</summary>
+    public void ToggleAudienceOutput(int displayIndex = -1)
     {
         if (_renderer == 0) return;
         if (IsAudienceOutputOpen)
         {
             PrezentNative.RenderCloseAudienceOutput(_renderer);
-            IsAudienceOutputOpen = false;
+            RefreshStatus();
         }
-        else if (PrezentNative.RenderOpenAudienceOutput(_renderer, -1) == PrezentStatus.Ok)
+        else
         {
-            IsAudienceOutputOpen = true;
+            OpenAudienceOutput(displayIndex);
         }
     }
+
+    /// <summary>Folder beside the library where media extracted from imported bundles is kept (a temp folder for a temporary session).</summary>
+    public unsafe string GetMediaStorageDir()
+    {
+        var buf = stackalloc byte[1024];
+        var dir = PrezentNative.GetMediaStorageDir(_core, buf, 1024) == PrezentStatus.Ok
+            ? Marshal.PtrToStringUTF8((nint)buf) ?? ""
+            : "";
+        if (dir.Length == 0) dir = Path.Combine(Path.GetTempPath(), "PrezentMedia");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    /// <summary>The secret the web remote must present. The remote page is http://&lt;this-pc&gt;:&lt;port&gt;/remote?token=&lt;token&gt;.</summary>
+    public unsafe string GetRemoteAccessToken()
+    {
+        var buf = stackalloc byte[256];
+        return PrezentNative.GetRemoteAccessToken(_core, buf, 256) == PrezentStatus.Ok ? Marshal.PtrToStringUTF8((nint)buf) ?? "" : "";
+    }
+
+    /// <summary>Replaces the token: every phone or tablet already connected has to open the new link.</summary>
+    public unsafe string RegenerateRemoteAccessToken()
+    {
+        var buf = stackalloc byte[256];
+        return PrezentNative.RegenerateRemoteAccessToken(_core, buf, 256) == PrezentStatus.Ok ? Marshal.PtrToStringUTF8((nint)buf) ?? "" : "";
+    }
+
+    public string BuildRemoteUrl(string host, ushort port) =>
+        $"http://{host}:{port}/remote?token={Uri.EscapeDataString(GetRemoteAccessToken())}";
 
     public unsafe void RefreshGpuAdapters()
     {
@@ -1308,9 +1706,24 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public void PresentGpuFrame()
     {
-        if (_renderer != 0)
+        // _presenting: a handler reacting to the status change below must not start a second frame inside this one.
+        if (_core == 0 || _presenting) return;
+        _presenting = true;
+        try
         {
-            PrezentNative.RenderPresentFrame(_renderer);
+            // Recorded before presenting: a change that lands while the frame is drawn is caught by the next watch tick.
+            _lastPresentedRevision = PrezentNative.GetStateRevision(_core);
+            if (_renderer == 0) return;
+            var failing = PrezentNative.RenderPresentFrame(_renderer) != PrezentStatus.Ok;
+            if (failing != _gpuPresentFailing)
+            {
+                _gpuPresentFailing = failing;
+                RefreshStatus();
+            }
+        }
+        finally
+        {
+            _presenting = false;
         }
     }
 
@@ -1345,15 +1758,79 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         return res;
     }
 
-    // Lock-free background streaming helpers for multi-GB .pptx and ZIP64 .pztpkg archives on Windows
-    public Task<PrezentFormatImportResult> ImportPowerPointAsync(string pptxPath, bool addToSchedule = true) =>
-        Task.Run(() => ImportPowerPoint(pptxPath, addToSchedule));
+    // Background helpers for multi-GB .pptx and ZIP64 .pztpkg archives. Only the native call runs on the thread
+    // pool (the core is internally locked). Everything that touches the bound ObservableCollections runs after
+    // the await, back on the caller's thread: the UI framework fails if a collection changes from a pool thread.
+    // Dispose waits for `_backgroundWork`, so the engine is never destroyed under a call that is still inside it.
+    private async Task<T> RunNativeAsync<T>(Func<nint, T> call)
+    {
+        var core = _core;
+        ++_backgroundCalls;
+        IsBusy = true;
+        var task = Task.Run(() => call(core));
+        _backgroundWork = Task.WhenAll(_backgroundWork, task);
+        try
+        {
+            return await task;
+        }
+        finally
+        {
+            if (--_backgroundCalls == 0) IsBusy = false;
+        }
+    }
+
+    public async Task<PrezentFormatImportResult> ImportPowerPointAsync(string pptxPath, bool addToSchedule = true, int insertScheduleAt = -1)
+    {
+        var res = await RunNativeAsync(core =>
+        {
+            PrezentNative.ImportFormatFile(core, pptxPath, out var r);
+            return r;
+        });
+        if (_disposed) return res;
+        if (res.Ok != 0)
+        {
+            SearchLibrary("");
+            var id = res.GetFirstItemId();
+            if (addToSchedule && !string.IsNullOrEmpty(id))
+            {
+                AddItemToSchedule(id, insertScheduleAt);
+                SelectScheduleItem(id);
+            }
+        }
+        return res;
+    }
 
     public Task<PrezentBundleResult> ExportPztpkgAsync(string destPath, bool includeMedia = true) =>
-        Task.Run(() => ExportPztpkg(destPath, includeMedia));
+        RunNativeAsync(core =>
+        {
+            PrezentNative.ExportPztpkg(core, destPath, includeMedia, out var r);
+            return r;
+        });
 
-    public Task<PrezentBundleResult> ImportPztpkgAsync(string srcPath, string mediaExtractDir) =>
-        Task.Run(() => ImportPztpkg(srcPath, mediaExtractDir));
+    public async Task<PrezentBundleResult> ImportPztpkgAsync(string srcPath, string mediaExtractDir)
+    {
+        var res = await RunNativeAsync(core =>
+        {
+            PrezentNative.ImportPztpkg(core, srcPath, mediaExtractDir, out var r);
+            return r;
+        });
+        if (!_disposed && res.Ok != 0) { RefreshSchedule(); SearchLibrary(""); }
+        return res;
+    }
+
+    public async Task<PrezentBibleImportResult> ImportBibleAsync(string path, string? abbrev = null, string? name = null)
+    {
+        var res = await RunNativeAsync(core =>
+        {
+            PrezentNative.ImportBibleFile(core, path, abbrev ?? "", name ?? "", out var r);
+            return r;
+        });
+        if (!_disposed && res.Ok != 0) RefreshBibleTranslations();
+        return res;
+    }
+
+    public Task<bool> ExportCcliReportAsync(string destPath, string format = "csv") =>
+        RunNativeAsync(core => PrezentNative.ExportCcliReport(core, destPath, format) == PrezentStatus.Ok);
 
     public static string FormatMediaFileSize(string filePath)
     {
@@ -1472,8 +1949,13 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public bool SetDeckLinkConfig(PrezentDeckLinkConfig cfg) =>
         PrezentNative.DeckLinkSetConfig(_core, in cfg) == PrezentStatus.Ok;
 
+    // The native side reads width * height * 4 bytes: a short buffer would be read past its end.
+    private static bool IsRgbaBufferLargeEnough(byte[]? rgba, uint width, uint height) =>
+        rgba is not null && width > 0 && height > 0 && (ulong)width * height * 4 <= (ulong)rgba.Length;
+
     public unsafe bool SubmitDeckLinkRgbaFrame(byte[] rgba, uint width, uint height)
     {
+        if (!IsRgbaBufferLargeEnough(rgba, width, height)) return false;
         fixed (byte* p = rgba)
         {
             return PrezentNative.DeckLinkSubmitRgbaFrame(_core, p, width, height) == PrezentStatus.Ok;
@@ -1484,7 +1966,14 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         byte[] rgba, uint width, uint height, bool premultipliedAlpha,
         out byte[] fillRgba, out byte[] keyRgba)
     {
-        int len = (int)(width * height * 4);
+        if (!IsRgbaBufferLargeEnough(rgba, width, height))
+        {
+            fillRgba = [];
+            keyRgba = [];
+            return false;
+        }
+        // Cannot overflow: the check above bounds it by rgba.Length, which is an int.
+        int len = (int)((ulong)width * height * 4);
         fillRgba = new byte[len];
         keyRgba = new byte[len];
         fixed (byte* src = rgba)
@@ -1590,13 +2079,20 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         if (PrezentNative.GetRenderSnapshot(_core, out var snap) == PrezentStatus.Ok)
         {
-            LiveItemId = snap.GetLiveItemId();
+            var prevLiveItemId = LiveItemId;
+            var newLiveItemId = snap.GetLiveItemId();
+            LiveItemId = newLiveItemId;
             LiveSlideIndex = snap.LiveSlideIndex;
             LiveSlideText = snap.GetLiveSlideText();
             LiveReference = snap.GetLiveReference();
             ActiveMediaPath = snap.GetActiveMediaPath();
             PreviewSlideText = snap.GetPreviewSlideText();
-            ReloadSlides(LiveItemId, LiveSlides);
+            IsBlackout = snap.IsBlackout;
+            IsLogoActive = snap.IsLogoActive;
+            if (newLiveItemId != prevLiveItemId || (LiveSlides.Count == 0 && !string.IsNullOrEmpty(newLiveItemId)))
+            {
+                ReloadSlides(LiveItemId, LiveSlides);
+            }
         }
     }
 
@@ -1612,7 +2108,13 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             SetThreadExecutionState(EsContinuous);
         }
         IsSleepAssertionActive = false;
+        // An import or export may still be inside the core on a pool thread. Give it a moment; if it is
+        // still there, the engine is left alive (the process is ending) rather than freed under the call.
+        bool idle;
+        try { idle = _backgroundWork.Wait(TimeSpan.FromSeconds(5)); }
+        catch (AggregateException) { idle = true; }   // it ended, with an error
         if (_renderer != 0) { PrezentNative.RenderDestroy(_renderer); _renderer = 0; }
-        if (_core != 0) { PrezentNative.EngineDestroy(_core); _core = 0; }
+        if (_core != 0 && idle) PrezentNative.EngineDestroy(_core);
+        _core = 0;
     }
 }

@@ -1,6 +1,7 @@
 #include "prezent/prezent_c.h"
 #include "prezent_render_c.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,18 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef __APPLE__
+// Test-only entry points of the Metal engine (deliberately not part of prezent_render_c.h).
+extern "C" {
+uint64_t prezent_render_testing_offscreen_passes(const PrezentRenderer* renderer);
+int32_t prezent_render_testing_resolve_display(
+    const uint32_t* ids, int32_t count, int32_t requested_index,
+    uint32_t target_id, const uint32_t* companions, int32_t companion_count);
+void prezent_render_testing_inject_failure(int32_t site, int32_t count);
+void prezent_render_testing_run_main_loop(double seconds);
+}
+#endif
 
 namespace {
 
@@ -71,6 +84,118 @@ bool write_96mp_test_bmp(const std::filesystem::path& path, uint32_t width, uint
     } \
 } while (0)
 
+#ifdef __APPLE__
+// Presents until `done()` holds; bounded so a regression fails the test instead of hanging it.
+template <typename Done>
+bool present_until(PrezentRenderer* renderer, Done done, int max_presents = 1000) {
+    for (int i = 0; i < max_presents; ++i) {
+        if (prezent_render_present_frame(renderer) != PREZENT_OK) return false;
+        if (done()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+int32_t pick_display(std::vector<uint32_t> ids, int32_t requested_index) {
+    return prezent_render_testing_resolve_display(ids.data(), static_cast<int32_t>(ids.size()), requested_index, 0, nullptr, 0);
+}
+
+int32_t resolve_display(std::vector<uint32_t> ids, uint32_t target, std::vector<uint32_t> companions) {
+    return prezent_render_testing_resolve_display(
+        ids.data(), static_cast<int32_t>(ids.size()), -1, target, companions.data(), static_cast<int32_t>(companions.size()));
+}
+
+struct Notice {
+    uint32_t serial = 0;
+    std::string text;
+};
+
+Notice last_notice(const PrezentRenderer* renderer) {
+    char buf[512];
+    Notice n;
+    n.serial = prezent_render_get_last_notice(renderer, buf, sizeof(buf));
+    n.text = buf;
+    return n;
+}
+
+// Notices posted from other queues (audio probe, recorder) arrive a little later; presents keep running.
+bool wait_for_notice_after(PrezentRenderer* renderer, uint32_t serial) {
+    for (int i = 0; i < 1000; ++i) {
+        if (prezent_render_present_frame(renderer) != PREZENT_OK) return false;
+        if (last_notice(renderer).serial != serial) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+bool is_valid_utf8(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const size_t len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+        if (len == 0 || i + len > s.size()) return false;
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+void write_junk_file(const std::filesystem::path& path) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const std::vector<char> junk(64 * 1024, '\x5a');
+    out.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+}
+
+// One second of 16-bit stereo silence (nothing audible is ever played by the tests).
+void write_silent_wav(const std::filesystem::path& path) {
+    const uint32_t rate = 44100, data_bytes = rate * 4;
+    const auto u32 = [](uint32_t v) { return std::string{static_cast<char>(v), static_cast<char>(v >> 8), static_cast<char>(v >> 16), static_cast<char>(v >> 24)}; };
+    const auto u16 = [](uint16_t v) { return std::string{static_cast<char>(v), static_cast<char>(v >> 8)}; };
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "RIFF" << u32(36 + data_bytes) << "WAVEfmt " << u32(16) << u16(1) << u16(2) << u32(rate) << u32(rate * 4) << u16(4) << u16(16)
+        << "data" << u32(data_bytes) << std::string(data_bytes, '\0');
+}
+
+bool file_contains(const std::filesystem::path& path, const std::string& needle) {
+    std::ifstream in(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return bytes.find(needle) != std::string::npos;
+}
+
+// Display hot-plug decisions, with synthetic display lists (ids[0] is the operator's primary display).
+void test_audience_display_resolution() {
+    constexpr uint32_t P = 1, A = 2, S = 3, A2 = 9, X = 7, Y = 8;
+    // Opening: "auto" never picks the operator's only screen; an explicit index is honoured.
+    EXPECT_TRUE(pick_display({}, -1) == -1);
+    EXPECT_TRUE(pick_display({P}, -1) == -1);
+    EXPECT_TRUE(pick_display({P}, 0) == 0);
+    EXPECT_TRUE(pick_display({P}, 7) == -1);
+    EXPECT_TRUE(pick_display({P, A}, -1) == 1);
+    EXPECT_TRUE(pick_display({P, A}, 0) == 0);
+    EXPECT_TRUE(pick_display({P, A}, 7) == 1);
+    EXPECT_TRUE(pick_display({P, A, S}, 2) == 2);
+
+    // Open output on A: still attached (possibly re-ordered) -> follow it.
+    EXPECT_TRUE(resolve_display({P, A}, A, {P}) == 1);
+    EXPECT_TRUE(resolve_display({P, S, A}, A, {P, S}) == 2);
+    // Unplugged / mirrored away -> nowhere (the window is hidden, never moved to the operator's display).
+    EXPECT_TRUE(resolve_display({P}, A, {P}) == -1);
+    EXPECT_TRUE(resolve_display({}, A, {P}) == -1);
+    // Came back under a new display id -> adopted, because it is the only display that is new.
+    EXPECT_TRUE(resolve_display({P, A2}, A, {P}) == 1);
+    EXPECT_TRUE(resolve_display({P, S, A2}, A, {P, S}) == 2);
+    // A display that was already doing another job (stage display) is never hijacked.
+    EXPECT_TRUE(resolve_display({P, S}, A, {P, S}) == -1);
+    // Two new displays: ambiguous, stay hidden.
+    EXPECT_TRUE(resolve_display({P, X, Y}, A, {P}) == -1);
+    // Lid closed: the projector itself became the primary -> the audience still gets its output.
+    EXPECT_TRUE(resolve_display({A}, A, {P}) == 0);
+    // An output explicitly opened on the primary whose display vanished: a new primary is not adopted.
+    EXPECT_TRUE(resolve_display({X}, P, {}) == -1);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -121,6 +246,22 @@ int main() {
               << " | Adapters: " << count << "\n";
 
 #ifdef __APPLE__
+    // Operator notice channel, capabilities and recording path: null-safe, and empty before anything happened.
+    {
+        char buf[64] = "junk";
+        EXPECT_TRUE(prezent_render_get_last_notice(nullptr, buf, sizeof(buf)) == 0 && buf[0] == '\0');
+        EXPECT_TRUE(prezent_render_get_last_notice(renderer, nullptr, 0) == 0);
+        const Notice none = last_notice(renderer);
+        EXPECT_TRUE(none.serial == 0 && none.text.empty());
+        char path[64] = "junk";
+        EXPECT_TRUE(prezent_render_get_recording_path(nullptr, path, sizeof(path)) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_get_recording_path(renderer, nullptr, 0) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_get_recording_path(renderer, path, sizeof(path)) == PREZENT_OK && path[0] == '\0');
+        // RTMP streaming is not implemented on macOS and must not be advertised.
+        EXPECT_TRUE(prezent_render_get_capabilities(nullptr) == 0);
+        EXPECT_TRUE(prezent_render_get_capabilities(renderer) ==
+                    (PREZENT_RENDER_CAP_AUDIO_PLAYBACK | PREZENT_RENDER_CAP_PROGRAM_RECORDING | PREZENT_RENDER_CAP_LIVE_CAMERA));
+    }
     EXPECT_TRUE(active.is_hardware_accelerated == 1);
     EXPECT_TRUE(active.supports_hw_video_decode == 1);
     EXPECT_TRUE(active.supports_hw_video_encode == 1);
@@ -188,7 +329,13 @@ int main() {
         EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
         const double submit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req).count();
         // Present call must stay non-blocking while background ImageIO/WIC thread subsamples the 96 MP photo!
-        EXPECT_TRUE(submit_ms < 200.0);
+        // Asserted by behaviour, not by stopwatch (a wall-clock limit fails under sanitizers / on a loaded
+        // machine): the decode runs on the loader thread and its result is only adopted by a LATER present,
+        // so the present that submitted it must have returned with nothing loaded and a redraw still owed.
+        PrezentPlaybackTelemetry submit_tel{};
+        EXPECT_TRUE(prezent_render_get_playback_telemetry(renderer, &submit_tel) == PREZENT_OK);
+        EXPECT_TRUE(submit_tel.video_width == 0 && submit_tel.video_height == 0);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
 
         PrezentPlaybackTelemetry img_tel{};
         bool loaded = false;
@@ -234,8 +381,358 @@ int main() {
         EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
     }
 
+#ifdef __APPLE__
+    namespace fs = std::filesystem;
+    test_audience_display_resolution();
+
+    // Output status is truthful with no audience output open (opening one needs a real second display).
+    {
+        PrezentRenderOutputStatus out{};
+        EXPECT_TRUE(prezent_render_get_output_status(nullptr, &out) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_get_output_status(renderer, nullptr) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_get_output_status(renderer, &out) == PREZENT_OK);
+        EXPECT_TRUE(out.is_open == 0 && out.display_connected == 0 && out.is_on_primary == 0);
+        EXPECT_TRUE(out.display_id == 0 && out.display_name[0] == '\0' && out.display_count >= 0);
+    }
+
+    // A change made behind the host's back (LAN remote, MIDI, timers: anything not followed by a present)
+    // must make the engine ask for a frame; it used to report "idle" and the audience kept the old slide.
+    EXPECT_TRUE(prezent_set_transition_duration_ms(core, 0) == PREZENT_OK);
+    EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 0) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
+    EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+
+    // One present after a change starts the crossfade at ~0% (still the OLD slide). If the host never
+    // presents again, the engine must finish the transition itself on the main run loop.
+    {
+        EXPECT_TRUE(prezent_set_transition_duration_ms(core, 220) == PREZENT_OK);
+        EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 1) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
+        PrezentPlaybackTelemetry before{};
+        EXPECT_TRUE(prezent_render_get_playback_telemetry(renderer, &before) == PREZENT_OK);
+        bool finished = false;
+        for (int i = 0; i < 400 && !finished; ++i) {  // no present_frame calls in here
+            prezent_render_testing_run_main_loop(0.05);
+            finished = !prezent_render_needs_continuous_present(renderer);
+        }
+        EXPECT_TRUE(finished);
+        PrezentPlaybackTelemetry after{};
+        EXPECT_TRUE(prezent_render_get_playback_telemetry(renderer, &after) == PREZENT_OK);
+        EXPECT_TRUE(after.total_frames > before.total_frames);
+        EXPECT_TRUE(prezent_set_transition_duration_ms(core, 0) == PREZENT_OK);
+    }
+
+    // Slide overlay texture allocation failing (VRAM pressure): the text must be retried on the next
+    // frame, not silently dropped until the next slide change.
+    {
+        const uint32_t serial = last_notice(renderer).serial;
+        prezent_render_testing_inject_failure(1, 3);
+        EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 2) == PREZENT_OK);
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+            EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);   // retry owed
+        }
+        // Told once, not on each of the three failed frames.
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        EXPECT_TRUE(last_notice(renderer).text.find("Slide text") != std::string::npos);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);  // retried and drawn
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        prezent_render_testing_inject_failure(1, 0);
+    }
+
+    // GPU (re)initialisation failing midway must leave the renderer on its previous, complete device state.
+    {
+        const uint32_t serial = last_notice(renderer).serial;
+        prezent_render_testing_inject_failure(0, 1);
+        EXPECT_TRUE(prezent_render_select_gpu_adapter(renderer, active.adapter_index) != PREZENT_OK);
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        EXPECT_TRUE(last_notice(renderer).text == "Couldn't switch graphics card. Still using \"" + std::string(active.name) + "\".");
+        PrezentGpuAdapterInfo still_active{};
+        EXPECT_TRUE(prezent_render_get_active_gpu_info(renderer, &still_active) == PREZENT_OK);
+        EXPECT_TRUE(still_active.is_active == 1 && std::string(still_active.name) == active.name);
+        EXPECT_TRUE(prezent_render_list_gpu_adapters(renderer, list, 16) == count);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_select_gpu_adapter(renderer, active.adapter_index) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+
+        // A failed create reports NULL, leaves nothing behind, and can simply be retried.
+        prezent_render_testing_inject_failure(0, 1);
+        EXPECT_TRUE(prezent_render_create(core) == nullptr);
+        PrezentRenderer* retried = prezent_render_create(core);
+        EXPECT_TRUE(retried != nullptr);
+        if (retried) {
+            EXPECT_TRUE(prezent_render_present_frame(retried) == PREZENT_OK);
+            prezent_render_destroy(retried);
+        }
+    }
+
+    // A corrupt video must be detected and reported, not left "playing" nothing with the loop spinning forever.
+    {
+        const fs::path bad_video = fs::temp_directory_path() / "prezent_test_corrupt.mp4";
+        write_junk_file(bad_video);
+        const uint32_t serial = last_notice(renderer).serial;
+        EXPECT_TRUE(prezent_set_active_media_background(core, bad_video.string().c_str()) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return !prezent_render_needs_continuous_present(renderer); }));
+        PrezentPlaybackTelemetry bad_tel{};
+        EXPECT_TRUE(prezent_render_get_playback_telemetry(renderer, &bad_tel) == PREZENT_OK);
+        EXPECT_TRUE(std::string(bad_tel.pixel_format) == "Video unavailable");
+        // ... and the operator is told, once, in words that name the file.
+        for (int i = 0; i < 20; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        EXPECT_TRUE(last_notice(renderer).text == "Video \"prezent_test_corrupt.mp4\" can't be played (damaged or unsupported file).");
+        EXPECT_TRUE(prezent_set_active_media_background(core, "") == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        std::error_code ec;
+        fs::remove(bad_video, ec);
+    }
+
+    // Still images that cannot be shown, and files of a type the engine does not handle: one notice each.
+    {
+        const auto expect_media_notice = [&](const fs::path& media, const std::string& expected) {
+            const uint32_t serial = last_notice(renderer).serial;
+            EXPECT_TRUE(prezent_set_active_media_background(core, media.string().c_str()) == PREZENT_OK);
+            EXPECT_TRUE(present_until(renderer, [&] { return !prezent_render_needs_continuous_present(renderer); }));
+            for (int i = 0; i < 5; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+            const Notice n = last_notice(renderer);
+            EXPECT_TRUE(n.serial == serial + 1);
+            EXPECT_TRUE(n.text == expected);
+            if (n.text != expected) std::cerr << "  notice was: " << n.text << "\n";
+        };
+        const fs::path bad_png = fs::temp_directory_path() / "prezent_test_corrupt.png";
+        write_junk_file(bad_png);
+        expect_media_notice(bad_png, "Image \"prezent_test_corrupt.png\" can't be shown (damaged or unsupported file).");
+        expect_media_notice(fs::temp_directory_path() / "prezent_test_missing.jpg", "Image \"prezent_test_missing.jpg\" can't be found.");
+        expect_media_notice(bad_png.string() + ".hap.hap", "HAP file \"prezent_test_corrupt.png.hap.hap\" can't be found.");
+        // Non-ASCII file name: the text must stay valid UTF-8 at every buffer size (truncated between code points).
+        const std::string odd_name = "pr\xC3\xA9zent \xE2\x9C\x9D \xF0\x9F\x8E\xB5.xyz";
+        const std::string full = "\"" + odd_name + "\" can't be shown (unsupported file type).";
+        expect_media_notice(fs::temp_directory_path() / odd_name, full);
+        for (size_t cap = 1; cap <= 40; ++cap) {
+            char small[40];
+            std::memset(small, 0x7f, sizeof(small));
+            EXPECT_TRUE(prezent_render_get_last_notice(renderer, small, cap) != 0);
+            const std::string got(small);
+            EXPECT_TRUE(got.size() < cap && cap - 1 - got.size() < 4);
+            EXPECT_TRUE(is_valid_utf8(got) && full.compare(0, got.size(), got) == 0);
+        }
+        // A path that is not UTF-8 at all still yields a notice the UI can decode.
+        expect_media_notice(fs::temp_directory_path() / "bad\xE9\xFFname.xyz", "\"bad??name.xyz\" can't be shown (unsupported file type).");
+        EXPECT_TRUE(prezent_set_active_media_background(core, "") == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        std::error_code ec;
+        fs::remove(bad_png, ec);
+    }
+
+    // Audio that cannot play: a missing file, and a file that exists but is not audio. One notice each.
+    {
+        PrezentAudioBusSummary buses[8]{};
+        const int32_t bus_count = prezent_list_audio_buses(core, buses, 8);
+        const fs::path bad_audio = fs::temp_directory_path() / "prezent_test_corrupt.mp3";
+        write_junk_file(bad_audio);
+        std::error_code ec;
+        const auto play = [&](const fs::path& file) {
+            char track_id[128] = {0};
+            EXPECT_TRUE(prezent_add_audio_track(core, "Test", file.string().c_str(), bus_count > 0 ? buses[0].id : "",
+                                                false, track_id, sizeof(track_id)) == PREZENT_OK);
+            EXPECT_TRUE(prezent_play_audio_track(core, track_id) == PREZENT_OK);
+        };
+        uint32_t serial = last_notice(renderer).serial;
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+        play(fs::temp_directory_path() / "prezent_test_missing.wav");
+        // Play / stop requests do not move core's state revision: the engine must still ask for the one
+        // present that acts on them (they may come from a LAN remote, with no host present to follow).
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
+        for (int i = 0; i < 20; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        EXPECT_TRUE(last_notice(renderer).text == "Audio \"prezent_test_missing.wav\" can't be found.");
+
+        serial = last_notice(renderer).serial;
+        play(bad_audio);
+        EXPECT_TRUE(wait_for_notice_after(renderer, serial));
+        for (int i = 0; i < 20; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        EXPECT_TRUE(last_notice(renderer).text == "Audio \"prezent_test_corrupt.mp3\" can't be played (damaged or unsupported file).");
+
+        // A plain WAV must be accepted: an asset option used to make every WAV / AIFF item fail on macOS 27,
+        // and the track then "played" in total silence.
+        const fs::path good_audio = fs::temp_directory_path() / "prezent_test_silence.wav";
+        write_silent_wav(good_audio);
+        serial = last_notice(renderer).serial;
+        play(good_audio);
+        for (int i = 0; i < 100; ++i) {
+            EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(last_notice(renderer).serial == serial);
+        if (last_notice(renderer).serial != serial) std::cerr << "  notice was: " << last_notice(renderer).text << "\n";
+        fs::remove(good_audio, ec);
+        EXPECT_TRUE(prezent_stop_audio(core) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+        fs::remove(bad_audio, ec);
+    }
+
+    // RTMP streaming does not exist in this renderer: a request is refused out loud (core goes back to
+    // "not streaming", one notice) rather than shown as live while nothing is sent, and never keeps the loop running.
+    {
+        const uint32_t serial = last_notice(renderer).serial;
+        EXPECT_TRUE(prezent_set_rtmp_stream(core, true, "rtmp://stream.invalid/live/key", 4000) == PREZENT_OK);
+        for (int i = 0; i < 5; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        PrezentProductionStatus prod{};
+        EXPECT_TRUE(prezent_get_production_status(core, &prod) == PREZENT_OK && prod.is_streaming_rtmp == 0);
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        EXPECT_TRUE(last_notice(renderer).text.find("RTMP") != std::string::npos);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+    }
+
+    // A DeckLink / NDI output switched on mid-show gets the current frame at once, again after being
+    // switched off and on, and exactly one frame per change while it stays on.
+    {
+        const auto submitted = [&] {
+            PrezentDeckLinkConfig cfg{};
+            EXPECT_TRUE(prezent_decklink_get_config(core, &cfg) == PREZENT_OK);
+            return cfg.frames_submitted;
+        };
+        const auto set_enabled = [&](bool on) {
+            PrezentDeckLinkConfig cfg{};
+            EXPECT_TRUE(prezent_decklink_get_config(core, &cfg) == PREZENT_OK);
+            cfg.enabled = on ? 1 : 0;
+            EXPECT_TRUE(prezent_decklink_set_config(core, &cfg) == PREZENT_OK);
+        };
+        const uint64_t base = submitted();
+        set_enabled(true);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);  // a present is owed to the new output
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+        EXPECT_TRUE(submitted() == base + 1);
+        set_enabled(false);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        set_enabled(true);  // same slide as before: it must still be sent to the restarted output
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(submitted() == base + 2);
+        set_enabled(false);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    }
+
+    // Destroying a renderer (or switching GPU) while a media load is stuck - a file on a network share that
+    // went away - must not wait for it, and the stuck load must not touch the destroyed renderer afterwards.
+    {
+        const fs::path image = fs::temp_directory_path() / "prezent_test_stuck.png";
+        write_junk_file(image);
+        PrezentEngine* core2 = prezent_engine_create(":memory:");
+        PrezentRenderer* stuck = core2 ? prezent_render_create(core2) : nullptr;
+        EXPECT_TRUE(stuck != nullptr);
+        if (stuck) {
+            prezent_render_testing_inject_failure(2, 1);
+            EXPECT_TRUE(prezent_set_active_media_background(core2, image.string().c_str()) == PREZENT_OK);
+            for (int i = 0; i < 5; ++i) EXPECT_TRUE(prezent_render_present_frame(stuck) == PREZENT_OK);
+            EXPECT_TRUE(prezent_render_needs_continuous_present(stuck) == true);  // the load is still in flight
+            // A regression blocks below forever: after 20 s the watchdog releases the loader, so the test
+            // fails instead of hanging.
+            std::atomic<bool> done{false};
+            std::atomic<bool> hung{false};
+            std::thread watchdog([&] {
+                for (int i = 0; i < 2000 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (!done.load()) {
+                    hung.store(true);
+                    prezent_render_testing_inject_failure(2, 0);
+                }
+            });
+            EXPECT_TRUE(prezent_render_select_gpu_adapter(stuck, 0) == PREZENT_OK);
+            EXPECT_TRUE(prezent_render_present_frame(stuck) == PREZENT_OK);
+            prezent_render_destroy(stuck);
+            done.store(true);
+            watchdog.join();
+            EXPECT_TRUE(!hung.load());
+        }
+        // Now let the orphaned load run to its end (under ASan this is where a use-after-free would show).
+        prezent_render_testing_inject_failure(2, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (core2) prezent_engine_destroy(core2);
+        std::error_code ec;
+        fs::remove(image, ec);
+    }
+
+    // Program recording. (1) A start that cannot work is tried once and reported back to core, so the UI
+    // stops showing "recording" (it used to be retried silently on every frame).
+    const auto is_recording = [&] {
+        PrezentProductionStatus prod{};
+        return prezent_get_production_status(core, &prod) == PREZENT_OK && prod.is_recording != 0;
+    };
+    {
+        const fs::path no_dir = fs::temp_directory_path() / "prezent_test_no_such_dir" / "out.mp4";
+        const uint32_t serial = last_notice(renderer).serial;
+        EXPECT_TRUE(prezent_start_program_recording(core, no_dir.string().c_str(), 4000, false) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == true);
+        EXPECT_TRUE(present_until(renderer, [&] { return !is_recording(); }));
+        EXPECT_TRUE(present_until(renderer, [&] { return !prezent_render_needs_continuous_present(renderer); }));
+        // The operator is told once, and no file is reported as being written.
+        for (int i = 0; i < 20; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(last_notice(renderer).serial == serial + 1);
+        EXPECT_TRUE(last_notice(renderer).text.rfind("Recording couldn't start: \"out.mp4\"", 0) == 0);
+        char path[1024] = "junk";
+        EXPECT_TRUE(prezent_render_get_recording_path(renderer, path, sizeof(path)) == PREZENT_OK && path[0] == '\0');
+        EXPECT_TRUE(prezent_render_testing_offscreen_passes(renderer) == 0);  // nothing to composite off-screen yet
+    }
+    // (2) An existing file at the requested path is never deleted or overwritten, and (3) destroying the
+    // renderer right after stop still leaves a finalised, playable file.
+    const fs::path rec_path = fs::temp_directory_path() / "prezent_test_rec.mp4";
+    const fs::path rec_actual = fs::temp_directory_path() / "prezent_test_rec 2.mp4";
+    const std::string sentinel = "previous recording - must survive";
+    {
+        std::error_code ec;
+        fs::remove(rec_actual, ec);
+        std::ofstream out(rec_path, std::ios::binary | std::ios::trunc);
+        out << sentinel;
+    }
+    EXPECT_TRUE(prezent_start_program_recording(core, rec_path.string().c_str(), 4000, false) == PREZENT_OK);
+    EXPECT_TRUE(present_until(renderer, [&] {
+        PrezentProductionStatus prod{};
+        return prezent_get_production_status(core, &prod) == PREZENT_OK && prod.recorded_frames >= 10;
+    }));
+    EXPECT_TRUE(is_recording());
+    // The file really being written is the de-duplicated name, during the recording and after it.
+    const auto recording_path_is_actual = [&] {
+        char path[1024] = {0};
+        std::error_code ec;
+        return prezent_render_get_recording_path(renderer, path, sizeof(path)) == PREZENT_OK &&
+               fs::path(path).filename() == rec_actual.filename() && fs::equivalent(path, rec_actual, ec);
+    };
+    EXPECT_TRUE(recording_path_is_actual());
+    const uint32_t rec_serial = last_notice(renderer).serial;
+    EXPECT_TRUE(prezent_stop_program_recording(core) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    // Once the recording has stopped nothing consumes the off-screen composite: it must not be rendered
+    // any more (it used to be, on every frame for the rest of the show).
+    const uint64_t passes_at_stop = prezent_render_testing_offscreen_passes(renderer);
+    EXPECT_TRUE(passes_at_stop >= 10);
+    for (int i = 0; i < 30; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+    EXPECT_TRUE(prezent_render_testing_offscreen_passes(renderer) == passes_at_stop);
+    EXPECT_TRUE(prezent_render_needs_continuous_present(renderer) == false);
+    EXPECT_TRUE(recording_path_is_actual());
+    EXPECT_TRUE(last_notice(renderer).serial == rec_serial);  // a normal recording reports no problem
+#endif
+
     prezent_render_destroy(renderer);
     prezent_engine_destroy(core);
+
+#ifdef __APPLE__
+    {
+        std::ifstream in(rec_path, std::ios::binary);
+        const std::string kept((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_TRUE(kept == sentinel);
+        EXPECT_TRUE(fs::exists(rec_actual) && fs::file_size(rec_actual) > 1024);
+        EXPECT_TRUE(file_contains(rec_actual, "moov"));
+        std::error_code ec;
+        fs::remove(rec_path, ec);
+        fs::remove(rec_actual, ec);
+    }
+#endif
 
     if (g_failures > 0) {
         std::cerr << g_failures << " GPU engine assertion(s) failed.\n";

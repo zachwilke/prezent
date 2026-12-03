@@ -19,17 +19,20 @@
 extern "C" {
 #endif
 
-#define PREZENT_ABI_VERSION 10
+#define PREZENT_ABI_VERSION 11
 
 typedef struct PrezentEngine PrezentEngine;
 
 typedef enum PrezentStatus {
     PREZENT_OK = 0,
     PREZENT_ERR_INVALID_ARG = 1,
-    PREZENT_ERR_DB = 2,
+    PREZENT_ERR_DB = 2,        /* the library could not be written (locked, read-only, disk full). Create and
+                                * import calls return it whenever one of their writes failed, even when part
+                                * of an import was saved: see prezent_get_persistence_status() for the reason */
     PREZENT_ERR_NOT_FOUND = 3,
     PREZENT_ERR_PARSE = 4,
-    PREZENT_ERR_IO = 5
+    PREZENT_ERR_IO = 5,
+    PREZENT_ERR_INTERNAL = 6   /* unexpected internal failure, caught at the ABI boundary */
 } PrezentStatus;
 
 typedef enum PrezentWorkspaceMode {
@@ -320,6 +323,9 @@ typedef struct PrezentPluginSummary {
     char author[128];
     char path[512];
     uint32_t events_received;
+    uint32_t failures;   /* exceptions/faults that escaped the plugin's event handler */
+    uint8_t disabled;    /* 1 = stopped receiving events after a failure (stays listed) */
+    uint8_t reserved[3];
 } PrezentPluginSummary;
 
 typedef struct PrezentOnlineSongHit {
@@ -409,6 +415,12 @@ typedef struct PrezentRenderSnapshot {
 /* Lifecycle */
 PREZENT_API uint32_t prezent_abi_version(void);
 PREZENT_API const char* prezent_version_string(void);
+/* Opens (creating or upgrading if needed) the library at db_path; only the literal ":memory:"
+ * gives a private throw-away library (NULL or empty db_path is rejected). Returns NULL when the
+ * library cannot be used for a show: unreadable or not a database, read-only, saved by a newer
+ * Prezent, or already open in another running copy (an exclusive lock on "<db_path>.lock" is held
+ * for the engine's lifetime). The reason is available from prezent_get_last_create_error(); callers
+ * should show it rather than silently substitute another library. */
 PREZENT_API PrezentEngine* prezent_engine_create(const char* db_path);
 PREZENT_API void prezent_engine_destroy(PrezentEngine* engine);
 
@@ -999,8 +1011,61 @@ PREZENT_API PrezentStatus prezent_set_transition_duration_ms(
     PrezentEngine* engine,
     uint32_t duration_ms);
 
+/* ---- ABI v11: persistence health, storage locations and LAN remote access control ---- */
+
+typedef struct PrezentPersistenceStatus {
+    uint8_t is_in_memory;        /* 1 = running on a throw-away in-memory database: nothing will be saved */
+    uint8_t is_read_only;        /* 1 = database file cannot be written */
+    uint8_t is_degraded;         /* 1 = at least one write has failed since launch and has not yet recovered */
+    uint8_t reserved;
+    int32_t failed_write_count;  /* total failed writes since launch */
+    char db_path[512];
+    char last_error[256];        /* most recent SQLite / filesystem error text, empty if none */
+} PrezentPersistenceStatus;
+
+PREZENT_API PrezentStatus prezent_get_persistence_status(const PrezentEngine* engine, PrezentPersistenceStatus* out_status);
+
+/* Human-readable reason why the most recent prezent_engine_create() on this thread returned NULL
+ * (corrupt file, unwritable directory, newer schema, another running instance, ...). */
+PREZENT_API PrezentStatus prezent_get_last_create_error(char* out_message, size_t message_cap);
+
+/* Stable classification of that failure, so a UI can decide which recovery to offer without
+ * matching on message text. */
+typedef enum PrezentCreateError {
+    PREZENT_CREATE_OK = 0,
+    PREZENT_CREATE_ERR_ALREADY_OPEN = 1,  /* another running copy holds the library: never move it aside */
+    PREZENT_CREATE_ERR_READ_ONLY = 2,     /* file or folder is not writable */
+    PREZENT_CREATE_ERR_NEWER_SCHEMA = 3,  /* saved by a newer Prezent: never move aside, update the app */
+    PREZENT_CREATE_ERR_CORRUPT = 4,       /* not a database / failed integrity: safe to move aside */
+    PREZENT_CREATE_ERR_IO = 5,            /* missing directory, disk error, anything else from the OS */
+    PREZENT_CREATE_ERR_INTERNAL = 6
+} PrezentCreateError;
+PREZENT_API int32_t prezent_get_last_create_error_code(void);
+
+/* Moves an unusable database file (and its -wal/-shm) aside as "<name>.corrupt-<timestamp>" so a
+ * fresh on-disk library can be created without destroying evidence. Never deletes anything. */
+PREZENT_API PrezentStatus prezent_quarantine_database(const char* db_path, char* out_new_path, size_t new_path_cap);
+
+/* Durable directory (next to the database) where imported/extracted media must be stored.
+ * Never the system temp directory, which the OS purges. Created on demand. */
+PREZENT_API PrezentStatus prezent_get_media_storage_dir(const PrezentEngine* engine, char* out_dir, size_t dir_cap);
+
+/* Shared secret required by the LAN remote / REST API for every state-changing request. */
+PREZENT_API PrezentStatus prezent_get_remote_access_token(PrezentEngine* engine, char* out_token, size_t token_cap);
+PREZENT_API PrezentStatus prezent_regenerate_remote_access_token(PrezentEngine* engine, char* out_token, size_t token_cap);
+
+/* Monotonic counter that changes whenever anything affecting the rendered output changes,
+ * including changes made off the UI thread (MIDI, LAN remote/REST, plugins, timed-alert expiry).
+ * Cheap (one mutex, no I/O): poll it to know when a new frame must be presented. */
+PREZENT_API uint64_t prezent_get_state_revision(const PrezentEngine* engine);
+
 PREZENT_API uint32_t prezent_get_transition_duration_ms(
     const PrezentEngine* engine);
+
+/* Stage-only slide destination: suppresses the Slide layer on Audience outputs while keeping
+ * Stage Display showing current & next slides. */
+PREZENT_API PrezentStatus prezent_set_stage_only_mode(PrezentEngine* engine, bool enabled);
+PREZENT_API bool prezent_get_stage_only_mode(const PrezentEngine* engine);
 
 #ifdef __cplusplus
 }

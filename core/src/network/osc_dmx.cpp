@@ -1,6 +1,8 @@
 #include "network/osc_dmx.hpp"
 
+#include <cmath>
 #include <cstring>
+#include <string>
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
@@ -8,6 +10,7 @@
   #include <ws2tcpip.h>
 #else
   #include <arpa/inet.h>
+  #include <fcntl.h>
   #include <netinet/in.h>
   #include <sys/socket.h>
   #include <unistd.h>
@@ -17,11 +20,34 @@ namespace prezent::network {
 
 namespace {
 
+constexpr size_t kMaxOscAddressBytes = 4096;
+constexpr size_t kMaxUdpPayloadBytes = 65507;
+
+bool valid_osc_address(std::string_view address) {
+    return !address.empty() && address.front() == '/' && address.size() <= kMaxOscAddressBytes &&
+           address.find('\0') == std::string_view::npos;
+}
+
 void append_osc_padded_string(std::vector<uint8_t>& out, std::string_view s) {
     out.insert(out.end(), s.begin(), s.end());
     out.push_back(0); // Mandatory null terminator
     while ((out.size() % 4) != 0) out.push_back(0);
 }
+
+#ifdef _WIN32
+// Winsock must be initialised before any other Winsock call (inet_pton included), and every
+// successful WSAStartup is owed one WSACleanup.
+struct WinsockSession {
+    WinsockSession() {
+        WSADATA wsa{};
+        ok = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }
+    ~WinsockSession() {
+        if (ok) WSACleanup();
+    }
+    bool ok = false;
+};
+#endif
 
 void append_be32(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
@@ -33,6 +59,7 @@ void append_be32(std::vector<uint8_t>& out, uint32_t v) {
 } // namespace
 
 std::vector<uint8_t> encode_osc_packet(std::string_view address, int32_t int_arg) {
+    if (!valid_osc_address(address)) return {};
     std::vector<uint8_t> pkt;
     pkt.reserve(address.size() + 16);
     append_osc_padded_string(pkt, address);
@@ -42,6 +69,7 @@ std::vector<uint8_t> encode_osc_packet(std::string_view address, int32_t int_arg
 }
 
 std::vector<uint8_t> encode_osc_packet(std::string_view address, float float_arg) {
+    if (!valid_osc_address(address) || !std::isfinite(float_arg)) return {};
     std::vector<uint8_t> pkt;
     pkt.reserve(address.size() + 16);
     append_osc_padded_string(pkt, address);
@@ -53,6 +81,8 @@ std::vector<uint8_t> encode_osc_packet(std::string_view address, float float_arg
 }
 
 std::vector<uint8_t> encode_osc_packet(std::string_view address, std::string_view str_arg) {
+    if (!valid_osc_address(address) || str_arg.find('\0') != std::string_view::npos) return {};
+    if (address.size() + str_arg.size() + 16 > kMaxUdpPayloadBytes) return {};
     std::vector<uint8_t> pkt;
     pkt.reserve(address.size() + str_arg.size() + 16);
     append_osc_padded_string(pkt, address);
@@ -91,8 +121,12 @@ std::vector<uint8_t> encode_artnet_dmx_packet(
 }
 
 bool send_udp_datagram(std::string_view ipv4_host, uint16_t port, const std::vector<uint8_t>& packet) {
-    if (ipv4_host.empty() || port == 0 || packet.empty()) return false;
+    if (ipv4_host.empty() || port == 0 || packet.empty() || packet.size() > kMaxUdpPayloadBytes) return false;
 
+#ifdef _WIN32
+    const WinsockSession winsock;
+    if (!winsock.ok) return false;
+#endif
     std::string host(ipv4_host);
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
@@ -100,10 +134,12 @@ bool send_udp_datagram(std::string_view ipv4_host, uint16_t port, const std::vec
     if (inet_pton(AF_INET, host.c_str(), &dst.sin_addr) != 1) return false;
 
 #ifdef _WIN32
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     SOCKET fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd == INVALID_SOCKET) return false;
+    const BOOL bcast = TRUE;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+    u_long nonblock = 1;
+    ioctlsocket(fd, FIONBIO, &nonblock);
     const int sent = sendto(fd, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
                             reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     closesocket(fd);
@@ -111,6 +147,12 @@ bool send_udp_datagram(std::string_view ipv4_host, uint16_t port, const std::vec
 #else
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return false;
+    const int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    const int fdf = fcntl(fd, F_GETFD, 0);
+    if (fdf >= 0) (void)fcntl(fd, F_SETFD, fdf | FD_CLOEXEC);
+    const int bcast = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
     const ssize_t sent = sendto(fd, packet.data(), packet.size(), 0,
                                 reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     close(fd);

@@ -1,4 +1,5 @@
 #include "ecosystem/song_providers.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -24,9 +25,11 @@ std::string to_lower(std::string_view s) {
     return out;
 }
 
-void write_cstr(char* dst, size_t cap, std::string_view src) {
+// Text bound for the C API: valid UTF-8 (provider responses are untrusted), cut on a code-point boundary.
+void write_cstr(char* dst, size_t cap, std::string src) {
     if (!dst || cap == 0) return;
-    const size_t n = std::min(cap - 1, src.size());
+    importers::sanitize_utf8(src);
+    const size_t n = importers::utf8_truncated_length(src, cap - 1);
     std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
 }
@@ -166,10 +169,12 @@ std::string extract_json_value(std::string_view obj, std::string_view key) {
     return trim(obj.substr(p, e - p));
 }
 
-std::vector<std::string_view> extract_top_level_array_objects(std::string_view json) {
-    std::vector<std::string_view> out;
+// Calls visit(object) for each object of the top-level array until it returns false. (Collecting
+// every object first let a response of millions of "{}" allocate without bound.)
+template <class Visit>
+void for_each_top_level_array_object(std::string_view json, Visit&& visit) {
     const size_t start_arr = json.find('[');
-    if (start_arr == std::string_view::npos) return out;
+    if (start_arr == std::string_view::npos) return;
     int arr_depth = 0;
     int obj_depth = 0;
     bool in_str = false;
@@ -192,11 +197,10 @@ std::vector<std::string_view> extract_top_level_array_objects(std::string_view j
         } else if (c == '}') {
             --obj_depth;
             if (arr_depth == 1 && obj_depth == 0) {
-                out.push_back(json.substr(obj_begin, i - obj_begin + 1));
+                if (!visit(json.substr(obj_begin, i - obj_begin + 1))) return;
             }
         }
     }
-    return out;
 }
 
 } // namespace
@@ -329,6 +333,10 @@ SmartPasteResult parse_smart_song_paste(std::string_view raw_text) {
 
     if (item.slides.empty()) return res;
     if (item.title.empty()) item.title = "Imported Song";
+    importers::sanitize_utf8(item.title);
+    importers::sanitize_utf8(item.author);
+    importers::sanitize_utf8(item.copyright);
+    importers::sanitize_slides_utf8(item.slides);
 
     res.detected = true;
     res.is_high_confidence_songselect = saw_ccli_tag || (saw_section_header && item.slides.size() >= 2);
@@ -339,7 +347,7 @@ SmartPasteResult parse_smart_song_paste(std::string_view raw_text) {
 }
 
 importers::FormatImportReport import_smart_song_paste(
-    db::Database& db,
+    db::ImportSink& db,
     const std::string& schedule_id,
     std::string_view raw_text,
     bool add_to_schedule) {
@@ -392,12 +400,13 @@ std::string build_online_song_search_url(std::string_view provider, std::string_
 
 std::vector<PrezentOnlineSongHit> parse_online_song_search_json(
     std::string_view provider,
-    std::string_view json) {
+    std::string_view json,
+    size_t max_hits) {
     std::vector<PrezentOnlineSongHit> hits;
-    if (json.empty()) return hits;
+    if (json.empty() || max_hits == 0) return hits;
 
     if (provider == "lrclib") {
-        for (const auto obj : extract_top_level_array_objects(json)) {
+        for_each_top_level_array_object(json, [&](std::string_view obj) {
             const std::string title = extract_json_value(obj, "trackName");
             const std::string artist = extract_json_value(obj, "artistName");
             std::string lyrics = extract_json_value(obj, "plainLyrics");
@@ -405,7 +414,7 @@ std::vector<PrezentOnlineSongHit> parse_online_song_search_json(
                 const std::string synced = extract_json_value(obj, "syncedLyrics");
                 if (!synced.empty()) lyrics = strip_lrc_timestamps(synced);
             }
-            if (title.empty() || lyrics.empty()) continue;
+            if (title.empty() || lyrics.empty()) return true;
 
             PrezentOnlineSongHit h{};
             write_cstr(h.provider, sizeof(h.provider), "lrclib");
@@ -416,7 +425,8 @@ std::vector<PrezentOnlineSongHit> parse_online_song_search_json(
             h.is_public_domain = 0;
             write_cstr(h.preview_lyrics, sizeof(h.preview_lyrics), lyrics);
             hits.push_back(h);
-        }
+            return hits.size() < max_hits;
+        });
         return hits;
     }
 
@@ -426,7 +436,7 @@ std::vector<PrezentOnlineSongHit> parse_online_song_search_json(
         if (open == std::string_view::npos) return hits;
 
         size_t pos = open + 1;
-        while (pos < json.size()) {
+        while (pos < json.size() && hits.size() < max_hits) {
             while (pos < json.size() && (std::isspace(static_cast<unsigned char>(json[pos])) || json[pos] == ',')) ++pos;
             if (pos >= json.size() || json[pos] == '}') break;
             if (json[pos] != '"') break;
@@ -477,7 +487,7 @@ std::vector<PrezentOnlineSongHit> parse_online_song_search_json(
 }
 
 std::optional<std::string> import_online_song_hit(
-    db::Database& db,
+    db::ImportSink& db,
     const std::string& schedule_id,
     const PrezentOnlineSongHit& hit,
     bool add_to_schedule) {
@@ -516,16 +526,22 @@ std::optional<std::string> import_online_song_hit(
     flush();
 
     if (slides.empty()) return std::nullopt;
+    importers::sanitize_slides_utf8(slides);
 
+    // The hit comes back through the C API as fixed char arrays, possibly cut mid-character.
+    const auto clean = [](std::string text) {
+        importers::sanitize_utf8(text);
+        return text;
+    };
     const std::string provider(hit.provider);
     const std::string lib_name = hit.is_public_domain ? "Public Domain Hymnal" : "Online Song Imports";
     auto id = db.import_song_item(
         lib_name,
-        title,
-        hit.author,
-        hit.copyright,
-        hit.ccli_number,
-        provider.empty() ? "online" : provider,
+        clean(title),
+        clean(hit.author),
+        clean(hit.copyright),
+        clean(hit.ccli_number),
+        clean(provider.empty() ? "online" : provider),
         slides);
     if (id && add_to_schedule && !schedule_id.empty()) {
         db.add_item_to_schedule(schedule_id, *id, -1);

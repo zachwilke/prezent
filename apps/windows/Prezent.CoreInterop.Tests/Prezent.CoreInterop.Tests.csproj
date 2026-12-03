@@ -4,20 +4,25 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- -p:PrezentCopyNativeLibs=false leaves the native libraries out of the output folder so they are
+         loaded from the loader path instead (DYLD_LIBRARY_PATH / PATH): use it to test another build tree. -->
+    <PrezentCopyNativeLibs Condition="'$(PrezentCopyNativeLibs)' == ''">true</PrezentCopyNativeLibs>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Prezent.CoreInterop\Prezent.CoreInterop.csproj" />
   </ItemGroup>
-  <ItemGroup Condition="Exists('..\..\..\build\core\libprezent_core.dylib')">
+  <ItemGroup Condition="'$(PrezentCopyNativeLibs)' == 'true' And Exists('..\..\..\build\core\libprezent_core.dylib')">
     <Content Include="..\..\..\build\core\libprezent_core*.dylib" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
-  <ItemGroup Condition="Exists('..\..\..\build\engine\libprezent_engine.dylib')">
+  <ItemGroup Condition="'$(PrezentCopyNativeLibs)' == 'true' And Exists('..\..\..\build\engine\libprezent_engine.dylib')">
     <Content Include="..\..\..\build\engine\libprezent_engine*.dylib" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
-  <ItemGroup Condition="Exists('..\..\..\build\core\Release\prezent_core.dll')">
-    <Content Include="..\..\..\build\core\Release\prezent_core.dll" CopyToOutputDirectory="PreserveNewest" />
+  <ItemGroup Condition="'$(PrezentCopyNativeLibs)' == 'true' And Exists('..\..\..\build\core\Release\prezent_core.dll')">
+    <!-- The whole folder: the vcpkg toolchain puts the DLLs prezent_core.dll depends on (sqlite3, ...) beside it. -->
+    <Content Include="..\..\..\build\core\Release\*.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
-  <ItemGroup Condition="Exists('..\..\..\build\engine\Release\prezent_engine.dll')">
+  <ItemGroup Condition="'$(PrezentCopyNativeLibs)' == 'true' And Exists('..\..\..\build\engine\Release\prezent_engine.dll')">
     <Content Include="..\..\..\build\engine\Release\prezent_engine.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -26,6 +26,7 @@ set(PREZENT_CORE_SOURCES
     src/broadcast/decklink_engine.cpp
     src/db/database.cpp
     src/show/show_engine.cpp
+    src/show/http_api.cpp
     src/prezent_c_api.cpp
 )
 

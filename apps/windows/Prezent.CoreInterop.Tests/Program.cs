@@ -9,7 +9,7 @@ static void AssertTrue(bool condition, string message)
     }
 }
 
-AssertTrue(PrezentNative.AbiVersion() == 10, "ABI version must equal 10");
+AssertTrue(PrezentNative.AbiVersion() == EngineViewModel.ExpectedAbiVersion && EngineViewModel.ExpectedAbiVersion == 11, "ABI version must equal 11");
 AssertTrue(PrezentNative.VersionString().StartsWith("1.3.0"), "Version string must start with 1.3.0");
 
 var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
@@ -77,7 +77,12 @@ var (remoteCode, remoteHtml) = vm.DispatchHttpRequest("GET", "/remote");
 AssertTrue(remoteCode == 200 && remoteHtml.Contains("Prezent Remote"), "Wi-Fi Remote HTML5 page must render");
 
 var trackId = vm.AddAudioTrack("Walk-In Acoustic", "/tmp/walk_in.wav", "bus_stream", loopEnabled: true);
-AssertTrue(!string.IsNullOrEmpty(trackId) && vm.PlayAudioTrack(trackId!), "Adding & playing audio track must succeed");
+AssertTrue(!string.IsNullOrEmpty(trackId), "Adding an audio track must succeed");
+// This view model has no renderer, so nothing is refused: what a renderer cannot do is only known once
+// one exists (see the capability checks in the GPU block below).
+AssertTrue(vm.IsAudioPlaybackSupported && vm.IsProgramRecordingSupported && vm.IsRtmpStreamSupported && vm.IsLiveCameraSupported,
+    "Without a renderer no capability may be reported missing");
+AssertTrue(vm.PlayAudioTrack(trackId!), "Playing an audio track must succeed");
 AssertTrue(vm.SetLiveVideoInputEnabled(true), "Enabling live video input Layer 2 must succeed");
 
 var bstatus = vm.GetBroadcastStatus();
@@ -155,8 +160,8 @@ var warpRead = vm.GetScreenWarp("screen_main");
 AssertTrue(MathF.Abs(warpRead.BlendLeft - 0.15f) < 0.001f && MathF.Abs(warpRead.LedCropW - 0.5f) < 0.001f,
     "Screen warp/LED crop must round-trip cleanly");
 
-AssertTrue(vm.StartProgramRecording("/tmp/prezent_cs_prog.mp4", 8000, useHevc: false), "Starting program recording must succeed");
-AssertTrue(vm.SetRtmpStream(true, "rtmp://live.example.org/app/stream"), "Enabling RTMP stream must succeed");
+AssertTrue(vm.StartProgramRecording(Path.Combine(Path.GetTempPath(), "prezent_cs_prog.mp4"), 8000, useHevc: false), "Program recording must start");
+AssertTrue(vm.SetRtmpStream(true, "rtmp://live.example.org/app/stream"), "RTMP streaming must start");
 AssertTrue(vm.SetLiveCaptionsEnabled(true), "Enabling live captions must succeed");
 AssertTrue(vm.PushLiveCaption("Grace and peace to you today.", isFinal: true), "Pushing live caption must succeed");
 
@@ -168,6 +173,7 @@ AssertTrue(prodStatus.IsRecording == 1 && prodStatus.IsStreamingRtmp == 1 && pro
     "Production status flags must match active recording, RTMP, captions, and Hebrew RTL");
 AssertTrue(prodStatus.GetActiveCaptionText().Contains("Grace and peace"), "Active caption text must propagate");
 vm.StopProgramRecording();
+vm.SetRtmpStream(false, "");
 
 // SongSelect Drop-In: Smart Clipboard Parser, LRCLIB/Hymnary Online Search & Offline Public-Domain Hymnal via C# P/Invoke!
 var ssPaste = "Goodness of God\n\nVerse 1\nI love You Lord\nOh Your mercy never fails me\n\nChorus\nAll my life You have been faithful\n\nCCLI Song # 7117726\nJenn Johnson\n© 2018 Bethel Music Publishing\n";
@@ -260,12 +266,179 @@ using (var gpuVm = new EngineViewModel(":memory:", enableGpuRenderer: true))
         Console.WriteLine($"[C# GPU] {g.Vendor} — {g.Name} | {g.Backend} | {g.GpuFamily} | HW={g.IsHardwareAccelerated} | NV12={g.SupportsNv12ZeroCopy} | HAP={g.SupportsBcHapTextures}");
         gpuVm.FireSlideLive("item_amazing_grace", 0);
         gpuVm.PresentGpuFrame();
+        // Output health comes from the renderer: nothing was opened, so it must say so (and not warn about a display).
+        gpuVm.RefreshStatus();
+        AssertTrue(!gpuVm.IsAudienceOutputOpen, "No audience output was opened, so the renderer must report it closed");
+        AssertTrue(!gpuVm.StatusWarning.Contains("audience"), $"A closed output must not raise a display warning: {gpuVm.StatusWarning}");
+
+        // The display list behind the Windows display picker (the wrapper; the raw binding is checked below).
+        var displays = gpuVm.ListDisplays();
+        for (int i = 0; i < displays.Count; ++i)
+        {
+            AssertTrue(displays[i].Index == i, "A display's Index must be its position: that is what OpenAudienceOutput takes");
+            Console.WriteLine($"[C# GPU] display {i}: {displays[i].Label} (id {displays[i].DisplayId})");
+        }
+        AssertTrue(displays.Count == 0 || displays[0].Label.EndsWith($"{displays[0].Width}x{displays[0].Height} (primary)"),
+            "The picker label must read 'name — WxH (primary)' for the first display");
+        AssertTrue(gpuVm.AudienceOutputDisplayId == 0, "A closed output is on no display");
+
+        // Capability bits come from the renderer, and whatever it lacks must be refused with a notice
+        // instead of setting state that nothing acts on. No renderer implements RTMP; the Direct3D one
+        // has no audio playback or recording either.
+        Console.WriteLine($"[C# GPU] capabilities: audio={gpuVm.IsAudioPlaybackSupported} recording={gpuVm.IsProgramRecordingSupported} rtmp={gpuVm.IsRtmpStreamSupported} camera={gpuVm.IsLiveCameraSupported}");
+        AssertTrue(!gpuVm.IsRtmpStreamSupported, "No renderer implements RTMP streaming yet");
+        AssertTrue(gpuVm.IsAudioPlaybackSupported == !OperatingSystem.IsWindows() && gpuVm.IsProgramRecordingSupported == !OperatingSystem.IsWindows(),
+            "Audio playback and program recording exist in the Metal renderer only");
+        AssertTrue(!gpuVm.SetRtmpStream(true, "rtmp://live.example.org/app/stream") && gpuVm.Notice == EngineViewModel.RtmpUnsupportedNotice,
+            $"RTMP must be refused with a notice, got '{gpuVm.Notice}'");
+        AssertTrue(gpuVm.GetProductionStatus().IsStreamingRtmp == 0, "A refused stream must not be marked as running");
+        var gpuTrack = gpuVm.AddAudioTrack("Capability Probe", Path.Combine(Path.GetTempPath(), "prezent_cs_missing.wav"), "bus_stream", loopEnabled: false);
+        if (!gpuVm.IsAudioPlaybackSupported)
+        {
+            AssertTrue(!gpuVm.PlayAudioTrack(gpuTrack!) && gpuVm.Notice == EngineViewModel.AudioUnsupportedNotice, "Audio playback must be refused with a notice");
+            AssertTrue(gpuVm.GetBroadcastStatus().GetActiveAudioTrackPath().Length == 0, "A refused audio track must not be marked as playing");
+        }
+        if (!gpuVm.IsProgramRecordingSupported)
+        {
+            AssertTrue(!gpuVm.StartProgramRecording(Path.Combine(Path.GetTempPath(), "prezent_cs_refused.mp4")) && gpuVm.Notice == EngineViewModel.RecordingUnsupportedNotice,
+                "Program recording must be refused with a notice");
+            AssertTrue(gpuVm.GetProductionStatus().IsRecording == 0, "A refused recording must not be marked as running");
+        }
+        AssertTrue(gpuVm.GetRecordingPath().Length == 0, "Nothing was recorded, so there is no recording file");
+        // Renderer notices are polled with the status. A media file that does not exist must not break
+        // the poll, whatever the renderer has to say about it.
+        gpuVm.SetActiveMediaBackground(Path.Combine(Path.GetTempPath(), $"prezent_cs_missing_{Guid.NewGuid():N}.png"));
+        for (int i = 0; i < 20; ++i) { gpuVm.PresentGpuFrame(); gpuVm.RefreshStatus(); Thread.Sleep(10); }
+        Console.WriteLine($"[C# GPU] last notice: '{gpuVm.Notice}'");
     }
     else
     {
         var requireGpu = Environment.GetEnvironmentVariable("PREZENT_REQUIRE_GPU") == "1";
         AssertTrue(!requireGpu, "PREZENT_REQUIRE_GPU=1 set, but no GPU device was available to EngineViewModel.");
         Console.WriteLine("[C# GPU] Headless environment (no Metal/DXGI device exposed to runner); verified graceful fallback.");
+    }
+}
+
+// Renderer capability / notice / recording-path bindings, called directly (argument checks and the serial contract).
+unsafe
+{
+    var rawCore = PrezentNative.EngineCreate(":memory:");
+    AssertTrue(rawCore != 0 && PrezentNative.GetLastCreateErrorCode() == PrezentCreateError.Ok, "A successful create must leave create error code OK");
+    var rawRenderer = PrezentNative.RenderCreate(rawCore);
+    var noticeBuf = stackalloc byte[512];
+    noticeBuf[0] = (byte)'x';
+    AssertTrue(PrezentNative.RenderGetLastNotice(0, noticeBuf, 512) == 0 && noticeBuf[0] == 0, "A null renderer has no notice and must clear the buffer");
+    AssertTrue(PrezentNative.RenderGetCapabilities(0) == PrezentRenderCaps.None, "A null renderer has no capabilities");
+    AssertTrue(PrezentNative.RenderGetRecordingPath(0, noticeBuf, 512) == PrezentStatus.InvalidArg, "A null renderer must be refused");
+    if (rawRenderer != 0)
+    {
+        AssertTrue(PrezentNative.RenderGetRecordingPath(rawRenderer, null, 0) == PrezentStatus.InvalidArg, "A null path buffer must be refused");
+        // Read until the renderer has nothing new, then the serial must hold still: it only moves with a new notice.
+        uint serial = 0;
+        for (int i = 0; i < 32; ++i)
+        {
+            var next = PrezentNative.RenderGetLastNotice(rawRenderer, noticeBuf, 512);
+            if (next == serial) break;
+            serial = next;
+        }
+        AssertTrue(PrezentNative.RenderGetLastNotice(rawRenderer, noticeBuf, 512) == serial, "The notice serial must not move without a new notice");
+        AssertTrue(PrezentNative.RenderGetLastNotice(rawRenderer, null, 0) == serial, "Asking for the serial alone must work");
+        // A 1-byte buffer can only hold the terminator; it must get exactly that.
+        noticeBuf[0] = (byte)'x';
+        PrezentNative.RenderGetLastNotice(rawRenderer, noticeBuf, 1);
+        AssertTrue(noticeBuf[0] == 0, "A 1-byte notice buffer must be terminated, not overrun");
+
+        // Display list (prezent_render_list_displays). No audience output is opened: the list alone is read.
+        var displayBuf = stackalloc PrezentRenderDisplayInfo[16];
+        AssertTrue(PrezentNative.RenderListDisplays(0, displayBuf, 16) == 0, "A null renderer has no displays");
+        AssertTrue(PrezentNative.RenderListDisplays(rawRenderer, null, 16) == 0 && PrezentNative.RenderListDisplays(rawRenderer, displayBuf, 0) == 0,
+            "A missing or empty display buffer must get nothing");
+        int displayCount = PrezentNative.RenderListDisplays(rawRenderer, displayBuf, 16);
+        AssertTrue(PrezentNative.RenderGetOutputStatus(rawRenderer, out var listStatus) == PrezentStatus.Ok && listStatus.IsOpen == 0,
+            "Listing displays must not open an audience output");
+        AssertTrue(displayCount == Math.Min(listStatus.DisplayCount, 16), $"The display list ({displayCount}) must match the output status' display count ({listStatus.DisplayCount})");
+        if (displayCount == 0)
+        {
+            // A runner without any display (the same allowance as for a missing GPU device).
+            AssertTrue(Environment.GetEnvironmentVariable("PREZENT_REQUIRE_GPU") != "1", "PREZENT_REQUIRE_GPU=1 set, but no display is attached.");
+            Console.WriteLine("[C# displays] no display attached; list checks skipped.");
+        }
+        else
+        {
+            AssertTrue(displayBuf[0].IsPrimary != 0, "Display index 0 must be the primary display");
+            var seenIds = new HashSet<uint>();
+            for (int i = 0; i < displayCount; ++i)
+            {
+                var d = displayBuf[i];
+                AssertTrue(d.GetName().Length != 0, $"Display {i} must have a name");
+                AssertTrue(d.DisplayId != 0 && seenIds.Add(d.DisplayId), $"Display {i} must have its own non-zero id");
+                AssertTrue(d.Width > 0 && d.Height > 0, $"Display {i} must have a size, got {d.Width}x{d.Height}");
+                AssertTrue(i == 0 || d.IsPrimary == 0, "Only display 0 may be the primary display");
+            }
+            // The order is part of the contract (an index must mean the same display from one call to the next).
+            var again = stackalloc PrezentRenderDisplayInfo[16];
+            AssertTrue(PrezentNative.RenderListDisplays(rawRenderer, again, 16) == displayCount, "The display count must hold between two calls");
+            for (int i = 0; i < displayCount; ++i)
+                AssertTrue(again[i].DisplayId == displayBuf[i].DisplayId, $"Display {i} must keep its place between two calls");
+            // A buffer for one display gets exactly the first one.
+            var one = stackalloc PrezentRenderDisplayInfo[2];
+            one[1].DisplayId = 0xDEADBEEF;
+            AssertTrue(PrezentNative.RenderListDisplays(rawRenderer, one, 1) == 1 && one[0].DisplayId == displayBuf[0].DisplayId && one[1].DisplayId == 0xDEADBEEF,
+                "A 1-entry buffer must get the primary display and nothing past it");
+            Console.WriteLine($"[C# displays] {displayCount} display(s); primary: {displayBuf[0].GetName()} {displayBuf[0].Width}x{displayBuf[0].Height}");
+        }
+        PrezentNative.RenderDestroy(rawRenderer);
+    }
+    PrezentNative.EngineDestroy(rawCore);
+}
+
+// The remembered audience display is found again by name and resolution, wherever the engine lists it now.
+{
+    var laptopDisplay = new DisplayDto(0, 1, "Built-in", 1920, 1200, true);
+    var stageDisplay = new DisplayDto(1, 2, "DELL U2720Q", 3840, 2160, false);
+    var projectorDisplay = new DisplayDto(2, 3, "EPSON PJ", 1920, 1080, false);
+    var chosenDisplay = new AudienceDisplayChoice("EPSON PJ", 1920, 1080, IsPrimary: false);
+    AssertTrue(chosenDisplay.FindIn(new[] { laptopDisplay, stageDisplay, projectorDisplay })?.Index == 2, "The chosen display must be found by name and resolution");
+    AssertTrue(chosenDisplay.FindIn(new[] { laptopDisplay, projectorDisplay with { Index = 1, DisplayId = 2 } })?.Index == 1, "It must be found at its new index after a cable moved");
+    AssertTrue(chosenDisplay.FindIn(new[] { laptopDisplay, stageDisplay }) is null, "A display that is not attached must not match another one");
+    AssertTrue(chosenDisplay.FindIn(new[] { laptopDisplay, projectorDisplay with { Width = 1280, Height = 720 } }) is null, "The same name at another resolution is not the remembered display");
+    // The projector as the only display is the operator's screen now: never matched unless the primary was chosen.
+    var onlyProjector = new[] { projectorDisplay with { Index = 0, IsPrimary = true } };
+    AssertTrue(chosenDisplay.FindIn(onlyProjector) is null, "An external display that became the primary one must not be matched");
+    AssertTrue((chosenDisplay with { IsPrimary = true }).FindIn(onlyProjector)?.Index == 0, "The primary display is matched when it is what the operator chose");
+    AssertTrue((chosenDisplay with { IsPrimary = true }).FindIn(new[] { laptopDisplay, stageDisplay, projectorDisplay })?.Index == 2, "A display chosen as primary still matches when it is external now");
+}
+
+// Plugin list: failures / disabled were added to PrezentPluginSummary; a wrong mirror reads garbage here.
+using (var pluginVm = new EngineViewModel(":memory:", enableGpuRenderer: false))
+{
+    AssertTrue(pluginVm.ListPlugins().Count == 0, "No plugin is loaded in a fresh engine");
+    AssertTrue(new PluginDto("id", "Name", "1.0", "A", 3, 2, true).StatusText == "disabled after an error (2 failures)", "Disabled plugin wording");
+    AssertTrue(new PluginDto("id", "Name", "1.0", "A", 3, 1, true).StatusText == "disabled after an error (1 failure)", "Disabled plugin wording (singular)");
+    // The deliberately faulty plugin built with the core tests throws when a slide's text is "throw".
+    var faultyPlugin = Environment.GetEnvironmentVariable("PREZENT_TEST_FAULTY_PLUGIN");
+    if (!string.IsNullOrEmpty(faultyPlugin) && File.Exists(faultyPlugin))
+    {
+        AssertTrue(pluginVm.LoadPlugin(faultyPlugin), $"Loading the test plugin must succeed: {faultyPlugin}");
+        var loaded = pluginVm.ListPlugins().Single(p => p.Id == "org.prezent.test.faulty");
+        AssertTrue(loaded.Name == "Faulty Test Plugin" && loaded.Version == "0.0.1" && loaded.Author == "tests" && !loaded.Disabled && loaded.Failures == 0,
+            $"A healthy plugin must be listed as running: {loaded}");
+        var okSong = pluginVm.CreateSong("Plugin Probe", "Tests", "fine");
+        var badSong = pluginVm.CreateSong("Plugin Fault", "Tests", "throw");
+        AssertTrue(!string.IsNullOrEmpty(okSong) && !string.IsNullOrEmpty(badSong), "Creating the probe songs must succeed");
+        pluginVm.FireSlideLive(okSong!, 0);
+        var afterOk = pluginVm.ListPlugins().Single(p => p.Id == "org.prezent.test.faulty");
+        AssertTrue(afterOk.EventsReceived >= 1 && !afterOk.Disabled && afterOk.Failures == 0, $"A handled event must be counted: {afterOk}");
+        pluginVm.FireSlideLive(badSong!, 0);
+        var afterFault = pluginVm.ListPlugins().Single(p => p.Id == "org.prezent.test.faulty");
+        AssertTrue(afterFault.Disabled && afterFault.Failures == 1 && afterFault.EventsReceived == afterOk.EventsReceived + 1,
+            $"A plugin that threw must be listed as disabled with one failure: {afterFault}");
+        AssertTrue(afterFault.StatusText == "disabled after an error (1 failure)", $"Unexpected status text: {afterFault.StatusText}");
+        Console.WriteLine($"[C# plugins] {afterFault.Name} {afterFault.Version}: {afterFault.StatusText}");
+    }
+    else
+    {
+        Console.WriteLine("[C# plugins] PREZENT_TEST_FAULTY_PLUGIN not set; skipped the disabled-plugin round trip.");
     }
 }
 
@@ -395,6 +568,13 @@ using (var proVm = new EngineViewModel(":memory:"))
         $"Unexpected Key+Fill pixels: fill={fillPx[0]},{fillPx[4]} key={keyPx[0]},{keyPx[4]}");
     AssertTrue(proVm.SubmitDeckLinkRgbaFrame(testPx, 2, 1), "Submitting DeckLink RGBA frame must succeed");
     AssertTrue(proVm.GetDeckLinkConfig().FramesSubmitted == 1, "DeckLink submitted frame count must increment");
+    // A buffer shorter than width*height*4 must be refused before the native side reads past its end,
+    // including dimensions whose product overflows 32 bits (65536 * 65536 * 4 wraps to 0).
+    AssertTrue(!proVm.SubmitDeckLinkRgbaFrame(testPx, 4, 4), "A too-short DeckLink frame buffer must be refused");
+    AssertTrue(!proVm.SubmitDeckLinkRgbaFrame(testPx, 65536, 65536), "Overflowing DeckLink frame dimensions must be refused");
+    AssertTrue(!EngineViewModel.SplitDeckLinkAlphaKeyFill(testPx, 65536, 65536, premultipliedAlpha: true, out var badFill, out var badKey)
+        && badFill.Length == 0 && badKey.Length == 0, "Overflowing Key+Fill dimensions must be refused");
+    AssertTrue(proVm.GetDeckLinkConfig().FramesSubmitted == 1, "Refused frames must not reach the DeckLink engine");
 
     var atem = proVm.GetAtemConfig();
     atem.Enabled = 1;
@@ -428,6 +608,20 @@ using (var bigVm = new EngineViewModel(":memory:", enableGpuRenderer: false))
     AssertTrue(!string.IsNullOrEmpty(EngineViewModel.FormatMediaFileSize(bundlePath)), "FormatMediaFileSize must format file bytes");
     var impRes = await bigVm.ImportPztpkgAsync(bundlePath, Path.Combine(Path.GetTempPath(), "prezent_async_media"));
     AssertTrue(impRes.Ok != 0 && impRes.ItemsCount >= 1, "Async ZIP64 .pztpkg import must succeed");
+    AssertTrue(!bigVm.IsBusy, "IsBusy must clear when the background call has finished");
+
+    // A dropped bundle is imported in the background: busy while it runs, a notice when it is done,
+    // and a second drop meanwhile is refused instead of piling up.
+    var busySeen = false;
+    bigVm.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(EngineViewModel.IsBusy) && bigVm.IsBusy) busySeen = true; };
+    var dropTask = bigVm.HandleDroppedFileAsync(bundlePath);
+    var secondDrop = bigVm.IsBusy ? await bigVm.HandleDroppedFileAsync(bundlePath) : null;
+    AssertTrue(await dropTask == "bundle" && busySeen && !bigVm.IsBusy, "A dropped .pztpkg must import in the background and report busy meanwhile");
+    AssertTrue(secondDrop is null, "A bundle dropped while another import runs must be refused");
+    AssertTrue(bigVm.Notice.StartsWith("Imported "), $"A finished drop import must leave a notice, got '{bigVm.Notice}'");
+    AssertTrue(await bigVm.HandleDroppedFileAsync(Path.Combine(Path.GetTempPath(), $"prezent_missing_{Guid.NewGuid():N}.pztpkg")) is null
+        && bigVm.Notice.Contains("could not be imported"), $"A bundle that cannot be read must say so, got '{bigVm.Notice}'");
+    AssertTrue(await bigVm.HandleDroppedFileAsync("/tmp/motion_loop.mp4") == "media", "Other dropped files keep their immediate routing");
     try { File.Delete(bundlePath); } catch { }
 }
 
@@ -457,4 +651,77 @@ using (var powerVm = new EngineViewModel(":memory:", enableGpuRenderer: false))
         "Mixed book+word query 'psalm shepherd' must resolve to Psalms 23:1");
 }
 
-Console.WriteLine("All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");
+// ABI v11: state-revision watcher, persistence health, remote access token, startup failure + quarantine
+using (var v11 = new EngineViewModel(":memory:", enableGpuRenderer: false))
+{
+    v11.FireSlideLive("item_amazing_grace", 0);
+    v11.WatchCoreState();
+    AssertTrue(v11.LiveSlideIndex == 0, "Live slide must be 0 after firing it");
+
+    // A change made behind the view model's back, the way the web remote, MIDI and macros make them.
+    var (nextCode, _) = v11.DispatchHttpRequest("POST", "/v1/slide/next");
+    AssertTrue(nextCode == 200, $"REST next-slide must succeed, got HTTP {nextCode}");
+    AssertTrue(v11.LiveSlideIndex == 0, "Bound state is stale until the watcher runs");
+    v11.WatchCoreState();
+    AssertTrue(v11.LiveSlideIndex == 1, $"WatchCoreState must pick up the external slide change, got {v11.LiveSlideIndex}");
+
+    v11.SetBlackout(true);
+    AssertTrue(v11.IsBlackout, "IsBlackout must mirror the core snapshot");
+    v11.SetBlackout(false);
+    AssertTrue(!v11.IsBlackout, "IsBlackout must clear with the core snapshot");
+
+    v11.RefreshStatus();
+    AssertTrue(v11.StatusWarning.Contains("Temporary session"), $"An in-memory library must warn that nothing is saved: '{v11.StatusWarning}'");
+
+    var token = v11.GetRemoteAccessToken();
+    AssertTrue(token.Length >= 16, $"Remote access token must be present, got '{token}'");
+    AssertTrue(v11.BuildRemoteUrl("192.168.1.20", 50050) == $"http://192.168.1.20:50050/remote?token={token}", "Remote URL must carry the token");
+    var newToken = v11.RegenerateRemoteAccessToken();
+    AssertTrue(newToken.Length >= 16 && newToken != token && v11.GetRemoteAccessToken() == newToken, "Regenerating must replace the remote access token");
+
+    AssertTrue(Directory.Exists(v11.GetMediaStorageDir()), "Media storage folder must exist");
+}
+
+var brokenDir = Path.Combine(Path.GetTempPath(), $"prezent_cs_v11_{Guid.NewGuid():N}");
+Directory.CreateDirectory(brokenDir);
+try
+{
+    var brokenDb = Path.Combine(brokenDir, "prezent.sqlite3");
+    File.WriteAllText(brokenDb, string.Concat(Enumerable.Repeat("this is not a sqlite database. ", 400)));
+
+    EngineCreateException? createError = null;
+    try { using var bad = new EngineViewModel(brokenDb, enableGpuRenderer: false); }
+    catch (EngineCreateException ex) { createError = ex; }
+    AssertTrue(createError is not null, "A corrupt library must not open (and must not be silently replaced)");
+    AssertTrue(createError!.Reason.Length > 0 && createError.DbPath == brokenDb, "The reason the library did not open must be reported");
+    AssertTrue(createError.Code == PrezentCreateError.Corrupt, $"A file that is not a database must be classified as corrupt, got {createError.Code}");
+    Console.WriteLine($"[C# v11] corrupt library refused ({createError.Code}): {createError.Reason}");
+
+    var movedTo = PrezentNative.QuarantineDatabase(brokenDb);
+    AssertTrue(!string.IsNullOrEmpty(movedTo) && File.Exists(movedTo) && !File.Exists(brokenDb),
+        $"Quarantine must move the damaged library aside and keep it, got '{movedTo}'");
+
+    using (var fresh = new EngineViewModel(brokenDb, enableGpuRenderer: false))
+    {
+        fresh.RefreshStatus();
+        AssertTrue(fresh.StatusWarning.Length == 0, $"A fresh on-disk library must have nothing to warn about: '{fresh.StatusWarning}'");
+        var mediaDir = fresh.GetMediaStorageDir();
+        AssertTrue(Path.GetFullPath(mediaDir).StartsWith(Path.GetFullPath(brokenDir), StringComparison.OrdinalIgnoreCase),
+            $"Bundle media must be stored beside the library, got '{mediaDir}'");
+
+        // A second copy on the same library: refused, and classified so the app offers Quit / a
+        // temporary session and never "set aside" (the library is fine, it is just in use).
+        EngineCreateException? inUse = null;
+        try { using var second = new EngineViewModel(brokenDb, enableGpuRenderer: false); }
+        catch (EngineCreateException ex) { inUse = ex; }
+        AssertTrue(inUse is not null && inUse.Code == PrezentCreateError.AlreadyOpen,
+            $"A library that is already open must be refused as AlreadyOpen, got {inUse?.Code.ToString() ?? "no error"}");
+        AssertTrue(File.Exists(brokenDb), "A refused second open must leave the library in place");
+    }
+}
+finally
+{
+    try { Directory.Delete(brokenDir, recursive: true); } catch { }
+}
+
+Console.WriteLine("All Prezent v1.4 (ABI v11 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");

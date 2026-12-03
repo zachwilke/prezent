@@ -1,4 +1,5 @@
 #include "bundle/mini_zip.hpp"
+#include "importers/common/path_utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -6,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <system_error>
+#include <utility>
 
 namespace prezent::bundle {
 
@@ -18,6 +21,14 @@ constexpr uint32_t kZip64EocdSig      = 0x06064B50u;
 constexpr uint32_t kZip64LocatorSig   = 0x07064B50u;
 constexpr uint64_t kZip32Max          = 0xFFFFFFFFULL;
 constexpr size_t   kStreamChunkBytes  = 1024u * 1024u; // 1 MiB constant streaming buffer
+
+using importers::path_from_utf8;
+
+// True when [off, off + len) lies inside `size` bytes. Offsets and lengths come straight from the
+// archive, so this is written to stay correct for values near 2^64 (`off + len > size` wraps).
+constexpr bool range_fits(uint64_t off, uint64_t len, uint64_t size) {
+    return off <= size && len <= size - off;
+}
 
 const std::array<uint32_t, 256>& crc32_table() {
     static const std::array<uint32_t, 256> kTable = []() {
@@ -512,12 +523,14 @@ bool write_zip_file(const std::string& dest_path, const std::vector<ZipEntry>& e
 
 bool read_zip_memory(std::span<const uint8_t> zip_bytes, std::vector<ZipEntry>& out_entries) {
     out_entries.clear();
-    if (zip_bytes.size() < 22) return false;
+    const uint64_t size = zip_bytes.size();
+    if (size < 22) return false;
+    const uint8_t* const base = zip_bytes.data();
 
     size_t eocd = std::string::npos;
     const size_t min_pos = zip_bytes.size() > 65557 ? zip_bytes.size() - 65557 : 0;
     for (size_t i = zip_bytes.size() - 22; ; --i) {
-        if (read_u32_le(zip_bytes.data() + i) == kZipEocdSig) {
+        if (read_u32_le(base + i) == kZipEocdSig) {
             eocd = i;
             break;
         }
@@ -525,62 +538,72 @@ bool read_zip_memory(std::span<const uint8_t> zip_bytes, std::vector<ZipEntry>& 
     }
     if (eocd == std::string::npos) return false;
 
-    uint64_t total_entries = read_u16_le(zip_bytes.data() + eocd + 10);
-    uint64_t cd_size = read_u32_le(zip_bytes.data() + eocd + 12);
-    uint64_t cd_offset = read_u32_le(zip_bytes.data() + eocd + 16);
+    uint64_t total_entries = read_u16_le(base + eocd + 10);
+    uint64_t cd_size = read_u32_le(base + eocd + 12);
+    uint64_t cd_offset = read_u32_le(base + eocd + 16);
 
     // Optional ZIP64 EOCD Locator immediately before EOCD
-    if (eocd >= 20 && read_u32_le(zip_bytes.data() + eocd - 20) == kZip64LocatorSig) {
-        const uint64_t z64_off = read_u64_le(zip_bytes.data() + eocd - 12);
-        if (z64_off + 56 <= zip_bytes.size() && read_u32_le(zip_bytes.data() + z64_off) == kZip64EocdSig) {
-            total_entries = read_u64_le(zip_bytes.data() + z64_off + 32);
-            cd_size = read_u64_le(zip_bytes.data() + z64_off + 40);
-            cd_offset = read_u64_le(zip_bytes.data() + z64_off + 48);
+    if (eocd >= 20 && read_u32_le(base + eocd - 20) == kZip64LocatorSig) {
+        const uint64_t z64_off = read_u64_le(base + eocd - 12);
+        if (range_fits(z64_off, 56, size) && read_u32_le(base + z64_off) == kZip64EocdSig) {
+            total_entries = read_u64_le(base + z64_off + 32);
+            cd_size = read_u64_le(base + z64_off + 40);
+            cd_offset = read_u64_le(base + z64_off + 48);
         }
     }
 
-    if (cd_offset + cd_size > zip_bytes.size()) return false;
+    if (!range_fits(cd_offset, cd_size, size) || total_entries > StreamingZipReader::kMaxEntries) return false;
 
-    size_t pos = static_cast<size_t>(cd_offset);
+    // One shared budget: many records may point at the same compressed stream, so a per-entry cap
+    // alone would let a tiny archive expand without limit.
+    uint64_t budget = kZipMemoryReadBudget;
+    uint64_t pos = cd_offset;
     for (uint64_t i = 0; i < total_entries; ++i) {
-        if (pos + 46 > zip_bytes.size()) return false;
-        if (read_u32_le(zip_bytes.data() + pos) != kZipCentralSig) return false;
+        if (!range_fits(pos, 46, size)) return false;
+        const uint8_t* const rec = base + pos;
+        if (read_u32_le(rec) != kZipCentralSig) return false;
 
-        const uint16_t method = read_u16_le(zip_bytes.data() + pos + 10);
-        uint64_t comp_size = read_u32_le(zip_bytes.data() + pos + 20);
-        uint64_t uncomp_size = read_u32_le(zip_bytes.data() + pos + 24);
-        const uint16_t name_len = read_u16_le(zip_bytes.data() + pos + 28);
-        const uint16_t extra_len = read_u16_le(zip_bytes.data() + pos + 30);
-        const uint16_t comment_len = read_u16_le(zip_bytes.data() + pos + 32);
-        uint64_t local_off = read_u32_le(zip_bytes.data() + pos + 42);
+        const uint16_t method = read_u16_le(rec + 10);
+        const uint32_t expected_crc = read_u32_le(rec + 16);
+        uint64_t comp_size = read_u32_le(rec + 20);
+        uint64_t uncomp_size = read_u32_le(rec + 24);
+        const uint16_t name_len = read_u16_le(rec + 28);
+        const uint16_t extra_len = read_u16_le(rec + 30);
+        const uint16_t comment_len = read_u16_le(rec + 32);
+        uint64_t local_off = read_u32_le(rec + 42);
 
-        if (pos + 46 + name_len + extra_len + comment_len > zip_bytes.size()) return false;
-        std::string name(reinterpret_cast<const char*>(zip_bytes.data() + pos + 46), name_len);
+        const uint64_t rec_len = 46ULL + name_len + extra_len + comment_len;
+        if (!range_fits(pos, rec_len, size)) return false;
+        std::string name(reinterpret_cast<const char*>(rec + 46), name_len);
         if (extra_len > 0) {
-            parse_zip64_extra_field(zip_bytes.subspan(pos + 46 + name_len, extra_len),
+            parse_zip64_extra_field(std::span<const uint8_t>(rec + 46 + name_len, extra_len),
                                     uncomp_size, comp_size, local_off);
         }
-        pos += 46 + name_len + extra_len + comment_len;
+        pos += rec_len;
 
-        if (local_off + 30 > zip_bytes.size()) return false;
-        if (read_u32_le(zip_bytes.data() + local_off) != kZipLocalSig) return false;
-        const uint16_t l_name_len = read_u16_le(zip_bytes.data() + local_off + 26);
-        const uint16_t l_extra_len = read_u16_le(zip_bytes.data() + local_off + 28);
-        const uint64_t data_off = local_off + 30 + l_name_len + l_extra_len;
-        if (data_off + comp_size > zip_bytes.size()) return false;
+        if (!range_fits(local_off, 30, size)) return false;
+        if (read_u32_le(base + local_off) != kZipLocalSig) return false;
+        const uint16_t l_name_len = read_u16_le(base + local_off + 26);
+        const uint16_t l_extra_len = read_u16_le(base + local_off + 28);
+        const uint64_t data_off = local_off + 30 + l_name_len + l_extra_len;  // local_off <= size: cannot wrap
+        if (!range_fits(data_off, comp_size, size)) return false;
 
         if (!name.empty() && name.back() == '/') continue;
+        if (method != 0 && method != 8) continue;
+        if (uncomp_size > budget) return false;
 
         ZipEntry entry;
         entry.name = std::move(name);
         const std::span<const uint8_t> comp_slice = zip_bytes.subspan(static_cast<size_t>(data_off), static_cast<size_t>(comp_size));
         if (method == 0) {
+            if (comp_size != uncomp_size) return false;
             entry.data.assign(comp_slice.begin(), comp_slice.end());
-        } else if (method == 8) {
-            if (!inflate_raw(comp_slice, entry.data)) return false;
-        } else {
-            continue;
+        } else if (!inflate_raw(comp_slice, entry.data, static_cast<size_t>(uncomp_size)) ||
+                   entry.data.size() != uncomp_size) {
+            return false;  // inflating stops at the declared size; a stream that disagrees with it is rejected
         }
+        if (crc32(entry.data) != expected_crc) return false;  // damaged in transit, like the streaming reader
+        budget -= uncomp_size;
         out_entries.push_back(std::move(entry));
     }
     return true;
@@ -591,12 +614,15 @@ bool read_zip_file(const std::string& src_path, std::vector<ZipEntry>& out_entri
     StreamingZipReader reader;
     if (!reader.open(src_path)) return false;
     out_entries.reserve(reader.entries().size());
+    uint64_t budget = kZipMemoryReadBudget;
     for (const auto& info : reader.entries()) {
         ZipEntry entry;
         entry.name = info.name;
-        if (!reader.read_entry_memory(info, entry.data, 256ULL * 1024ULL * 1024ULL)) {
+        if (!reader.read_entry_memory(info, entry.data, budget)) {
+            out_entries.clear();
             return false;
         }
+        budget -= entry.data.size();
         out_entries.push_back(std::move(entry));
     }
     return true;
@@ -616,7 +642,7 @@ bool StreamingZipWriter::open(const std::string& dest_path) {
     records_.clear();
     bytes_written_ = 0;
     finalized_ = false;
-    out_.open(dest_path, std::ios::binary | std::ios::trunc);
+    out_.open(path_from_utf8(dest_path), std::ios::binary | std::ios::trunc);
     return out_.good();
 }
 
@@ -662,10 +688,11 @@ bool StreamingZipWriter::add_entry_memory(const std::string& name, std::span<con
 bool StreamingZipWriter::add_entry_from_file(const std::string& name, const std::string& src_file_path, bool force_zip64) {
     if (!out_.is_open() || finalized_ || name.size() > 65535) return false;
     std::error_code ec;
-    const uint64_t file_size = std::filesystem::file_size(src_file_path, ec);
+    const std::filesystem::path src_fs = path_from_utf8(src_file_path);
+    const uint64_t file_size = std::filesystem::file_size(src_fs, ec);
     if (ec) return false;
 
-    std::ifstream in(src_file_path, std::ios::binary);
+    std::ifstream in(src_fs, std::ios::binary);
     if (!in) return false;
 
     const uint64_t local_off = bytes_written_;
@@ -838,6 +865,7 @@ bool StreamingZipWriter::finalize(bool force_zip64_eocd) {
 void StreamingZipReader::close() {
     src_path_.clear();
     file_size_ = 0;
+    identity_ = 0;
     is_zip64_ = false;
     entries_.clear();
     index_by_name_.clear();
@@ -845,11 +873,12 @@ void StreamingZipReader::close() {
 
 bool StreamingZipReader::open(const std::string& src_path) {
     close();
+    const std::filesystem::path src_fs = path_from_utf8(src_path);
     std::error_code ec;
-    file_size_ = std::filesystem::file_size(src_path, ec);
+    file_size_ = std::filesystem::file_size(src_fs, ec);
     if (ec || file_size_ < 22) return false;
 
-    std::ifstream in(src_path, std::ios::binary);
+    std::ifstream in(src_fs, std::ios::binary);
     if (!in) return false;
 
     // Read only the tail window (<= 64 KiB + 22) to locate EOCD without reading the archive!
@@ -873,6 +902,7 @@ bool StreamingZipReader::open(const std::string& src_path) {
     uint64_t total_entries = read_u16_le(tail.data() + eocd_rel + 10);
     uint64_t cd_size = read_u32_le(tail.data() + eocd_rel + 12);
     uint64_t cd_offset = read_u32_le(tail.data() + eocd_rel + 16);
+    bool zip64 = false;
 
     // Check for ZIP64 EOCD Locator immediately preceding standard EOCD
     const uint64_t eocd_abs = tail_off + eocd_rel;
@@ -882,7 +912,7 @@ bool StreamingZipReader::open(const std::string& src_path) {
         in.read(reinterpret_cast<char*>(loc), 20);
         if (in.gcount() == 20 && read_u32_le(loc) == kZip64LocatorSig) {
             const uint64_t z64_off = read_u64_le(loc + 8);
-            if (z64_off + 56 <= file_size_) {
+            if (range_fits(z64_off, 56, file_size_)) {
                 uint8_t z64[56]{};
                 in.seekg(static_cast<std::streamoff>(z64_off), std::ios::beg);
                 in.read(reinterpret_cast<char*>(z64), 56);
@@ -890,13 +920,14 @@ bool StreamingZipReader::open(const std::string& src_path) {
                     total_entries = read_u64_le(z64 + 32);
                     cd_size = read_u64_le(z64 + 40);
                     cd_offset = read_u64_le(z64 + 48);
-                    is_zip64_ = true;
+                    zip64 = true;
                 }
             }
         }
     }
 
-    if (cd_offset + cd_size > file_size_ || cd_size > (256ULL * 1024ULL * 1024ULL)) {
+    if (!range_fits(cd_offset, cd_size, file_size_) || cd_size > (256ULL * 1024ULL * 1024ULL) ||
+        total_entries > kMaxEntries) {
         return false;
     }
 
@@ -905,10 +936,14 @@ bool StreamingZipReader::open(const std::string& src_path) {
     in.read(reinterpret_cast<char*>(cd_buf.data()), static_cast<std::streamsize>(cd_size));
     if (in.gcount() != static_cast<std::streamsize>(cd_size)) return false;
 
-    entries_.reserve(static_cast<size_t>(std::min<uint64_t>(total_entries, 65536ULL)));
+    std::vector<ZipEntryInfo> entries;
+    std::unordered_map<std::string, size_t> index_by_name;
+    std::vector<std::pair<uint64_t, uint64_t>> extents;  // [local header offset, minimum end) of every record
+    entries.reserve(static_cast<size_t>(total_entries));
+    extents.reserve(static_cast<size_t>(total_entries));
     size_t pos = 0;
     for (uint64_t i = 0; i < total_entries; ++i) {
-        if (pos + 46 > cd_buf.size()) return false;
+        if (!range_fits(pos, 46, cd_buf.size())) return false;
         if (read_u32_le(cd_buf.data() + pos) != kZipCentralSig) return false;
 
         ZipEntryInfo info;
@@ -921,20 +956,49 @@ bool StreamingZipReader::open(const std::string& src_path) {
         const uint16_t comment_len = read_u16_le(cd_buf.data() + pos + 32);
         info.local_header_offset = read_u32_le(cd_buf.data() + pos + 42);
 
-        if (pos + 46 + name_len + extra_len + comment_len > cd_buf.size()) return false;
+        const size_t rec_len = size_t{46} + name_len + extra_len + comment_len;
+        if (!range_fits(pos, rec_len, cd_buf.size())) return false;
         info.name.assign(reinterpret_cast<const char*>(cd_buf.data() + pos + 46), name_len);
         if (extra_len > 0) {
             parse_zip64_extra_field(
                 std::span<const uint8_t>(cd_buf.data() + pos + 46 + name_len, extra_len),
                 info.uncomp_size, info.comp_size, info.local_header_offset);
         }
-        pos += 46 + name_len + extra_len + comment_len;
+        pos += rec_len;
+
+        // Each record owns at least header + name + data, all of it before the central directory.
+        const uint64_t min_len = 30ULL + name_len;
+        if (!range_fits(info.local_header_offset, min_len, cd_offset) ||
+            info.comp_size > cd_offset - info.local_header_offset - min_len) {
+            return false;
+        }
+        extents.emplace_back(info.local_header_offset, info.local_header_offset + min_len + info.comp_size);
 
         if (!info.name.empty() && info.name.back() == '/') continue;
-        index_by_name_[info.name] = entries_.size();
-        entries_.push_back(std::move(info));
+        const auto [it, inserted] = index_by_name.emplace(info.name, entries.size());
+        if (inserted) {
+            entries.push_back(std::move(info));
+        } else {
+            entries[it->second] = std::move(info);  // repeated name: the last record wins, as unzip does
+        }
     }
 
+    // Records that alias or overlap the same bytes are how a small archive expands without bound
+    // (N directory records -> one deflate stream). No well-formed archive does this: refuse it.
+    std::sort(extents.begin(), extents.end());
+    for (size_t i = 1; i < extents.size(); ++i) {
+        if (extents[i].first < extents[i - 1].second) return false;
+    }
+
+    uint64_t hash = 14695981039346656037ULL;
+    const auto mix = [&hash](uint8_t b) { hash = (hash ^ b) * 1099511628211ULL; };
+    for (const uint8_t b : cd_buf) mix(b);
+    for (int shift = 0; shift < 64; shift += 8) mix(static_cast<uint8_t>(file_size_ >> shift));
+
+    entries_ = std::move(entries);
+    index_by_name_ = std::move(index_by_name);
+    identity_ = hash;
+    is_zip64_ = zip64;
     src_path_ = src_path;
     return true;
 }
@@ -946,89 +1010,101 @@ const ZipEntryInfo* StreamingZipReader::find(const std::string& name) const {
 }
 
 bool StreamingZipReader::locate_entry_data_offset(std::ifstream& in, const ZipEntryInfo& info, uint64_t& out_data_offset) const {
-    if (info.local_header_offset + 30 > file_size_) return false;
+    if (!range_fits(info.local_header_offset, 30, file_size_)) return false;
     uint8_t lhdr[30]{};
     in.seekg(static_cast<std::streamoff>(info.local_header_offset), std::ios::beg);
     in.read(reinterpret_cast<char*>(lhdr), 30);
     if (in.gcount() != 30 || read_u32_le(lhdr) != kZipLocalSig) return false;
     const uint16_t l_name = read_u16_le(lhdr + 26);
     const uint16_t l_extra = read_u16_le(lhdr + 28);
-    out_data_offset = info.local_header_offset + 30 + l_name + l_extra;
-    return (out_data_offset + info.comp_size <= file_size_);
+    out_data_offset = info.local_header_offset + 30 + l_name + l_extra;  // offset <= file size: cannot wrap
+    return range_fits(out_data_offset, info.comp_size, file_size_);
 }
 
-bool StreamingZipReader::read_entry_memory(const ZipEntryInfo& info, std::vector<uint8_t>& out, uint64_t max_bytes) const {
-    out.clear();
+// Streams one entry's uncompressed bytes into `sink`. The central directory's declared size is
+// authoritative: inflating stops at it, and the entry only succeeds if the bytes produced match
+// both the declared size and the CRC-32 — a truncated, bit-rotted or lying entry fails.
+bool StreamingZipReader::stream_entry(const ZipEntryInfo& info, uint64_t max_bytes,
+                                      const std::function<bool(const uint8_t*, size_t)>& sink) const {
     if (src_path_.empty() || info.uncomp_size > max_bytes) return false;
-    std::ifstream in(src_path_, std::ios::binary);
+    std::ifstream in(path_from_utf8(src_path_), std::ios::binary);
     if (!in) return false;
 
     uint64_t data_off = 0;
     if (!locate_entry_data_offset(in, info, data_off)) return false;
     in.seekg(static_cast<std::streamoff>(data_off), std::ios::beg);
 
-    if (info.method == 0) {
-        if (info.comp_size > max_bytes) return false;
-        out.resize(static_cast<size_t>(info.comp_size));
-        if (info.comp_size > 0) {
-            in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(info.comp_size));
-            if (static_cast<uint64_t>(in.gcount()) != info.comp_size) return false;
-        }
-        return true;
-    }
-    if (info.method == 8) {
-        if (info.uncomp_size > 0 && info.uncomp_size <= max_bytes) {
-            out.reserve(static_cast<size_t>(info.uncomp_size));
-        }
-        StreamBitReader br = StreamBitReader::from_stream(in, info.comp_size);
-        SlidingOutputWindow win(max_bytes, [&](const uint8_t* ptr, size_t len) {
-            out.insert(out.end(), ptr, ptr + len);
-            return true;
-        });
-        return inflate_core(br, win);
-    }
-    return false;
-}
-
-bool StreamingZipReader::extract_entry_to_file(const ZipEntryInfo& info, const std::string& dest_path, uint64_t max_bytes) const {
-    if (src_path_.empty() || info.uncomp_size > max_bytes) return false;
-    std::ifstream in(src_path_, std::ios::binary);
-    if (!in) return false;
-
-    uint64_t data_off = 0;
-    if (!locate_entry_data_offset(in, info, data_off)) return false;
-    in.seekg(static_cast<std::streamoff>(data_off), std::ios::beg);
-
-    std::ofstream out(dest_path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
+    uint32_t running_crc = 0xFFFFFFFFu;
+    uint64_t produced = 0;
+    const auto checked_sink = [&](const uint8_t* ptr, size_t len) {
+        running_crc = crc32_update(running_crc, std::span<const uint8_t>(ptr, len));
+        produced += len;
+        return sink(ptr, len);
+    };
 
     if (info.method == 0) {
-        if (info.comp_size > max_bytes) return false;
-        std::vector<uint8_t> chunk(kStreamChunkBytes);
+        if (info.comp_size != info.uncomp_size) return false;
+        std::vector<uint8_t> chunk(static_cast<size_t>(std::min<uint64_t>(kStreamChunkBytes, info.comp_size)));
         uint64_t rem = info.comp_size;
         while (rem > 0) {
             const size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), rem));
             in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(want));
             const std::streamsize got = in.gcount();
             if (got <= 0) return false;
-            out.write(reinterpret_cast<const char*>(chunk.data()), got);
-            if (!out.good()) return false;
+            if (!checked_sink(chunk.data(), static_cast<size_t>(got))) return false;
             rem -= static_cast<uint64_t>(got);
         }
-        out.flush();
-        return out.good();
-    }
-    if (info.method == 8) {
+    } else if (info.method == 8) {
         StreamBitReader br = StreamBitReader::from_stream(in, info.comp_size);
-        SlidingOutputWindow win(max_bytes, [&](const uint8_t* ptr, size_t len) {
+        SlidingOutputWindow win(info.uncomp_size, checked_sink);
+        if (!inflate_core(br, win)) return false;
+    } else {
+        return false;
+    }
+    return produced == info.uncomp_size && ~running_crc == info.crc;
+}
+
+bool StreamingZipReader::read_entry_memory(const ZipEntryInfo& info, std::vector<uint8_t>& out, uint64_t max_bytes) const {
+    out.clear();
+    const bool ok = stream_entry(info, max_bytes, [&](const uint8_t* ptr, size_t len) {
+        out.insert(out.end(), ptr, ptr + len);
+        return true;
+    });
+    if (!ok) out.clear();
+    return ok;
+}
+
+bool StreamingZipReader::extract_entry_to_file(const ZipEntryInfo& info, const std::string& dest_path, uint64_t max_bytes) const {
+    if (src_path_.empty() || dest_path.empty() || info.uncomp_size > max_bytes) return false;
+
+    // Never open the destination itself for writing: it may be a file that slides already on
+    // screen point at, and truncating it before the entry is known to be good destroys it.
+    const std::filesystem::path dest_fs = path_from_utf8(dest_path);
+    const std::filesystem::path part_fs = path_from_utf8(dest_path + ".part");
+    bool ok = false;
+    {
+        std::ofstream out(part_fs, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        ok = stream_entry(info, max_bytes, [&](const uint8_t* ptr, size_t len) {
             out.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(len));
             return out.good();
         });
-        if (!inflate_core(br, win)) return false;
         out.flush();
-        return out.good();
+        ok = ok && out.good();
     }
-    return false;
+    std::error_code ec;
+    if (ok) {
+        std::filesystem::rename(part_fs, dest_fs, ec);
+        ok = !ec;
+    }
+    if (!ok) std::filesystem::remove(part_fs, ec);
+    return ok;
+}
+
+bool has_free_disk_space(const std::string& dir_utf8, uint64_t bytes) {
+    std::error_code ec;
+    const std::filesystem::space_info info = std::filesystem::space(path_from_utf8(dir_utf8), ec);
+    return ec || info.available == static_cast<std::uintmax_t>(-1) || bytes <= info.available;
 }
 
 } // namespace prezent::bundle

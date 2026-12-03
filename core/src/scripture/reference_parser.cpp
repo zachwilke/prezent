@@ -4,6 +4,9 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace prezent::scripture {
@@ -277,9 +280,15 @@ bool parse_positive_int(std::string_view s, int32_t& out) {
     return true;
 }
 
+// Longest normalized book key is "1thessalonians" (14). Anything much longer is not a book name,
+// and scoring it against all 66 books and their aliases is pure wasted work.
+constexpr size_t kMaxBookKeyBytes = 32;
+// A reference is "<book> <chapter>:<verse>-<verse>". Longer input (a pasted paragraph) is not one.
+constexpr size_t kMaxReferenceBytes = 256;
+
 const BookEntry* match_book_strict_or_fuzzy(std::string_view raw_book) {
     const std::string key = normalize_book_token(raw_book);
-    if (key.empty()) return nullptr;
+    if (key.empty() || key.size() > kMaxBookKeyBytes) return nullptr;
 
     const auto& books = canon_books();
     // 1. Exact canonical normalized match or exact alias match
@@ -328,27 +337,36 @@ int32_t damerau_levenshtein(std::string_view a, std::string_view b) {
     if (n == 0) return static_cast<int32_t>(m);
     if (m == 0) return static_cast<int32_t>(n);
 
-    // Bounded stack-friendly matrix for normal words/book names
-    const size_t stride = m + 1;
-    std::vector<int32_t> d((n + 1) * stride, 0);
-    for (size_t i = 0; i <= n; ++i) d[i * stride] = static_cast<int32_t>(i);
-    for (size_t j = 0; j <= m; ++j) d[j] = static_cast<int32_t>(j);
+    // Callers only ask "is this within 1-2 edits?" about words and book names. The work is
+    // O(n*m), so past this length return the trivial upper bound instead of an exact distance:
+    // a pasted 64 KB "word" used to allocate and fill a multi-megabyte matrix per candidate.
+    constexpr size_t kMaxLen = 64;
+    if (n > kMaxLen || m > kMaxLen) return static_cast<int32_t>(std::min<size_t>(std::max(n, m), INT32_MAX));
+
+    // Three rolling rows on the stack: no heap allocation per comparison.
+    std::array<int32_t, kMaxLen + 1> prev2{};
+    std::array<int32_t, kMaxLen + 1> prev{};
+    std::array<int32_t, kMaxLen + 1> cur{};
+    for (size_t j = 0; j <= m; ++j) prev[j] = static_cast<int32_t>(j);
 
     for (size_t i = 1; i <= n; ++i) {
+        cur[0] = static_cast<int32_t>(i);
         for (size_t j = 1; j <= m; ++j) {
             const int32_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
             int32_t val = std::min({
-                d[(i - 1) * stride + j] + 1,        // deletion
-                d[i * stride + (j - 1)] + 1,        // insertion
-                d[(i - 1) * stride + (j - 1)] + cost // substitution
+                prev[j] + 1,        // deletion
+                cur[j - 1] + 1,     // insertion
+                prev[j - 1] + cost  // substitution
             });
             if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
-                val = std::min(val, d[(i - 2) * stride + (j - 2)] + 1); // transposition
+                val = std::min(val, prev2[j - 2] + 1); // transposition
             }
-            d[i * stride + j] = val;
+            cur[j] = val;
         }
+        prev2 = prev;
+        prev = cur;
     }
-    return d[n * stride + m];
+    return prev[m];
 }
 
 std::string ParsedReference::format() const {
@@ -382,8 +400,9 @@ std::vector<BookMatch> fuzzy_match_books(std::string_view raw_query, int32_t max
     std::vector<BookMatch> matches;
     if (max_results <= 0) return matches;
 
+    if (raw_query.size() > kMaxReferenceBytes) return matches;
     const std::string key = normalize_book_token(raw_query);
-    if (key.empty()) return matches;
+    if (key.empty() || key.size() > kMaxBookKeyBytes) return matches;
 
     // Require at least 2 chars unless user typed a leading book number ("1", "2", "3")
     if (key.size() == 1 && key[0] != '1' && key[0] != '2' && key[0] != '3') {
@@ -420,7 +439,8 @@ std::vector<BookMatch> fuzzy_match_books(std::string_view raw_query, int32_t max
 
 std::optional<ParsedReference> parse_reference(std::string_view input) {
     input = trim(input);
-    if (input.empty()) return std::nullopt;
+    // Rejected, not truncated: cutting a long string could turn its middle into a "reference".
+    if (input.empty() || input.size() > kMaxReferenceBytes) return std::nullopt;
 
     // Locate the trailing chapter[:verse[-verse]] segment.
     size_t num_start = input.size();

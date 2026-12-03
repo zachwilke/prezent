@@ -53,15 +53,21 @@ elseif(WIN32)
             user32
             gdi32
             ole32
-            mmdevapi
     )
-    target_compile_definitions(prezent_engine PRIVATE PREZENT_ENGINE_EXPORTS UNICODE _UNICODE)
+    # NOMINMAX: <windows.h> must not define min/max macros over std::min/std::max.
+    target_compile_definitions(prezent_engine PRIVATE PREZENT_ENGINE_EXPORTS UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MSVC)
         target_compile_options(prezent_engine PRIVATE /W4 /permissive- /utf-8)
+        # Windows N / KN editions have no Media Foundation until the Media Feature Pack is installed.
+        # Delay-loaded, the engine DLL still loads there; the renderer probes for these DLLs before its
+        # first call into them (media_foundation_present in d3d11_renderer.cpp) and runs without video.
+        target_link_options(prezent_engine PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll /DELAYLOAD:mf.dll)
+        target_link_libraries(prezent_engine PRIVATE delayimp)
     endif()
 endif()
 
 if(PREZENT_BUILD_TESTS)
+    target_compile_definitions(prezent_engine PRIVATE PREZENT_ENABLE_TEST_HOOKS=1)
     add_executable(prezent_engine_tests tests/test_engine_gpu.cpp)
     target_link_libraries(prezent_engine_tests PRIVATE prezent_engine prezent_core)
     if(MSVC)

@@ -158,7 +158,7 @@ public struct OnboardingView: View {
                                         store.scanMigrationFolder(source: selectedSource, path: folderPath)
                                     }
                                 }
-                                BoothIconButton(systemImage: "magnifyingglass", label: "Scan", tooltip: "Scan folder read-only") {
+                                BoothIconButton(systemImage: "magnifyingglass", label: "Scan", tooltip: "Scan folder read-only", disabled: store.migrationImportInProgress) {
                                     store.scanMigrationFolder(source: selectedSource, path: folderPath)
                                 }
                                 BoothIconButton(
@@ -166,9 +166,20 @@ public struct OnboardingView: View {
                                     label: "Import",
                                     tooltip: "Run Read-Only Import",
                                     tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor,
-                                    isProminent: true
+                                    isProminent: true,
+                                    disabled: store.migrationImportInProgress
                                 ) {
                                     store.runMigrationImport(source: selectedSource, path: folderPath)
+                                }
+                            }
+
+                            // Scanning / importing a large library runs in the background; show that it is working.
+                            if store.migrationScanInProgress || store.migrationImportInProgress {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text(store.migrationImportInProgress ? "Importing… this can take a few minutes for a large library." : "Scanning folder…")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                                 }
                             }
 

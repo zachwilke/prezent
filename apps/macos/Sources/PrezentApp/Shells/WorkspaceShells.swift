@@ -154,7 +154,7 @@ public struct ProStudioShell: View {
                                     )
                             )
                             .onDrop(
-                                of: [.fileURL, .plainText],
+                                of: [.fileURL, .plainText, PrezentDragCoordinator.internalDragType],
                                 delegate: MediaFileDropDelegate(store: store, coordinator: dragCoordinator, isMonitor: true)
                             )
                         }
@@ -656,7 +656,7 @@ public struct ClassicScheduleShell: View {
                         )
                 )
                 .onDrop(
-                    of: [.fileURL, .plainText],
+                    of: [.fileURL, .plainText, PrezentDragCoordinator.internalDragType],
                     delegate: MediaFileDropDelegate(store: store, coordinator: dragCoordinator, isMonitor: true)
                 )
                 .padding(.horizontal, 10)

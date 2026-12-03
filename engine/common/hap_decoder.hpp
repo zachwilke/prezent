@@ -21,6 +21,15 @@ struct HapDecodedFrame {
 };
 
 // Pure C++20 zero-dependency Snappy decompressor + HAP / HAP Alpha / HAP Q frame unpacker.
+//
+// Both take untrusted bytes straight from a media file. On failure they return false and leave the
+// output empty (no partial data, no format). snappy_decompress stops as soon as the stream would
+// produce more than the length its own header declares (capped at 256 MiB) and rejects headers
+// that declare more than the input could expand to.
+//
+// hap_unpack_frame handles uncompressed (0xA_) and single-chunk Snappy (0xB_) frames only.
+// Multi-chunk "complex" frames (0xC_, written by encoders asked for several chunks per frame) are
+// rejected with false; callers must treat that as "cannot play this file", not as a blank frame.
 bool snappy_decompress(std::span<const uint8_t> compressed, std::vector<uint8_t>& out_uncompressed);
 bool hap_unpack_frame(std::span<const uint8_t> hap_packet, HapDecodedFrame& out_frame);
 

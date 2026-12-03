@@ -5,8 +5,22 @@ import PackageDescription
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let repoRoot = URL(fileURLWithPath: packageDir).deletingLastPathComponent().deletingLastPathComponent().path
 let coreIncludeDir = "\(repoRoot)/core/include"
-let buildCoreDir = "\(repoRoot)/build/core"
-let buildEngineDir = "\(repoRoot)/build/engine"
+let nativeBuildDir = ProcessInfo.processInfo.environment["PREZENT_BUILD_DIR"] ?? "\(repoRoot)/build"
+let isReleaseBundle = ProcessInfo.processInfo.environment["PREZENT_RELEASE_BUNDLE"] == "1"
+let buildCoreDir = "\(nativeBuildDir)/core"
+let buildEngineDir = "\(nativeBuildDir)/engine"
+
+var appLinkerFlags: [String] = [
+    "-L\(buildCoreDir)",
+    "-L\(buildEngineDir)",
+    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"
+]
+if !isReleaseBundle {
+    appLinkerFlags += [
+        "-Xlinker", "-rpath", "-Xlinker", buildCoreDir,
+        "-Xlinker", "-rpath", "-Xlinker", buildEngineDir
+    ]
+}
 
 let package = Package(
     name: "PrezentMacOS",
@@ -34,12 +48,7 @@ let package = Package(
                 .unsafeFlags(["-Xcc", "-I\(coreIncludeDir)"])
             ],
             linkerSettings: [
-                .unsafeFlags([
-                    "-L\(buildCoreDir)",
-                    "-L\(buildEngineDir)",
-                    "-Xlinker", "-rpath", "-Xlinker", buildCoreDir,
-                    "-Xlinker", "-rpath", "-Xlinker", buildEngineDir
-                ]),
+                .unsafeFlags(appLinkerFlags),
                 .linkedLibrary("prezent_core"),
                 .linkedLibrary("prezent_engine"),
                 .linkedFramework("AppKit"),
@@ -49,6 +58,15 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("WebKit")
+            ]
+        ),
+        .testTarget(
+            name: "PrezentAppTests",
+            dependencies: ["PrezentApp"],
+            path: "Tests/PrezentAppTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+                .unsafeFlags(["-Xcc", "-I\(coreIncludeDir)"])
             ]
         )
     ]

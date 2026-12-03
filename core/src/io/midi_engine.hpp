@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -86,6 +87,10 @@ public:
 
     // Inbound processing (called by CoreMIDI/WinMM callbacks AND directly testable via C ABI)
     bool process_incoming_bytes(uint8_t status, uint8_t data1, uint8_t data2);
+
+    // Splits one raw OS packet (any length, any bytes) into channel messages and feeds each to
+    // process_incoming_bytes. Returns how many were handled. Never reads past data[length - 1].
+    size_t process_incoming_buffer(const uint8_t* data, size_t length);
 
     // Outbound MIDI Cue transmission (to connected hardware/virtual port + lighting/audio desks)
     bool send_message(MidiMessageKind kind, uint8_t channel_1_to_16, uint8_t data1, uint8_t data2);

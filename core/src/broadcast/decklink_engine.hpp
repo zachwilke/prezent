@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -64,6 +65,8 @@ public:
     DeckLinkEngine& operator=(const DeckLinkEngine&) = delete;
 
     // Runtime dynamic probe of Blackmagic Desktop Video (cached unless force=true to avoid per-frame dlopen!)
+    // Devices are enumerated once; while none is attached the list is refreshed at most every 10 s.
+    // force=true re-enumerates immediately (e.g. when the operator opens the device picker).
     bool probe(bool force = false);
     bool is_runtime_available() const;
     std::string library_path() const;
@@ -102,6 +105,8 @@ private:
     void* dll_handle_ = nullptr;
     bool loaded_ = false;
     bool probed_ = false;
+    bool enumerated_ = false;
+    std::chrono::steady_clock::time_point last_enumeration_{};
     std::string library_path_;
     std::vector<DeckLinkDeviceInfo> devices_;
     DeckLinkOutputConfig config_{};

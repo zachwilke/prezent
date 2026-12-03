@@ -1,4 +1,5 @@
 #include "ecosystem/ccli_reporter.hpp"
+#include "importers/common/path_utf8.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -41,17 +42,16 @@ std::string json_escape(std::string_view s) {
 
 } // namespace
 
-bool export_ccli_report(
-    const db::Database& db,
+bool write_ccli_report(
+    const std::vector<db::CcliUsageRecord>& rows,
     const std::string& dest_path,
     std::string_view format_csv_or_json) {
     if (dest_path.empty()) return false;
-    const auto rows = db.list_ccli_usage();
 
     std::string fmt(format_csv_or_json);
     std::transform(fmt.begin(), fmt.end(), fmt.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-    std::ofstream f(dest_path, std::ios::binary | std::ios::trunc);
+    std::ofstream f(importers::path_from_utf8(dest_path), std::ios::binary | std::ios::trunc);
     if (!f) return false;
 
     if (fmt == "json") {

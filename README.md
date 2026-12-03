@@ -21,7 +21,7 @@
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B_Swift_%2B_Metal-0B0D12.svg?style=flat&logo=apple&logoColor=white" alt="macOS 14+ Swift + Metal" />
   <img src="https://img.shields.io/badge/Windows-11_C%23_%2B_D3D11-0078D4.svg?style=flat&logo=windows&logoColor=white" alt="Windows 11 C# + Direct3D 11" />
-  <img src="https://img.shields.io/badge/Core-C%2B%2B20_%7C_C_ABI_v9-FB923C.svg?style=flat&logo=cplusplus&logoColor=white" alt="Core: C++20 | C ABI v9" />
+  <img src="https://img.shields.io/badge/Core-C%2B%2B20_%7C_C_ABI_v11-FB923C.svg?style=flat&logo=cplusplus&logoColor=white" alt="Core: C++20 | C ABI v11" />
   <a href="CONTRIBUTING.md">
     <img src="https://img.shields.io/badge/PRs-Welcome-10B981.svg?style=flat" alt="PRs Welcome" />
   </a>
@@ -121,7 +121,7 @@ flowchart TB
         WINENG["prezent-engine (Windows C++20)<br/>Direct3D 11 · Win32 DXGI HWNDs · Media Foundation · WASAPI · Spout2"]
     end
 
-    subgraph T1["Tier 1 — Shared Portable Core (C++20 · Versioned C ABI v9)"]
+    subgraph T1["Tier 1 — Shared Portable Core (C++20 · Versioned C ABI v11)"]
         CORE["prezent-core<br/>SQLite WAL + FTS5 · 8-Layer Show Engine · HarfBuzz + FreeType RTL<br/>Scripture &amp; Migration Importers · .pztpkg · OpenAPI/OSC/DMX · Edge Blend"]
         PLUGINS["Native C ABI Plugin Host<br/>dlopen / LoadLibrary (prezent_plugin_sdk.h)"]
         BCAST["Dynamic Broadcast Bridges<br/>NDI &amp; DeckLink Runtime Probes"]
@@ -141,7 +141,7 @@ flowchart TB
 
 ```text
 prezent/
-├── core/               # Tier 1: Shared portable C++20 core (prezent-core) & C ABI v9 headers
+├── core/               # Tier 1: Shared portable C++20 core (prezent-core) & C ABI v11 headers
 │   ├── include/prezent/# prezent_c.h (Core C ABI) & prezent_plugin_sdk.h (Plugin SDK v1)
 │   ├── src/            # db, show, scripture, layout, importers, bundle, ecosystem, network, broadcast, production, plugins
 │   └── tests/          # Unit, golden migration, fuzzing, WAL crash-recovery soak & live plugin tests
@@ -150,7 +150,7 @@ prezent/
 │   ├── macos/          # Tier 3: Native Swift + AppKit/SwiftUI operator app (Studio & Classic shells)
 │   └── windows/        # Tier 3: C# (.NET 10) [LibraryImport] CoreInterop, tests & WinUI 3 operator app
 ├── examples/           # Reference Apache-2.0 native C ABI sample plugin (hello_plugin.cpp)
-├── schemas/            # SQLite schema migrations (v1–v6) & OpenAPI 3.1 Companion spec
+├── schemas/            # SQLite schema reference dump (schema.sql, schema v3) & OpenAPI 3.1 Companion spec
 ├── assets/brand/       # Master Luminous Prism SVGs, tokens.json & Swift/C#/icon codegen
 ├── packaging/          # Signed macOS .dmg & Windows MSIX/Authenticode release packagers
 └── docs/               # ADRs & Native C ABI Plugin SDK guide
@@ -210,12 +210,46 @@ dotnet build apps\windows\Prezent.App\Prezent.App.csproj -c Release -p:Platform=
 
 ---
 
+## Operating Notes
+
+### Library Files &amp; Backups
+
+- **One library = one SQLite file** (WAL mode, schema v3; older libraries are upgraded in place when opened). [`schemas/schema.sql`](schemas/schema.sql) is the reference dump of the current schema, checked by the test suite. While the library is open, `<library>-wal` and `<library>-shm` sit next to it and belong to it.
+- **`<library>.lock` is a single-instance lock**, not data: a second copy of Prezent that opens the same library is refused instead of corrupting it. Backup and sync tools should **skip `*.lock`**, and should copy the `-wal` file together with the database (or run while Prezent is closed).
+- **`Media/` next to the library** holds graphics extracted from imported PowerPoint decks (`Media/prezent_pptx_media/`). Move and back it up together with the library file. Graphics that no slide uses any more are removed at the next PowerPoint import, unless another SQLite file (a second library, a backup copy) shares the folder.
+- A library that cannot be opened is never deleted: the app can move it aside as `<library>.corrupt-<UTC timestamp>` and start a fresh one.
+
+### LAN Remote Access
+
+- The stage display (`/`, `/stage`) is open to the LAN as a passive confidence monitor. The Wi-Fi remote and the whole `/v1` REST API require the **remote access token** shown in the app; regenerating it there locks out every device that holds the old one immediately.
+- Remote URL: `http://<ip>:<port>/remote?token=<token>`
+- Bitfocus Companion / scripts: send `Authorization: Bearer <token>` or `X-Prezent-Token: <token>` with every `/v1` request (`?token=<token>` also works). A missing or wrong token gets `401`; a route called with the wrong method gets `405` with an `Allow` header. See [`schemas/openapi.yaml`](schemas/openapi.yaml).
+- Transport is plain HTTP: use it on a trusted production network.
+
+### Import Limits
+
+Imported files are untrusted input; anything over these limits is refused or cut off with a message instead of exhausting memory or time.
+
+| Source | Limit |
+| :--- | :--- |
+| Song text files (ChordPro, SongSelect, OpenLyrics, FreeShow) | 64 MiB per file |
+| ProPresenter documents (`.pro`, `.pro6`, themes, props, stage) | 128 MiB per file |
+| PowerPoint (`.pptx`) | 2,000 slides · 64 KiB of text per slide · 16 MiB per XML part, 256 MiB in total · 32 GiB of media |
+| OpenLP / EasyWorship SQLite databases | 250,000 rows per query · 8 MiB per value, 256 MiB in total · 15 s of query time |
+| Bible files (USFM, OSIS, Zefania) | 256 MiB per file or USFM folder · 200,000 verses |
+| `.pztpkg` bundles | 100,000 archive entries; every entry is size- and CRC-checked |
+| Pasted or fetched text (Smart Paste, web lyrics, PCO plans, BYOK passages) | 4 MiB per request |
+| Migration folder scans | 500,000 files |
+
+---
+
 ## Native Plugin SDK
 
 Build native extensions in **C, C++, Rust, Zig, or Swift** against Prezent's stable, Apache-2.0 **C ABI Plugin SDK** ([`core/include/prezent/prezent_plugin_sdk.h`](core/include/prezent/prezent_plugin_sdk.h)) — no recompilation of Prezent required.
 
 - Read the full developer guide: **[`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md)**
 - Inspect the compiled reference plugin: **[`examples/sample_plugin/hello_plugin.cpp`](examples/sample_plugin/hello_plugin.cpp)**
+- A loaded plugin library is **never unloaded** (no `dlclose` / `FreeLibrary`), and a plugin whose event handler throws is disabled for the rest of the session — the guide lists every lifetime and threading rule.
 
 ---
 

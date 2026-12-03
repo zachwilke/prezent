@@ -1,5 +1,6 @@
 #include "broadcast/ndi_dynamic.hpp"
 
+#include <cstddef>
 #include <cstdlib>
 #include <vector>
 
@@ -14,37 +15,50 @@ namespace prezent::broadcast {
 
 namespace {
 
-// Minimal binary-compatible subset of the NDI v5 C ABI function table (MIT-compatible header layout)
-struct NdiSendCreateV2 {
-    const char* p_ndi_name;
-    const char* p_groups;
-    bool clock_video;
+// Mirrors of the two structs this bridge passes to the NDI runtime, field for field as declared
+// in the public NDI SDK headers (Processing.NDI.Send.h / Processing.NDI.structs.h).
+
+// NDIlib_send_create_t
+struct NdiSendCreate {
+    const char* p_ndi_name; // source name, NUL-terminated UTF-8
+    const char* p_groups;   // NULL = default groups
+    bool clock_video;       // true makes send_send_video_v2 block to pace frames; we never want that
     bool clock_audio;
 };
 
+// NDIlib_video_frame_v2_t
 struct NdiVideoFrameV2 {
     int32_t xres;
     int32_t yres;
-    uint32_t FourCC; // 'RGBA' = 0x41424752
+    uint32_t FourCC;               // NDIlib_FourCC_video_type_e (an int-sized enum)
     int32_t frame_rate_N;
     int32_t frame_rate_D;
-    float picture_aspect_ratio;
-    int32_t frame_format_type;
-    int64_t timecode;
+    float picture_aspect_ratio;    // 0 = square pixels
+    int32_t frame_format_type;     // NDIlib_frame_format_type_e: 1 = progressive
+    int64_t timecode;              // 100 ns units, or NDIlib_send_timecode_synthesize
     uint8_t* p_data;
-    int32_t line_stride_in_bytes;
-    const char* p_metadata;
-    int64_t timestamp;
+    int32_t line_stride_in_bytes;  // union with data_size_in_bytes
+    const char* p_metadata;        // NULL = none
+    int64_t timestamp;             // filled in by the receiver; ignored when sending
 };
 
-struct NdiV5TablePrefix {
-    bool (*initialize)(void);
-    void (*destroy)(void);
-    void* reserved_find[7];
-    void* (*send_create)(const NdiSendCreateV2*);
-    void (*send_destroy)(void*);
-    void (*send_send_video_v2)(void*, const NdiVideoFrameV2*);
-};
+constexpr uint32_t kNdiFourccRgba = 0x41424752u;       // NDI_LIB_FOURCC('R','G','B','A')
+constexpr int32_t kNdiFrameFormatProgressive = 1;      // NDIlib_frame_format_type_progressive
+constexpr int64_t kNdiSendTimecodeSynthesize = INT64_MAX; // NDIlib_send_timecode_synthesize
+
+// Every platform NDI ships for is LP64 / LLP64 with these exact layouts.
+static_assert(sizeof(void*) != 8 || sizeof(NdiSendCreate) == 24, "NDIlib_send_create_t layout");
+static_assert(sizeof(void*) != 8 || offsetof(NdiSendCreate, clock_video) == 16, "NDIlib_send_create_t layout");
+static_assert(sizeof(void*) != 8 || sizeof(NdiVideoFrameV2) == 72, "NDIlib_video_frame_v2_t layout");
+static_assert(offsetof(NdiVideoFrameV2, FourCC) == 8, "NDIlib_video_frame_v2_t layout");
+static_assert(offsetof(NdiVideoFrameV2, picture_aspect_ratio) == 20, "NDIlib_video_frame_v2_t layout");
+static_assert(offsetof(NdiVideoFrameV2, timecode) == 32, "NDIlib_video_frame_v2_t layout");
+static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, p_data) == 40, "NDIlib_video_frame_v2_t layout");
+static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, line_stride_in_bytes) == 48, "NDIlib_video_frame_v2_t layout");
+static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, p_metadata) == 56, "NDIlib_video_frame_v2_t layout");
+static_assert(sizeof(void*) != 8 || offsetof(NdiVideoFrameV2, timestamp) == 64, "NDIlib_video_frame_v2_t layout");
+
+constexpr uint32_t kMaxFrameDim = 16384; // keeps xres / yres / stride comfortably inside int32
 
 void* try_open_lib(const char* path) {
     if (!path || path[0] == '\0') return nullptr;
@@ -75,17 +89,27 @@ void close_lib(void* lib) {
 
 } // namespace
 
+// The documented exported C entry points, resolved one by one by name. The NDIlib_v5_load()
+// function table is deliberately not used: reaching these through hand-counted slot offsets
+// calls the wrong function (with our stack struct as its argument) if the count is off by one.
+struct NdiDynamicBridge::Api {
+    bool (*initialize)(void) = nullptr;                              // NDIlib_initialize
+    void (*destroy)(void) = nullptr;                                 // NDIlib_destroy
+    void* (*send_create)(const NdiSendCreate*) = nullptr;            // NDIlib_send_create
+    void (*send_destroy)(void*) = nullptr;                           // NDIlib_send_destroy
+    void (*send_send_video_v2)(void*, const NdiVideoFrameV2*) = nullptr; // NDIlib_send_send_video_v2
+};
+
 NdiDynamicBridge::~NdiDynamicBridge() {
     stop_sender();
-    if (ndi_vtable_) {
-        auto* vt = static_cast<const NdiV5TablePrefix*>(ndi_vtable_);
-        if (vt->destroy) vt->destroy();
-        ndi_vtable_ = nullptr;
+    if (api_) {
+        api_->destroy();
+        delete api_;
+        api_ = nullptr;
     }
-    if (dll_handle_) {
-        close_lib(dll_handle_);
-        dll_handle_ = nullptr;
-    }
+    // The runtime stays loaded: its worker threads may still be winding down after
+    // NDIlib_destroy, and unmapping the library under them would crash at engine teardown.
+    dll_handle_ = nullptr;
 }
 
 bool NdiDynamicBridge::probe(bool force) {
@@ -111,20 +135,23 @@ bool NdiDynamicBridge::probe(bool force) {
     for (const auto& c : candidates) {
         void* h = try_open_lib(c.c_str());
         if (!h) continue;
-        using LoadFn = const NdiV5TablePrefix* (*)(void);
-        auto fn = reinterpret_cast<LoadFn>(lookup_sym(h, "NDIlib_v5_load"));
-        if (!fn) fn = reinterpret_cast<LoadFn>(lookup_sym(h, "NDIlib_v4_load"));
-        if (fn) {
-            const NdiV5TablePrefix* vt = fn();
-            if (vt && vt->initialize && vt->initialize()) {
-                dll_handle_ = h;
-                ndi_vtable_ = vt;
-                library_path_ = c;
-                loaded_ = true;
-                return true;
-            }
+        Api api;
+        api.initialize = reinterpret_cast<decltype(api.initialize)>(lookup_sym(h, "NDIlib_initialize"));
+        api.destroy = reinterpret_cast<decltype(api.destroy)>(lookup_sym(h, "NDIlib_destroy"));
+        api.send_create = reinterpret_cast<decltype(api.send_create)>(lookup_sym(h, "NDIlib_send_create"));
+        api.send_destroy = reinterpret_cast<decltype(api.send_destroy)>(lookup_sym(h, "NDIlib_send_destroy"));
+        api.send_send_video_v2 = reinterpret_cast<decltype(api.send_send_video_v2)>(lookup_sym(h, "NDIlib_send_send_video_v2"));
+        // All or nothing: a library missing any entry point is not a usable NDI runtime, and
+        // nothing in it is called. NDIlib_initialize itself returns false on an unsupported CPU.
+        if (api.initialize && api.destroy && api.send_create && api.send_destroy && api.send_send_video_v2 &&
+            api.initialize()) {
+            dll_handle_ = h;
+            api_ = new Api(api);
+            library_path_ = c;
+            loaded_ = true;
+            return true;
         }
-        close_lib(h);
+        close_lib(h); // nothing was started in it
     }
     return false;
 }
@@ -132,43 +159,44 @@ bool NdiDynamicBridge::probe(bool force) {
 bool NdiDynamicBridge::start_sender(const std::string& source_name) {
     if (!loaded_ && !probe()) return false;
     stop_sender();
-    auto* vt = static_cast<const NdiV5TablePrefix*>(ndi_vtable_);
-    if (!vt || !vt->send_create) return false;
+    if (!api_) return false;
 
     source_name_ = source_name.empty() ? "Prezent Output" : source_name;
-    NdiSendCreateV2 cfg{};
+    NdiSendCreate cfg{};
     cfg.p_ndi_name = source_name_.c_str();
     cfg.p_groups = nullptr;
     cfg.clock_video = false;
     cfg.clock_audio = false;
-    sender_ = vt->send_create(&cfg);
+    sender_ = api_->send_create(&cfg);
     return sender_ != nullptr;
 }
 
 void NdiDynamicBridge::stop_sender() {
-    if (sender_ && ndi_vtable_) {
-        auto* vt = static_cast<const NdiV5TablePrefix*>(ndi_vtable_);
-        if (vt->send_destroy) vt->send_destroy(sender_);
-        sender_ = nullptr;
-    }
+    if (sender_ && api_) api_->send_destroy(sender_);
+    sender_ = nullptr;
 }
 
 bool NdiDynamicBridge::send_rgba_frame(const uint8_t* rgba, uint32_t width, uint32_t height, int32_t fps_n, int32_t fps_d) {
-    if (!sender_ || !ndi_vtable_ || !rgba || width == 0 || height == 0) return false;
-    auto* vt = static_cast<const NdiV5TablePrefix*>(ndi_vtable_);
-    if (!vt->send_send_video_v2) return false;
+    if (!sender_ || !api_ || !rgba || width == 0 || height == 0) return false;
+    if (width > kMaxFrameDim || height > kMaxFrameDim) return false;
+    if (fps_n <= 0 || fps_d <= 0) {
+        fps_n = 60;
+        fps_d = 1;
+    }
 
     NdiVideoFrameV2 frame{};
     frame.xres = static_cast<int32_t>(width);
     frame.yres = static_cast<int32_t>(height);
-    frame.FourCC = 0x41424752u; // 'RGBA' (preserves full 8-bit alpha channel for lower-thirds!)
+    frame.FourCC = kNdiFourccRgba; // preserves the full 8-bit alpha channel for lower-thirds
     frame.frame_rate_N = fps_n;
     frame.frame_rate_D = fps_d;
     frame.picture_aspect_ratio = static_cast<float>(width) / static_cast<float>(height);
-    frame.frame_format_type = 1; // Progressive
+    frame.frame_format_type = kNdiFrameFormatProgressive;
+    // A constant 0 would stamp every frame with the same timecode; let the runtime generate it.
+    frame.timecode = kNdiSendTimecodeSynthesize;
     frame.p_data = const_cast<uint8_t*>(rgba);
     frame.line_stride_in_bytes = static_cast<int32_t>(width * 4);
-    vt->send_send_video_v2(sender_, &frame);
+    api_->send_send_video_v2(sender_, &frame);
     return true;
 }
 

@@ -86,7 +86,7 @@
         <!-- Vertical Splitter: Show Canvas / Right Rail -->
         <Border x:Name="RightSplitter" Grid.Row="0" Grid.Column="3" ToolTipService.ToolTip="Drag to resize · Double-click to reset" />
 
-        <!-- Right Rail: Live Output Preview + Clear Layer Strip (sizable monitor height) -->
+        <!-- Right Rail: text of the live slide (not a picture of the output: the app embeds no rendered preview) + Clear Layer Strip -->
         <Grid Grid.Row="0" Grid.Column="4" Background="{StaticResource BoothPanelBrush}" Padding="12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
@@ -94,7 +94,7 @@
                 <RowDefinition Height="6" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock Grid.Row="0" Text="LIVE AUDIENCE • DIRECT3D 11" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" Margin="0,0,0,8" />
+            <TextBlock Grid.Row="0" Text="LIVE • SLIDE TEXT" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" Margin="0,0,0,8" />
             <Border
                 x:Name="LiveMonitorBorder"
                 Grid.Row="1"

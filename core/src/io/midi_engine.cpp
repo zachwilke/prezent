@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #ifdef __APPLE__
   #include <CoreFoundation/CoreFoundation.h>
@@ -46,29 +47,7 @@ void coremidi_read_proc(const MIDIPacketList* pktlist, void* readProcRefCon, voi
     if (!engine || !pktlist) return;
     const MIDIPacket* packet = &pktlist->packet[0];
     for (UInt32 i = 0; i < pktlist->numPackets; ++i) {
-        UInt16 offset = 0;
-        while (offset < packet->length) {
-            const uint8_t status = packet->data[offset];
-            if ((status & 0x80) == 0) {
-                ++offset;
-                continue;
-            }
-            const uint8_t msg_type = status & 0xF0;
-            if (msg_type == 0xC0 || msg_type == 0xD0) {
-                if (offset + 1 < packet->length) {
-                    engine->process_incoming_bytes(status, packet->data[offset + 1], 0);
-                }
-                offset += 2;
-            } else if (msg_type >= 0x80 && msg_type <= 0xE0) {
-                if (offset + 2 < packet->length) {
-                    engine->process_incoming_bytes(status, packet->data[offset + 1], packet->data[offset + 2]);
-                }
-                offset += 3;
-            } else {
-                // SysEx or realtime
-                ++offset;
-            }
-        }
+        engine->process_incoming_buffer(packet->data, packet->length);
         packet = MIDIPacketNext(packet);
     }
 }
@@ -80,7 +59,19 @@ void CALLBACK winmm_midi_in_proc(HMIDIIN /*hMidiIn*/, UINT wMsg, DWORD_PTR dwIns
     const uint8_t status = static_cast<uint8_t>(dwParam1 & 0xFF);
     const uint8_t data1 = static_cast<uint8_t>((dwParam1 >> 8) & 0xFF);
     const uint8_t data2 = static_cast<uint8_t>((dwParam1 >> 16) & 0xFF);
+    // MIM_DATA always carries one complete message with its status byte (winmm expands running
+    // status); process_incoming_bytes rejects anything that is not a well-formed channel message.
     engine->process_incoming_bytes(status, data1, data2);
+}
+
+// Device names cross the C API as UTF-8; the ...CapsA calls return the ANSI code page.
+std::string utf8_from_wide(const wchar_t* wide) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), n, nullptr, nullptr);
+    out.resize(static_cast<size_t>(n) - 1);
+    return out;
 }
 #endif
 
@@ -227,35 +218,56 @@ bool MidiEngine::start_os_ports() {
 }
 
 void MidiEngine::stop_os_ports() {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!os_active_) return;
+    // Detach the OS handles under the lock, then tear them down with the lock RELEASED.
+    // MIDIEndpointDispose / midiInReset wait for in-flight read callbacks, and those callbacks
+    // take mu_ in process_incoming_bytes — disposing under the lock deadlocks the caller forever.
 #ifdef __APPLE__
-    if (mac_in_port_ && mac_connected_src_) {
-        MIDIPortDisconnectSource(static_cast<MIDIPortRef>(mac_in_port_), static_cast<MIDIEndpointRef>(mac_connected_src_));
+    uint32_t in_port = 0, out_port = 0, client = 0, virtual_in = 0, virtual_out = 0, connected_src = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!os_active_) return;
+        std::swap(in_port, mac_in_port_);
+        std::swap(out_port, mac_out_port_);
+        std::swap(client, mac_client_);
+        std::swap(virtual_in, mac_virtual_in_);
+        std::swap(virtual_out, mac_virtual_out_);
+        std::swap(connected_src, mac_connected_src_);
+        mac_connected_dst_ = 0;
+        os_active_ = false;
     }
-    if (mac_virtual_in_) { MIDIEndpointDispose(static_cast<MIDIEndpointRef>(mac_virtual_in_)); mac_virtual_in_ = 0; }
-    if (mac_virtual_out_) { MIDIEndpointDispose(static_cast<MIDIEndpointRef>(mac_virtual_out_)); mac_virtual_out_ = 0; }
-    if (mac_in_port_) { MIDIPortDispose(static_cast<MIDIPortRef>(mac_in_port_)); mac_in_port_ = 0; }
-    if (mac_out_port_) { MIDIPortDispose(static_cast<MIDIPortRef>(mac_out_port_)); mac_out_port_ = 0; }
-    if (mac_client_) { MIDIClientDispose(static_cast<MIDIClientRef>(mac_client_)); mac_client_ = 0; }
-    mac_connected_src_ = 0;
-    mac_connected_dst_ = 0;
+    if (in_port && connected_src) {
+        MIDIPortDisconnectSource(static_cast<MIDIPortRef>(in_port), static_cast<MIDIEndpointRef>(connected_src));
+    }
+    if (virtual_in) MIDIEndpointDispose(static_cast<MIDIEndpointRef>(virtual_in));
+    if (virtual_out) MIDIEndpointDispose(static_cast<MIDIEndpointRef>(virtual_out));
+    if (in_port) MIDIPortDispose(static_cast<MIDIPortRef>(in_port));
+    if (out_port) MIDIPortDispose(static_cast<MIDIPortRef>(out_port));
+    if (client) MIDIClientDispose(static_cast<MIDIClientRef>(client));
 #elif defined(_WIN32)
-    if (win_midi_in_) {
-        auto hIn = static_cast<HMIDIIN>(win_midi_in_);
+    void* midi_in = nullptr;
+    void* midi_out = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!os_active_) return;
+        std::swap(midi_in, win_midi_in_);
+        std::swap(midi_out, win_midi_out_);
+        os_active_ = false;
+    }
+    if (midi_in) {
+        auto hIn = static_cast<HMIDIIN>(midi_in);
         midiInStop(hIn);
         midiInReset(hIn);
         midiInClose(hIn);
-        win_midi_in_ = nullptr;
     }
-    if (win_midi_out_) {
-        auto hOut = static_cast<HMIDIOUT>(win_midi_out_);
+    if (midi_out) {
+        auto hOut = static_cast<HMIDIOUT>(midi_out);
         midiOutReset(hOut);
         midiOutClose(hOut);
-        win_midi_out_ = nullptr;
     }
-#endif
+#else
+    std::lock_guard<std::mutex> lock(mu_);
     os_active_ = false;
+#endif
 }
 
 std::vector<MidiDeviceInfo> MidiEngine::list_devices() const {
@@ -295,23 +307,23 @@ std::vector<MidiDeviceInfo> MidiEngine::list_devices() const {
 #elif defined(_WIN32)
     const UINT numIn = midiInGetNumDevs();
     for (UINT i = 0; i < numIn; ++i) {
-        MIDIINCAPSA caps{};
-        if (midiInGetDevCapsA(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+        MIDIINCAPSW caps{};
+        if (midiInGetDevCapsW(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
             out.push_back(MidiDeviceInfo{
                 static_cast<int32_t>(i), true, false,
                 win_midi_in_ != nullptr && config_.input_device_index == static_cast<int32_t>(i),
-                caps.szPname
+                utf8_from_wide(caps.szPname)
             });
         }
     }
     const UINT numOut = midiOutGetNumDevs();
     for (UINT i = 0; i < numOut; ++i) {
-        MIDIOUTCAPSA caps{};
-        if (midiOutGetDevCapsA(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+        MIDIOUTCAPSW caps{};
+        if (midiOutGetDevCapsW(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
             out.push_back(MidiDeviceInfo{
                 static_cast<int32_t>(i), false, false,
                 win_midi_out_ != nullptr && config_.output_device_index == static_cast<int32_t>(i),
-                caps.szPname
+                utf8_from_wide(caps.szPname)
             });
         }
     }
@@ -389,8 +401,48 @@ void MidiEngine::append_log_locked(bool outbound, uint8_t channel, MidiMessageKi
     while (log_.size() > 64) log_.pop_front();
 }
 
+size_t MidiEngine::process_incoming_buffer(const uint8_t* data, size_t length) {
+    if (!data) return 0;
+    size_t handled = 0;
+    // size_t, not the packet's UInt16 length type: `offset += 3` on a 65535-byte packet ending in
+    // a truncated channel message wrapped to 0 and spun the CoreMIDI thread forever.
+    size_t offset = 0;
+    while (offset < length) {
+        const uint8_t status = data[offset];
+        const uint8_t msg_type = status & 0xF0;
+        // Stray data bytes (SysEx payload / continuation packets), SysEx framing, system common
+        // and real-time bytes. CoreMIDI and winmm never deliver running status, so a data byte
+        // without a status byte is never the start of a channel message.
+        if (status < 0x80 || msg_type == 0xF0) {
+            ++offset;
+            continue;
+        }
+        const size_t data_bytes = (msg_type == 0xC0 || msg_type == 0xD0) ? 1 : 2;
+        if (length - offset <= data_bytes) break; // truncated message at the end of the packet
+        const uint8_t d1 = data[offset + 1];
+        const uint8_t d2 = data_bytes == 2 ? data[offset + 2] : 0;
+        // A status byte where a data byte belongs (interleaved real-time, corrupt stream): drop
+        // this message and resynchronise on that byte instead of swallowing it as data.
+        if (d1 & 0x80) {
+            offset += 1;
+            continue;
+        }
+        if (d2 & 0x80) {
+            offset += 2;
+            continue;
+        }
+        if (process_incoming_bytes(status, d1, d2)) ++handled;
+        offset += 1 + data_bytes;
+    }
+    return handled;
+}
+
 bool MidiEngine::process_incoming_bytes(uint8_t status, uint8_t data1, uint8_t data2) {
     const uint8_t msg_type = status & 0xF0;
+    // Reachable with arbitrary bytes from the C ABI and the winmm callback: data bytes are 7-bit.
+    // (Program Change has no second data byte, so whatever arrives there is ignored.)
+    if (msg_type == 0xC0) data2 = 0;
+    if ((data1 & 0x80) || (data2 & 0x80)) return false;
     const uint8_t channel = static_cast<uint8_t>((status & 0x0F) + 1); // 1..16
 
     MidiMessageKind kind = MidiMessageKind::NoteOn;
@@ -461,7 +513,12 @@ bool MidiEngine::process_incoming_bytes(uint8_t status, uint8_t data1, uint8_t d
     }
 
     if (should_dispatch) {
-        cb_copy(cmd);
+        // Runs on the CoreMIDI / winmm callback thread: an exception here would unwind through
+        // C frames and terminate the app.
+        try {
+            cb_copy(cmd);
+        } catch (...) {
+        }
     }
     return true;
 }

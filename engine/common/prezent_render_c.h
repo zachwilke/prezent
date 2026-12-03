@@ -110,6 +110,51 @@ PREZENT_ENGINE_API PrezentStatus prezent_render_get_playback_telemetry(
     const PrezentRenderer* renderer,
     PrezentPlaybackTelemetry* out_telemetry);
 
+/* Audience (projector) output health, for the operator UI. Poll it a few times per second (UI thread).
+ * When the output's display is unplugged the output stays open (is_open = 1, display_connected = 0) but is
+ * hidden - it is never moved onto the operator's display - and reappears by itself when the display returns. */
+typedef struct PrezentRenderOutputStatus {
+    uint8_t is_open;            /* an audience output window exists */
+    uint8_t display_connected;  /* the display it was opened on is currently attached */
+    uint8_t is_on_primary;      /* 1 = it covers the operator's own (only) display */
+    uint8_t reserved;
+    int32_t display_count;      /* displays currently attached */
+    uint32_t display_id;        /* platform display id the output targets (0 if none) */
+    char display_name[128];
+} PrezentRenderOutputStatus;
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_output_status(const PrezentRenderer* renderer, PrezentRenderOutputStatus* out_status);
+
+/* Displays an audience output can be opened on, in the order prezent_render_open_audience_output's
+ * display_index counts them (index 0 = the operator's primary display). Returns the number written. */
+typedef struct PrezentRenderDisplayInfo {
+    uint32_t display_id;   /* same id PrezentRenderOutputStatus.display_id reports */
+    int32_t width;         /* pixels */
+    int32_t height;
+    uint8_t is_primary;
+    uint8_t reserved[3];
+    char name[128];        /* friendly name, UTF-8 */
+} PrezentRenderDisplayInfo;
+PREZENT_ENGINE_API int32_t prezent_render_list_displays(const PrezentRenderer* renderer, PrezentRenderDisplayInfo* out_displays, int32_t max_displays);
+
+/* What this platform's renderer really implements, so a UI can disable controls instead of offering
+ * something that silently does nothing. */
+#define PREZENT_RENDER_CAP_AUDIO_PLAYBACK    0x1u
+#define PREZENT_RENDER_CAP_PROGRAM_RECORDING 0x2u
+#define PREZENT_RENDER_CAP_LIVE_CAMERA       0x4u
+#define PREZENT_RENDER_CAP_RTMP_STREAM       0x8u
+PREZENT_ENGINE_API uint32_t prezent_render_get_capabilities(const PrezentRenderer* renderer);
+
+/* Operator-facing problems the renderer hit on its own (video file unplayable, camera lost, recording
+ * stopped because the disk filled, ...). Returns a serial that increases with every new notice and
+ * copies the latest text; 0 means nothing has been reported. Poll it with the output status and show
+ * the text when the serial changes. */
+PREZENT_ENGINE_API uint32_t prezent_render_get_last_notice(const PrezentRenderer* renderer, char* out_message, size_t message_cap);
+
+/* The file the current (or most recent) program recording is really being written to - it can differ
+ * from the requested path because an existing file is never overwritten. Empty if none. */
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_recording_path(const PrezentRenderer* renderer, char* out_path, size_t path_cap);
+
 /* Returns true only when video, live camera, active slide crossfade, or recording requires continuous VSync redraws.
  * When false (static slide / idle booth), host apps can pause continuous display-link ticks for ~0% idle GPU & cool silent fans. */
 PREZENT_ENGINE_API bool prezent_render_needs_continuous_present(

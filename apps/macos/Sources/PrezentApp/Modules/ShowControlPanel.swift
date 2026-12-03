@@ -151,9 +151,10 @@ public struct ShowControlPanel: View {
                     HStack(spacing: 8) {
                         BoothIconButton(
                             systemImage: track.isPlaying ? "stop.fill" : "play.fill",
-                            tooltip: track.isPlaying ? "Stop Track" : "Play Track",
+                            tooltip: track.isPlaying ? "Stop Track" : (store.canPlayAudio ? "Play Track" : store.unavailableReason("Audio playback")),
                             tint: track.isPlaying ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.Semantic.tallyPreview.swiftUIColor,
-                            isProminent: true
+                            isProminent: true,
+                            disabled: !track.isPlaying && !store.canPlayAudio
                         ) {
                             if track.isPlaying { store.stopAudio() } else { store.playAudioTrack(track.id) }
                         }
@@ -191,13 +192,16 @@ public struct ShowControlPanel: View {
                     systemImage: store.stageServerRunning ? "stop.fill" : "play.fill",
                     tooltip: store.stageServerRunning ? "Stop Stage Server" : "Start LAN Stage Server",
                     tint: store.stageServerRunning ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                    isProminent: true
+                    isProminent: true,
+                    disabled: store.stageServerBusy
                 ) { store.toggleStageServer() }
 
                 BoothIconButton(systemImage: "network", tooltip: "Network & Remote Settings") {
                     store.openSettings(tab: .network)
                 }
             }
+
+            RemoteAccessLinksView(store: store, compact: true)
 
             HStack(spacing: 6) {
                 TextField("Stage message to band / speaker…", text: $stageMessageInput)

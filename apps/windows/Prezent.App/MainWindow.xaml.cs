@@ -1,4 +1,5 @@
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -6,13 +7,16 @@ using Microsoft.UI.Xaml.Media;
 using Prezent.App.Shells;
 using Prezent.CoreInterop;
 using Prezent.Windows.Brand;
+using System.ComponentModel;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text.Json;
 
 namespace Prezent.App;
 
 public sealed partial class MainWindow : Window
 {
-    private sealed record AppearancePrefs(string Mode, double DimLevel, bool WarmFilter, bool? PreventSleepWhileOpen = null);
+    private sealed record AppearancePrefs(string Mode, double DimLevel, bool WarmFilter, bool? PreventSleepWhileOpen = null, AudienceDisplayChoice? AudienceDisplay = null);
 
     private readonly EngineViewModel _vm;
     private ProStudioShell? _studioShell;
@@ -20,46 +24,261 @@ public sealed partial class MainWindow : Window
     private readonly string _onboardingMarkerPath;
     private readonly string _appearancePrefsPath;
     private bool _syncingAppearanceControls;
-    private bool _stageServerRunning;
+    private ushort _stageServerPort;   // 0 = the LAN stage / remote server is not running
+    private bool _dialogOpen;
+    private bool _longTaskRunning;
+    private bool _allowClose;
+    private bool _closed;   // set first thing in Closed: nothing queued or timed may touch the view model after it
+    private readonly List<string> _noticeLines = new();   // what NoticeBar shows, newest first
+    private readonly DispatcherQueueTimer _watchTimer;
+    private readonly DispatcherQueueTimer _frameTimer;
+    private bool _frameArmed;   // a frame tick is pending; tracked here rather than read back from the one-shot timer
     private bool _showHouseOfWorship = true;
     private bool _advanceScheduleAfterGoLive;
     private string _ccliLicenseNumber = "";
     private string _rtmpUrl = "rtmp://a.rtmp.youtube.com/live2";
+    private AudienceDisplayChoice? _audienceDisplay;   // null = Automatic (the first external display)
+    private Action? _refreshDisplayPicker;             // set while Settings is showing the display picker
+    private int _watchTicks;
 
-    public MainWindow()
+    // The library is opened by App (which also handles a library that will not open); `vm` is ready to use.
+    public MainWindow(EngineViewModel vm, string appDataDir)
     {
+        _vm = vm;
+        _onboardingMarkerPath = Path.Combine(appDataDir, "onboarding.done");
+        _appearancePrefsPath = Path.Combine(appDataDir, "appearance.json");
+
+        // Controls with values set in XAML can raise their change events while the page is still being
+        // built; the appearance handlers must ignore those.
+        _syncingAppearanceControls = true;
         InitializeComponent();
+        _syncingAppearanceControls = false;
 
-        var appData = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Prezent");
-        Directory.CreateDirectory(appData);
-        var dbPath = Path.Combine(appData, "prezent.sqlite3");
-        _onboardingMarkerPath = Path.Combine(appData, "onboarding.done");
-        _appearancePrefsPath = Path.Combine(appData, "appearance.json");
-
-        // Sub-1s cold launch: load only Schedule + Active Shell synchronously, defer D3D11 & Library/Bibles until first frame!
-        _vm = new EngineViewModel(dbPath, enableGpuRenderer: false, deferSecondaryRefresh: true);
+        // VirtualKey has no name for the comma key (VK_OEM_COMMA = 0xBC), so Ctrl+, cannot be declared in XAML.
+        SettingsMenuItem.KeyboardAccelerators.Add(new Microsoft.UI.Xaml.Input.KeyboardAccelerator
+        {
+            Modifiers = global::Windows.System.VirtualKeyModifiers.Control,
+            Key = (global::Windows.System.VirtualKey)0xBC
+        });
 
         LoadAppearancePreferences();
         ApplyWorkspaceMode(_vm.WorkspaceMode);
         ApplyAppearanceVisuals();
         UpdateGpuBadge();
-        Closed += (_, _) => _vm.Dispose();
 
-        RootGrid.Loaded += async (_, _) =>
+        _vm.PropertyChanged += OnViewModelPropertyChanged;
+        _vm.RefreshStatus();
+        ShowStatusWarning();
+
+        // Render loop, mirroring the macOS app. Both timers tick on this (UI) thread, which owns the renderer.
+        //  - watch timer, ~30 Hz, always on: presents when the core's state changed by itself (MIDI, web
+        //    remote, macros, timers, an alert expiring) and keeps the bound state current.
+        //  - frame timer, display rate, on only while something animates (video, camera, a crossfade, a
+        //    still image loading, the GPU recovering). A static slide costs no GPU time.
+        // Both are one-shot and re-armed at the end of their tick: a present that takes long (a display
+        // that is slow to take a frame) delays the next tick, but ticks can never queue up behind it or
+        // nest, and input is handled between them.
+        _watchTimer = DispatcherQueue.CreateTimer();
+        _watchTimer.IsRepeating = false;
+        _watchTimer.Interval = TimeSpan.FromMilliseconds(33);
+        _watchTimer.Tick += (_, _) => OnWatchTick();
+        _frameTimer = DispatcherQueue.CreateTimer();
+        _frameTimer.IsRepeating = false;
+        _frameTimer.Tick += (_, _) => OnFrameTick();
+
+        AppWindow.Closing += (_, args) =>
+        {
+            if (_allowClose || _closed) return;
+            if (_vm.IsAudienceOutputOpen || _vm.IsBusy || _longTaskRunning)
+            {
+                args.Cancel = true;
+                RunGuarded("confirm close", ConfirmQuitWhileLiveAsync);
+            }
+        };
+
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            _watchTimer.Stop();
+            _frameTimer.Stop();
+            _vm.PropertyChanged -= OnViewModelPropertyChanged;
+            _vm.Dispose();
+        };
+
+        RootGrid.Loaded += (_, _) =>
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                _vm.InitializeGpuRenderer();
-                _vm.CompleteDeferredRefresh();
-                UpdateGpuBadge();
+                if (_closed) return;   // closed before the queue got here: the view model is disposed
+                try
+                {
+                    _vm.InitializeGpuRenderer();
+                    _vm.CompleteDeferredRefresh();
+                    UpdateGpuBadge();
+                }
+                catch (Exception ex)
+                {
+                    CrashLog.Write("deferred startup", ex);
+                }
+                _watchTimer.Start();
             });
             if (!File.Exists(_onboardingMarkerPath))
             {
-                await ShowOnboardingDialogAsync();
+                RunGuarded("onboarding", ShowOnboardingDialogAsync);
             }
         };
+    }
+
+    // Where every `async void` handler's work ends up: an exception that escapes one would otherwise
+    // reach, at best, the app-wide handler.
+    private static async void RunGuarded(string what, Func<Task> work)
+    {
+        try
+        {
+            await work();
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write(what, ex);
+        }
+    }
+
+    private void OnWatchTick()
+    {
+        if (_closed) return;
+        try
+        {
+            _vm.WatchCoreState();
+            // The display picker in Settings follows displays being plugged in and out, at the status poll's rate.
+            if (++_watchTicks % 10 == 0) _refreshDisplayPicker?.Invoke();
+            if (!_frameArmed && _vm.NeedsContinuousGpuPresent)
+            {
+                _frameArmed = true;
+                _frameTimer.Interval = TimeSpan.FromMilliseconds(1);
+                _frameTimer.Start();
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("watch timer", ex);   // one bad tick must not stop the loop
+        }
+        if (!_closed) _watchTimer.Start();
+    }
+
+    private void OnFrameTick()
+    {
+        _frameArmed = false;
+        if (_closed) return;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var animating = false;
+        var hz = 60.0;
+        try
+        {
+            animating = _vm.NeedsContinuousGpuPresent;
+            if (animating)
+            {
+                _vm.PresentGpuFrame();
+                hz = Math.Clamp(_vm.GetPlaybackTelemetry().TargetRefreshHz, 24.0, 240.0);
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("frame timer", ex);
+        }
+        // Not re-armed when nothing animates: the watch tick starts the loop again when something does.
+        if (!animating || _closed) return;
+        // The time the frame took comes off the wait, so a fast present keeps the display's rate; never
+        // zero, so the rest of the UI always gets a turn.
+        var left = 1.0 / hz - System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+        _frameTimer.Interval = TimeSpan.FromSeconds(Math.Max(left, 0.001));
+        _frameArmed = true;
+        _frameTimer.Start();
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(EngineViewModel.StatusWarning):
+                ShowStatusWarning();
+                break;
+            case nameof(EngineViewModel.Notice):
+                ShowNotice(_vm.Notice);
+                break;
+            case nameof(EngineViewModel.IsAudienceOutputOpen):
+                AudienceOutputLabel.Text = _vm.IsAudienceOutputOpen ? "Stop" : "Output";
+                break;
+            case nameof(EngineViewModel.IsBusy):
+                BusyBar.Visibility = _vm.IsBusy ? Visibility.Visible : Visibility.Collapsed;
+                break;
+        }
+    }
+
+    // Stays up for as long as the problem lasts (library not saving, projector unplugged, GPU reset).
+    private void ShowStatusWarning()
+    {
+        StatusWarningBar.Message = _vm.StatusWarning;
+        StatusWarningBar.IsOpen = _vm.StatusWarning.Length != 0;
+    }
+
+    // One-off messages the operator can dismiss. While the bar is still open a new message goes on top
+    // of the ones not dismissed yet (the last few, each shown once), so a second problem cannot hide
+    // the first before it was read.
+    private void ShowNotice(string message)
+    {
+        if (string.IsNullOrEmpty(message)) return;
+        if (!NoticeBar.IsOpen) _noticeLines.Clear();
+        _noticeLines.Remove(message);
+        _noticeLines.Insert(0, message);
+        if (_noticeLines.Count > 4) _noticeLines.RemoveAt(_noticeLines.Count - 1);
+        NoticeBar.Message = string.Join("\n", _noticeLines);
+        NoticeBar.IsOpen = true;
+    }
+
+    // Every dialog goes through here. A window can show one ContentDialog at a time and a second
+    // ShowAsync throws, which a menu shortcut pressed while Settings is open would otherwise trigger.
+    // Returns null when the dialog was not shown.
+    private async Task<ContentDialogResult?> ShowDialogAsync(ContentDialog dialog)
+    {
+        if (_dialogOpen || Content?.XamlRoot is null) return null;
+        _dialogOpen = true;
+        try
+        {
+            dialog.XamlRoot = Content.XamlRoot;
+            return await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("dialog", ex);
+            return null;
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+    }
+
+    // First IPv4 address of an adapter that has a gateway (i.e. the LAN, not a virtual switch).
+    private static string LocalNetworkAddress()
+    {
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                var props = nic.GetIPProperties();
+                if (props.GatewayAddresses.Count == 0) continue;
+                foreach (var addr in props.UnicastAddresses)
+                {
+                    if (addr.Address.AddressFamily == AddressFamily.InterNetwork) return addr.Address.ToString();
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to the machine name.
+        }
+        return Environment.MachineName;
     }
 
     private void ApplyWorkspaceMode(PrezentWorkspaceMode mode)
@@ -93,6 +312,7 @@ public sealed partial class MainWindow : Window
             if (!File.Exists(_appearancePrefsPath)) return;
             var prefs = JsonSerializer.Deserialize<AppearancePrefs>(File.ReadAllText(_appearancePrefsPath));
             if (prefs is null) return;
+            _audienceDisplay = prefs.AudienceDisplay is { Name.Length: > 0 } chosen ? chosen : null;
             _vm.LowLightDimLevel = prefs.DimLevel;
             _vm.LowLightWarmFilter = prefs.WarmFilter;
             if (prefs.PreventSleepWhileOpen.HasValue)
@@ -120,7 +340,7 @@ public sealed partial class MainWindow : Window
                 PrezentAppearanceMode.LowLight => "low_light",
                 _ => "dark"
             };
-            var json = JsonSerializer.Serialize(new AppearancePrefs(modeStr, _vm.LowLightDimLevel, _vm.LowLightWarmFilter, _vm.PreventSleepWhileOpen));
+            var json = JsonSerializer.Serialize(new AppearancePrefs(modeStr, _vm.LowLightDimLevel, _vm.LowLightWarmFilter, _vm.PreventSleepWhileOpen, _audienceDisplay));
             File.WriteAllText(_appearancePrefsPath, json);
         }
         catch { }
@@ -234,7 +454,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnOpenOnboarding(object sender, RoutedEventArgs e) => await ShowOnboardingDialogAsync();
+    private void OnOpenOnboarding(object sender, RoutedEventArgs e) => RunGuarded("onboarding", ShowOnboardingDialogAsync);
 
     private async Task ShowOnboardingDialogAsync()
     {
@@ -260,20 +480,21 @@ public sealed partial class MainWindow : Window
 
         var dlg = new ContentDialog
         {
-            XamlRoot = Content.XamlRoot,
             Title = "Welcome to Prezent",
             Content = onboardingPanel,
             PrimaryButtonText = "Get Started",
             DefaultButton = ContentDialogButton.Primary
         };
-        await dlg.ShowAsync();
+        if (await ShowDialogAsync(dlg) is null) return;
         ApplyWorkspaceMode(modeBox.SelectedIndex == 1 ? PrezentWorkspaceMode.Classic : PrezentWorkspaceMode.Studio);
         _vm.SetPreventSleepWhileOpen(keepAwakeToggle.IsOn);
         SaveAppearancePreferences();
         try { File.WriteAllText(_onboardingMarkerPath, DateTime.UtcNow.ToString("O")); } catch { }
     }
 
-    private async void OnOpenAlerts(object sender, RoutedEventArgs e)
+    private void OnOpenAlerts(object sender, RoutedEventArgs e) => RunGuarded("alerts", ShowAlertsDialogAsync);
+
+    private async Task ShowAlertsDialogAsync()
     {
         var pivot = new Pivot { Width = 520, Height = 250 };
 
@@ -303,13 +524,12 @@ public sealed partial class MainWindow : Window
 
         var dlg = new ContentDialog
         {
-            XamlRoot = Content.XamlRoot,
             Title = "Alerts (Nursery · Message · Foldback)",
             Content = pivot,
             SecondaryButtonText = "Clear Live Alert",
             CloseButtonText = "Close"
         };
-        if (await dlg.ShowAsync() == ContentDialogResult.Secondary)
+        if (await ShowDialogAsync(dlg) == ContentDialogResult.Secondary)
         {
             _vm.ClearLayers(PrezentLayerFlags.Messages);
         }
@@ -333,32 +553,91 @@ public sealed partial class MainWindow : Window
 
     private void OnToggleStageServer(object sender, RoutedEventArgs e)
     {
-        if (_stageServerRunning)
+        if (_stageServerPort != 0)
         {
             _vm.StopStageServer();
-            _stageServerRunning = false;
+            _stageServerPort = 0;
         }
         else
         {
-            _vm.StartStageServer(50050);
-            _stageServerRunning = true;
+            _stageServerPort = _vm.StartStageServer(50050);
+            if (_stageServerPort == 0)
+            {
+                ShowNotice("The LAN stage & remote server could not start. Another program may be using port 50050.");
+            }
         }
     }
 
-    private void OnExportBundle(object sender, RoutedEventArgs e)
+    // A bundle with media can be gigabytes: the archive is written on a background thread.
+    private async void OnExportBundle(object sender, RoutedEventArgs e)
     {
-        var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "SundayService.pztpkg");
-        _vm.ExportPztpkg(dest, includeMedia: true);
+        if (_longTaskRunning || _vm.IsBusy) return;
+        _longTaskRunning = true;
+        try
+        {
+            var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "SundayService.pztpkg");
+            var res = await _vm.ExportPztpkgAsync(dest, includeMedia: true);
+            ShowNotice(res.Ok != 0
+                ? $"Service bundle exported to {dest}"
+                : $"The service bundle could not be exported: {res.GetMessage()}");
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("export bundle", ex);
+            ShowNotice($"The service bundle could not be exported: {ex.Message}");
+        }
+        finally
+        {
+            _longTaskRunning = false;
+        }
     }
 
-    private void OnExportCcli(object sender, RoutedEventArgs e)
+    private async Task ConfirmQuitWhileLiveAsync()
     {
-        var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Prezent_CCLI_Report.csv");
-        _vm.ExportCcliReport(dest, "csv");
+        var reasons = new List<string>();
+        if (_vm.IsAudienceOutputOpen) reasons.Add("the audience output is live");
+        if (_vm.IsBusy || _longTaskRunning) reasons.Add("an import or export is still running");
+        var summary = reasons.Count > 0 ? string.Join(" and ", reasons) : "a live output is active";
+        var dlg = new ContentDialog
+        {
+            Title = "Quit Prezent while live?",
+            Content = $"Quitting now will interrupt your show because {summary}. Are you sure you want to close Prezent?",
+            PrimaryButtonText = "Quit Anyway",
+            CloseButtonText = "Keep Running",
+            DefaultButton = ContentDialogButton.Close
+        };
+        if (await ShowDialogAsync(dlg) == ContentDialogResult.Primary)
+        {
+            _allowClose = true;
+            Close();
+        }
     }
 
-    private async void OnOpenSettings(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(0);
-    private async void OnOpenSettingsScreens(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(1);
+    private async void OnExportCcli(object sender, RoutedEventArgs e)
+    {
+        if (_longTaskRunning || _vm.IsBusy) return;
+        _longTaskRunning = true;
+        try
+        {
+            var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Prezent_CCLI_Report.csv");
+            var ok = await _vm.ExportCcliReportAsync(dest, "csv");
+            ShowNotice(ok
+                ? $"CCLI usage report exported to {dest}"
+                : $"Could not export CCLI usage report to {dest}.");
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("export ccli", ex);
+            ShowNotice($"Could not export CCLI usage report: {ex.Message}");
+        }
+        finally
+        {
+            _longTaskRunning = false;
+        }
+    }
+
+    private void OnOpenSettings(object sender, RoutedEventArgs e) => RunGuarded("settings", () => ShowSettingsDialogAsync(0));
+    private void OnOpenSettingsScreens(object sender, RoutedEventArgs e) => RunGuarded("settings", () => ShowSettingsDialogAsync(1));
 
     private async Task ShowSettingsDialogAsync(int initialPivotIndex)
     {
@@ -459,17 +738,32 @@ public sealed partial class MainWindow : Window
         generalPanel.Children.Add(howToggle);
         generalPanel.Children.Add(localeBox);
         generalPanel.Children.Add(ccliBox);
+        // Loaded plugins. One that failed is disabled by the core but stays listed, with the reason.
+        var plugins = _vm.ListPlugins();
+        if (plugins.Count != 0)
+        {
+            generalPanel.Children.Add(new TextBlock { Text = "Plugins", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+            foreach (var plugin in plugins)
+            {
+                generalPanel.Children.Add(new TextBlock
+                {
+                    Text = $"{plugin.Name} {plugin.Version} — {plugin.StatusText}",
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 12
+                });
+            }
+        }
         pivot.Items.Add(new PivotItem { Header = "General", Content = new ScrollViewer { Content = generalPanel } });
 
         // 2. Screens & Edge Blend
         var warp = _vm.GetScreenWarp("screen_main");
-        var leftBlend = new Slider { Header = "Left Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.EdgeBlendLeft * 100 };
-        var rightBlend = new Slider { Header = "Right Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.EdgeBlendRight * 100 };
+        var leftBlend = new Slider { Header = "Left Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.BlendLeft * 100 };
+        var rightBlend = new Slider { Header = "Right Edge Blend (%)", Minimum = 0, Maximum = 35, Value = warp.BlendRight * 100 };
         void ApplyBlend()
         {
             var cfg = _vm.GetScreenWarp("screen_main");
-            cfg.EdgeBlendLeft = (float)(leftBlend.Value / 100.0);
-            cfg.EdgeBlendRight = (float)(rightBlend.Value / 100.0);
+            cfg.BlendLeft = (float)(leftBlend.Value / 100.0);
+            cfg.BlendRight = (float)(rightBlend.Value / 100.0);
             _vm.SetScreenWarp(cfg);
         }
         leftBlend.ValueChanged += (_, _) => ApplyBlend();
@@ -477,23 +771,52 @@ public sealed partial class MainWindow : Window
 
         var videoInToggle = new ToggleSwitch { Header = "Enable Live Camera / Video Input (Layer 2)", IsOn = _vm.GetBroadcastStatus().LiveVideoInputEnabled != 0 };
         videoInToggle.Toggled += (_, _) => _vm.SetLiveVideoInputEnabled(videoInToggle.IsOn);
+        // Off stays possible (a request from the web remote may have turned it on); on is not offered.
+        if (!_vm.IsLiveCameraSupported && !videoInToggle.IsOn) videoInToggle.IsEnabled = false;
 
+        var (displayPicker, refreshDisplayPicker) = BuildAudienceDisplayPicker();
         var screensPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        screensPanel.Children.Add(displayPicker);
         screensPanel.Children.Add(leftBlend);
         screensPanel.Children.Add(rightBlend);
         screensPanel.Children.Add(videoInToggle);
-        pivot.Items.Add(new PivotItem { Header = "Screens & Inputs", Content = screensPanel });
+        if (!_vm.IsLiveCameraSupported)
+        {
+            screensPanel.Children.Add(new TextBlock { Text = EngineViewModel.CameraUnsupportedNotice, TextWrapping = TextWrapping.Wrap, FontSize = 12 });
+        }
+        pivot.Items.Add(new PivotItem { Header = "Screens & Inputs", Content = new ScrollViewer { Content = screensPanel } });
 
         // 3. Audio & Network
-        var stageBtn = new Button { Content = _stageServerRunning ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)" };
+        var stageBtn = new Button { Content = _stageServerPort != 0 ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)" };
+        // The web remote only answers requests that carry the access token, so the link is shown whole.
+        var remoteLinkBox = new TextBox { Header = "Web remote link (open on a phone or tablet on this network)", IsReadOnly = true, Width = 560 };
+        var newLinkBtn = new Button { Content = "Replace the remote link (devices using the old one are locked out)" };
+        void ShowRemoteLink() => remoteLinkBox.Text = _stageServerPort != 0
+            ? _vm.BuildRemoteUrl(LocalNetworkAddress(), _stageServerPort)
+            : "Start the server to get the link";
+        ShowRemoteLink();
         stageBtn.Click += (_, _) =>
         {
             OnToggleStageServer(this, new RoutedEventArgs());
-            stageBtn.Content = _stageServerRunning ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)";
+            stageBtn.Content = _stageServerPort != 0 ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)";
+            ShowRemoteLink();
+        };
+        newLinkBtn.Click += (_, _) =>
+        {
+            _vm.RegenerateRemoteAccessToken();
+            ShowRemoteLink();
         };
         var netPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
-        netPanel.Children.Add(new TextBlock { Text = "Internal Audio Engine: 16-Channel Multi-Bus Routing (FOH / Stream / Stage)", FontSize = 12 });
+        netPanel.Children.Add(new TextBlock
+        {
+            Text = _vm.IsAudioPlaybackSupported
+                ? "Internal Audio Engine: 16-Channel Multi-Bus Routing (FOH / Stream / Stage)"
+                : EngineViewModel.AudioUnsupportedNotice,
+            FontSize = 12
+        });
         netPanel.Children.Add(stageBtn);
+        netPanel.Children.Add(remoteLinkBox);
+        netPanel.Children.Add(newLinkBtn);
         netPanel.Children.Add(new TextBlock { Text = "Endpoints: /stage (Confidence) • /remote (Web Control) • /v1/* (Companion / Stream Deck)", FontSize = 11 });
         pivot.Items.Add(new PivotItem { Header = "Audio & Network", Content = netPanel });
 
@@ -527,47 +850,33 @@ public sealed partial class MainWindow : Window
         midiTestBtn.Click += (_, _) => _vm.SendMidiMessage(0, 1, 60, 127);
 
         var dlCfg = _vm.GetDeckLinkConfig();
+        var bmNotice = new TextBlock
+        {
+            Text = "Blackmagic DeckLink hardware SDI output and ATEM switcher session handshake are not yet implemented. Use MIDI or NDI for live broadcast integration.",
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap
+        };
         var dlToggle = new ToggleSwitch
         {
-            Header = $"Blackmagic DeckLink / UltraStudio SDI Output ({(dlCfg.RuntimeAvailable != 0 ? "Driver Detected" : "Install Desktop Video")})",
-            IsOn = dlCfg.Enabled != 0
+            Header = $"Blackmagic DeckLink / UltraStudio SDI Output ({(dlCfg.RuntimeAvailable != 0 ? "Driver Detected — Output Not Yet Implemented" : "Not Yet Implemented")})",
+            IsOn = false,
+            IsEnabled = false
         };
-        var dlModeBox = new ComboBox { Header = "SDI Video Mode", Width = 220 };
+        var dlModeBox = new ComboBox { Header = "SDI Video Mode", Width = 220, IsEnabled = false };
         string[] sdiModes = { "1080p23.98", "1080p29.97", "1080p30", "1080p59.94", "1080p60", "1080i59.94", "2160p30", "2160p59.94", "2160p60" };
         foreach (var sm in sdiModes) dlModeBox.Items.Add(sm);
         dlModeBox.SelectedIndex = Math.Max(0, Array.IndexOf(sdiModes, dlCfg.GetVideoMode()));
 
-        var dlKeyBox = new ComboBox { Header = "Alpha Keying Mode", Width = 340 };
+        var dlKeyBox = new ComboBox { Header = "Alpha Keying Mode", Width = 340, IsEnabled = false };
         dlKeyBox.Items.Add("Standard Single-Link SDI Program");
         dlKeyBox.Items.Add("External Key + Fill (Dual-Link SDI for ATEM)");
         dlKeyBox.Items.Add("Internal Hardware Keyer (DSK over SDI In)");
         dlKeyBox.SelectedIndex = Math.Clamp((int)dlCfg.KeyingMode, 0, 2);
 
-        void ApplyDeckLink()
-        {
-            var c = _vm.GetDeckLinkConfig();
-            c.Enabled = (byte)(dlToggle.IsOn ? 1 : 0);
-            if (dlModeBox.SelectedIndex >= 0) c.SetVideoMode(sdiModes[dlModeBox.SelectedIndex]);
-            c.KeyingMode = (byte)Math.Clamp(dlKeyBox.SelectedIndex, 0, 2);
-            _vm.SetDeckLinkConfig(c);
-        }
-        dlToggle.Toggled += (_, _) => ApplyDeckLink();
-        dlModeBox.SelectionChanged += (_, _) => ApplyDeckLink();
-        dlKeyBox.SelectionChanged += (_, _) => ApplyDeckLink();
-
         var atemCfg = _vm.GetAtemConfig();
-        var atemIpBox = new TextBox { Header = "Blackmagic ATEM Switcher IP (UDP 9910)", Text = atemCfg.GetIpAddress(), Width = 220 };
-        atemIpBox.TextChanged += (_, _) =>
-        {
-            var c = _vm.GetAtemConfig();
-            c.Enabled = 1;
-            c.SetIpAddress(atemIpBox.Text);
-            _vm.SetAtemConfig(c);
-        };
-        var atemCutBtn = new Button { Content = "ATEM Cut" };
-        atemCutBtn.Click += (_, _) => _vm.SendAtemCommand("cut", 0);
-        var atemDskBtn = new Button { Content = "Toggle ATEM DSK 1" };
-        atemDskBtn.Click += (_, _) => _vm.SendAtemCommand("dsk1", _vm.GetAtemConfig().Dsk1OnAir == 0 ? 1 : 0);
+        var atemIpBox = new TextBox { Header = "Blackmagic ATEM Switcher IP (Not Yet Implemented)", Text = atemCfg.GetIpAddress(), Width = 260, IsEnabled = false };
+        var atemCutBtn = new Button { Content = "ATEM Cut", IsEnabled = false };
+        var atemDskBtn = new Button { Content = "Toggle ATEM DSK 1", IsEnabled = false };
         var atemBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         atemBtns.Children.Add(atemCutBtn);
         atemBtns.Children.Add(atemDskBtn);
@@ -577,6 +886,7 @@ public sealed partial class MainWindow : Window
         devicesPanel.Children.Add(midiChanBox);
         devicesPanel.Children.Add(midiOffsetBox);
         devicesPanel.Children.Add(midiTestBtn);
+        devicesPanel.Children.Add(bmNotice);
         devicesPanel.Children.Add(dlToggle);
         devicesPanel.Children.Add(dlModeBox);
         devicesPanel.Children.Add(dlKeyBox);
@@ -634,20 +944,158 @@ public sealed partial class MainWindow : Window
         advPanel.Children.Add(hdr10Toggle);
         advPanel.Children.Add(vsyncToggle);
         advPanel.Children.Add(new TextBlock { Text = $"Live Pipeline: {vtel.GetPixelFormat()} • {vtel.GetPacerMode()} • Dropped: {vtel.DroppedFrames}", FontSize = 11 });
-        advPanel.Children.Add(new TextBlock { Text = "Prezent v1.4 • Core ABI v10 • Direct3D 11.1 + CoreMIDI/WinMM + Blackmagic DeckLink/ATEM", FontSize = 11 });
+        advPanel.Children.Add(new TextBlock { Text = $"Prezent v1.4 • Core ABI v{EngineViewModel.ExpectedAbiVersion} • Direct3D 11.1 + CoreMIDI/WinMM + Blackmagic DeckLink/ATEM", FontSize = 11 });
         pivot.Items.Add(new PivotItem { Header = "GPU & Video", Content = new ScrollViewer { Content = advPanel } });
 
         var dlg = new ContentDialog
         {
-            XamlRoot = Content.XamlRoot,
             Title = "Prezent Settings",
             Content = pivot,
             CloseButtonText = "Done"
         };
-        await dlg.ShowAsync();
+        // Another dialog is up, so this one will not be shown: the hook belongs to the Settings already open.
+        if (_dialogOpen) return;
+        _refreshDisplayPicker = refreshDisplayPicker;
+        try
+        {
+            await ShowDialogAsync(dlg);
+        }
+        finally
+        {
+            _refreshDisplayPicker = null;
+        }
     }
 
-    private async void OnOpenCaptureSettings(object sender, RoutedEventArgs e)
+    // MARK: - Audience output display
+    // The engine's index for the chosen display right now, or -1 (Automatic) when none was chosen or it
+    // is not attached. The fallback is said out loud: the output goes where the operator did not choose.
+    private int ResolveAudienceDisplayIndex(IReadOnlyList<DisplayDto> displays)
+    {
+        if (_audienceDisplay is null) return -1;
+        var match = _audienceDisplay.FindIn(displays);
+        if (match is not null) return match.Index;
+        ShowNotice($"The display chosen for the audience output ({_audienceDisplay.Name}) is not connected. The first external display is used instead.");
+        return -1;
+    }
+
+    // After the choice changed: an open output moves to the chosen display. It is left alone when it is
+    // already there, because re-opening recreates the window and the audience would see a flash.
+    private void MoveOpenAudienceOutput()
+    {
+        _vm.RefreshStatus();
+        if (!_vm.IsAudienceOutputOpen) return;
+        var displays = _vm.ListDisplays();
+        var target = _audienceDisplay?.FindIn(displays) ?? displays.FirstOrDefault(d => !d.IsPrimary);   // nothing chosen: what Automatic picks
+        if (target is not null && target.DisplayId == _vm.AudienceOutputDisplayId) return;
+        _vm.OpenAudienceOutput(ResolveAudienceDisplayIndex(displays));
+    }
+
+    // The display picker for Settings: Automatic, every attached display, and the remembered display
+    // when it is not attached. Refresh re-reads the displays; it is called on the status poll.
+    private (StackPanel Panel, Action Refresh) BuildAudienceDisplayPicker()
+    {
+        var combo = new ComboBox { Header = "Audience Output Display", Width = 460 };
+        var confirmPanel = new StackPanel { Spacing = 6, Visibility = Visibility.Collapsed };
+        var confirmBtn = new Button { Content = "Use this display anyway" };
+        var cancelBtn = new Button { Content = "Cancel" };
+        var confirmBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        confirmBtns.Children.Add(confirmBtn);
+        confirmBtns.Children.Add(cancelBtn);
+        confirmPanel.Children.Add(new TextBlock
+        {
+            Text = "That is the display you are working on: the audience output will cover this window. Ctrl+1 closes the output again.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12
+        });
+        confirmPanel.Children.Add(confirmBtns);
+
+        var choices = new List<AudienceDisplayChoice?>();   // what each item stands for; null = Automatic
+        IReadOnlyList<DisplayDto>? shownDisplays = null;
+        AudienceDisplayChoice? shownChoice = null;
+        var shownSelection = -1;                            // the item that stands for the choice in force
+        AudienceDisplayChoice? pendingPrimary = null;       // picked, waiting for the confirmation
+
+        void Refresh()
+        {
+            // Never rebuilt under the operator's hand: not while the list is open or a confirmation is pending.
+            if (combo.IsDropDownOpen || pendingPrimary is not null) return;
+            var displays = _vm.ListDisplays();
+            if (shownDisplays is not null && shownDisplays.SequenceEqual(displays) && shownChoice == _audienceDisplay) return;
+            shownDisplays = displays;
+            shownChoice = _audienceDisplay;
+            choices.Clear();
+            combo.Items.Clear();
+            combo.Items.Add("Automatic (first external display)");
+            choices.Add(null);
+            foreach (var d in displays)
+            {
+                combo.Items.Add(d.Label);
+                choices.Add(new AudienceDisplayChoice(d.Name, d.Width, d.Height, d.IsPrimary));
+            }
+            var match = _audienceDisplay?.FindIn(displays);
+            shownSelection = match is not null ? match.Index + 1 : 0;
+            if (_audienceDisplay is not null && match is null)
+            {
+                // Still listed, so the picker shows what is remembered rather than what is used meanwhile.
+                combo.Items.Add($"{_audienceDisplay.Name} — {_audienceDisplay.Width}x{_audienceDisplay.Height} (not connected: Automatic is used)");
+                choices.Add(_audienceDisplay);
+                shownSelection = choices.Count - 1;
+            }
+            combo.SelectedIndex = shownSelection;   // set last: the handler below ignores this item
+        }
+
+        // The list itself is not rebuilt here (this runs inside the combo's own selection handling):
+        // the next Refresh does it, because the choice it was built for has changed.
+        void Apply(AudienceDisplayChoice? choice)
+        {
+            _audienceDisplay = choice;
+            shownSelection = combo.SelectedIndex;
+            SaveAppearancePreferences();
+            MoveOpenAudienceOutput();
+        }
+
+        combo.SelectionChanged += (_, _) =>
+        {
+            var selected = combo.SelectedIndex;
+            if (selected < 0 || selected >= choices.Count) return;
+            pendingPrimary = null;
+            confirmPanel.Visibility = Visibility.Collapsed;
+            if (selected == shownSelection) return;   // set by Refresh, or the operator went back to the choice in force
+            var choice = choices[selected];
+            if (choice is { IsPrimary: true })
+            {
+                // Not applied until confirmed: it would put the output over the operator's own screen.
+                pendingPrimary = choice;
+                confirmPanel.Visibility = Visibility.Visible;
+                return;
+            }
+            Apply(choice);
+        };
+        confirmBtn.Click += (_, _) =>
+        {
+            var choice = pendingPrimary;
+            if (choice is null) return;
+            pendingPrimary = null;
+            confirmPanel.Visibility = Visibility.Collapsed;
+            Apply(choice);
+        };
+        cancelBtn.Click += (_, _) =>
+        {
+            pendingPrimary = null;
+            confirmPanel.Visibility = Visibility.Collapsed;
+            combo.SelectedIndex = shownSelection;
+        };
+
+        Refresh();
+        var panel = new StackPanel { Spacing = 6 };
+        panel.Children.Add(combo);
+        panel.Children.Add(confirmPanel);
+        return (panel, Refresh);
+    }
+
+    private void OnOpenCaptureSettings(object sender, RoutedEventArgs e) => RunGuarded("capture settings", ShowCaptureSettingsDialogAsync);
+
+    private async Task ShowCaptureSettingsDialogAsync()
     {
         var prod = _vm.GetProductionStatus();
         var rtmpBox = new TextBox { Header = "RTMP / RTMPS Server URL", Text = _rtmpUrl, Width = 440 };
@@ -664,8 +1112,8 @@ public sealed partial class MainWindow : Window
             else
             {
                 var outPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Prezent_Program.mp4");
-                _vm.StartProgramRecording(outPath, 8000, useHevc: false);
-                recBtn.Content = "Stop Local MP4 Recording";
+                // The label follows what really happened, not what was asked for.
+                if (_vm.StartProgramRecording(outPath, 8000, useHevc: false)) recBtn.Content = "Stop Local MP4 Recording";
             }
         };
 
@@ -673,26 +1121,39 @@ public sealed partial class MainWindow : Window
         streamBtn.Click += (_, _) =>
         {
             var running = _vm.GetProductionStatus().IsStreamingRtmp != 0;
-            _vm.SetRtmpStream(!running, _rtmpUrl, 6000);
-            streamBtn.Content = !running ? "Stop RTMP Live Stream" : "Start RTMP Live Stream";
+            if (_vm.SetRtmpStream(!running, _rtmpUrl, 6000)) streamBtn.Content = !running ? "Stop RTMP Live Stream" : "Start RTMP Live Stream";
         };
 
+        // What the renderer cannot do is said and its controls are off, rather than a "recording" or
+        // "streaming" state shown that writes or sends nothing.
         var stack = new StackPanel { Spacing = 10 };
+        if (!_vm.IsProgramRecordingSupported)
+        {
+            stack.Children.Add(new TextBlock { Text = EngineViewModel.RecordingUnsupportedNotice, TextWrapping = TextWrapping.Wrap });
+            recBtn.IsEnabled = false;
+        }
+        if (!_vm.IsRtmpStreamSupported)
+        {
+            stack.Children.Add(new TextBlock { Text = EngineViewModel.RtmpUnsupportedNotice, TextWrapping = TextWrapping.Wrap });
+            rtmpBox.IsEnabled = false;
+            streamBtn.IsEnabled = false;
+        }
         stack.Children.Add(rtmpBox);
         stack.Children.Add(recBtn);
         stack.Children.Add(streamBtn);
 
         var dlg = new ContentDialog
         {
-            XamlRoot = Content.XamlRoot,
             Title = "Capture Settings (Disk & RTMP)",
             Content = stack,
             CloseButtonText = "Close"
         };
-        await dlg.ShowAsync();
+        await ShowDialogAsync(dlg);
     }
 
-    private async void OnOpenKeyMappings(object sender, RoutedEventArgs e)
+    private void OnOpenKeyMappings(object sender, RoutedEventArgs e) => RunGuarded("key mappings", ShowKeyMappingsDialogAsync);
+
+    private async Task ShowKeyMappingsDialogAsync()
     {
         var txt = new TextBlock
         {
@@ -709,36 +1170,51 @@ public sealed partial class MainWindow : Window
         };
         var dlg = new ContentDialog
         {
-            XamlRoot = Content.XamlRoot,
             Title = "ProPresenter & EasyWorship Key Mappings",
             Content = txt,
             CloseButtonText = "Close"
         };
-        await dlg.ShowAsync();
+        await ShowDialogAsync(dlg);
     }
 
-    private async void OnOpenGpuSelector(object sender, RoutedEventArgs e) => await ShowSettingsDialogAsync(4);
+    private void OnOpenGpuSelector(object sender, RoutedEventArgs e) => RunGuarded("settings", () => ShowSettingsDialogAsync(4));
 
+    // A large deck takes a while to unpack and convert: the import runs on a background thread.
     private async void OnImportPowerPoint(object sender, RoutedEventArgs e)
     {
-        var picker = new Windows.Storage.Pickers.FileOpenPicker();
-        picker.FileTypeFilter.Add(".pptx");
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-        var file = await picker.PickSingleFileAsync();
-        if (file is not null)
+        if (_longTaskRunning || _vm.IsBusy) return;
+        _longTaskRunning = true;
+        try
         {
-            _vm.ImportPowerPoint(file.Path, addToSchedule: true);
+            // global:: because inside this namespace "Windows" means Prezent.Windows.
+            var picker = new global::Windows.Storage.Pickers.FileOpenPicker();
+            picker.FileTypeFilter.Add(".pptx");
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+            var file = await picker.PickSingleFileAsync();
+            if (file is null) return;
+            var res = await _vm.ImportPowerPointAsync(file.Path, addToSchedule: true);
+            if (res.Ok == 0) ShowNotice($"The PowerPoint file could not be imported: {res.GetMessage()}");
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("import powerpoint", ex);
+            ShowNotice($"The PowerPoint file could not be imported: {ex.Message}");
+        }
+        finally
+        {
+            _longTaskRunning = false;
         }
     }
 
-    private void OnToggleAudienceOutput(object sender, RoutedEventArgs e)
-    {
-        _vm.ToggleAudienceOutput();
-        AudienceOutputLabel.Text = _vm.IsAudienceOutputOpen ? "Stop" : "Output";
-    }
+    // The button label follows IsAudienceOutputOpen (OnViewModelPropertyChanged), which the renderer reports.
+    // Opening goes to the display chosen in Settings, looked up now: display indices change when cables move.
+    private void OnToggleAudienceOutput(object sender, RoutedEventArgs e) =>
+        _vm.ToggleAudienceOutput(_vm.IsAudienceOutputOpen ? -1 : ResolveAudienceDisplayIndex(_vm.ListDisplays()));
 
-    private async void OnOpenUrlLyricEditor(object sender, RoutedEventArgs e)
+    private void OnOpenUrlLyricEditor(object sender, RoutedEventArgs e) => RunGuarded("lyric editor", ShowUrlLyricEditorDialogAsync);
+
+    private async Task ShowUrlLyricEditorDialogAsync()
     {
         var urlBox = new TextBox { PlaceholderText = "Paste public song lyrics URL (https://...)", Width = 440 };
         var grabBtn = new Button { Content = "Grab Lyrics" };
@@ -768,18 +1244,30 @@ public sealed partial class MainWindow : Window
         {
             grabBtn.IsEnabled = false;
             statusText.Text = "Fetching lyrics…";
-            var draft = await _vm.FetchLyricsFromUrlAsync(urlBox.Text);
-            statusText.Text = draft.Message;
-            if (draft.Ok)
+            try
             {
-                titleBox.Text = draft.Title;
-                authorBox.Text = draft.Author;
-                ccliBox.Text = draft.CcliNumber;
-                copyrightText = draft.Copyright;
-                sourceOrigin = string.IsNullOrEmpty(draft.SourceHost) ? "web_url" : draft.SourceHost;
-                lyricsBox.Text = draft.Lyrics;
+                var draft = await _vm.FetchLyricsFromUrlAsync(urlBox.Text);
+                statusText.Text = draft.Message;
+                if (draft.Ok)
+                {
+                    titleBox.Text = draft.Title;
+                    authorBox.Text = draft.Author;
+                    ccliBox.Text = draft.CcliNumber;
+                    copyrightText = draft.Copyright;
+                    sourceOrigin = string.IsNullOrEmpty(draft.SourceHost) ? "web_url" : draft.SourceHost;
+                    lyricsBox.Text = draft.Lyrics;
+                }
             }
-            grabBtn.IsEnabled = true;
+            catch (Exception ex)
+            {
+                // async void: nothing else would catch it, and the button would stay disabled.
+                CrashLog.Write("grab lyrics", ex);
+                statusText.Text = "The lyrics could not be fetched.";
+            }
+            finally
+            {
+                grabBtn.IsEnabled = true;
+            }
         };
 
         var cleanAllBtn = new Button { Content = "Auto-Clean All" };
@@ -819,7 +1307,6 @@ public sealed partial class MainWindow : Window
 
         var dialog = new ContentDialog
         {
-            XamlRoot = Content.XamlRoot,
             Title = "Reflow / URL Lyric Editor",
             Content = panel,
             PrimaryButtonText = "Save & Add to Schedule",
@@ -828,7 +1315,7 @@ public sealed partial class MainWindow : Window
             DefaultButton = ContentDialogButton.Primary
         };
 
-        var result = await dialog.ShowAsync();
+        var result = await ShowDialogAsync(dialog);
         if (result == ContentDialogResult.Primary || result == ContentDialogResult.Secondary)
         {
             _vm.SaveEditedSong(

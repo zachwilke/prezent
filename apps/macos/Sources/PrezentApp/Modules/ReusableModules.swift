@@ -19,6 +19,10 @@ private final class PrezentThumbnailCache {
         return c
     }()
     private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var decodesSincePrune = 0
+    // The JPEG cache on disk used to grow forever (one file per media file ever shown).
+    nonisolated private static let diskCacheMaxBytes = 200 * 1024 * 1024
+    nonisolated private static let diskCacheMaxFiles = 5000
 
     nonisolated private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "mxf", "ts", "mkv", "avi"]
 
@@ -35,6 +39,12 @@ private final class PrezentThumbnailCache {
             return await existing.value
         }
 
+        // Sweep the disk cache at first use and then every 256 decodes, off the main thread.
+        if decodesSincePrune % 256 == 0 {
+            Task.detached(priority: .background) { Self.pruneDiskCache() }
+        }
+        decodesSincePrune += 1
+
         let task = Task.detached(priority: .utility) { () -> NSImage? in
             Self.decodeSubsampledThumbnail(path: path, maxPixelSize: maxPixelSize)
         }
@@ -48,9 +58,36 @@ private final class PrezentThumbnailCache {
         return result
     }
 
+    nonisolated private static func diskCacheDirectory() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Prezent/thumbs", isDirectory: true)
+    }
+
+    /// Deletes the oldest cached thumbnails once the folder exceeds its size / file-count limit.
+    /// Only ever touches "*.jpg" directly inside the thumbs cache folder; they are regenerated on demand.
+    nonisolated private static func pruneDiskCache() {
+        guard let dir = diskCacheDirectory() else { return }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else { return }
+        let files = urls.compactMap { url -> OperatorSafety.CacheFile? in
+            guard url.pathExtension == "jpg",
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { return nil }
+            return OperatorSafety.CacheFile(
+                path: url.path,
+                bytes: values.fileSize ?? 0,
+                lastUsed: values.contentModificationDate ?? .distantPast
+            )
+        }
+        for path in OperatorSafety.cacheFilesToEvict(files, maxBytes: diskCacheMaxBytes, maxCount: diskCacheMaxFiles) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
     nonisolated private static func diskCacheUrl(forPath path: String, fileSize: UInt64, mtime: TimeInterval) -> URL? {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        let dir = caches.appendingPathComponent("Prezent/thumbs", isDirectory: true)
+        guard let dir = diskCacheDirectory() else { return nil }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let sig = "\(path)|\(fileSize)|\(Int64(mtime))"
         var hash: UInt64 = 14695981039346656037
@@ -323,7 +360,7 @@ public struct SchedulePlaylistPanel: View {
         let isLive = item.itemId == store.liveItemId
         let isHovered = !dragCoordinator.isScheduleContainerHovered && hoveredRowIndex == item.index
         let isDraggedSource: Bool = {
-            if case let .scheduleRow(dragIdx, _) = dragCoordinator.activePayload, dragCoordinator.isScheduleContainerHovered {
+            if case let .scheduleRow(dragIdx, _) = dragCoordinator.activePayload, dragCoordinator.isInternalDragOverSchedule {
                 return dragIdx == item.index
             }
             return false
@@ -551,7 +588,11 @@ public struct SlideDeckPanel: View {
 
     private func triggerSlideTap(_ slide: SlideModel) {
         // Immediate 0 ms click handling (no SwiftUI double-tap disambiguation freeze!)
-        let clickCount = NSApp.currentEvent?.clickCount ?? 1
+        // NSEvent.clickCount raises NSInternalInconsistencyException for non-mouse events (keyboard,
+        // VoiceOver / accessibility press, scripted activation), so only read it for mouse clicks.
+        let event = NSApp.currentEvent
+        let mouseTypes: [NSEvent.EventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+        let clickCount = (event.map { mouseTypes.contains($0.type) } ?? false) ? (event?.clickCount ?? 1) : 1
         if directFireLive || clickCount >= 2 {
             store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index)
         } else {
@@ -830,7 +871,7 @@ public struct ScriptureDockPanel: View {
                     .padding(.trailing, 7)
                 }
 
-                if store.scriptureFetchInProgress {
+                if store.scriptureFetchInProgress || store.bibleImportInProgress {
                     ProgressView()
                         .controlSize(.small)
                 } else if isRemoteTranslation {
@@ -1286,7 +1327,7 @@ public struct SongsResourcePanel: View {
                     .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
                 TextField("Search songs, lyrics, authors…", text: $store.librarySearchQuery)
                     .textFieldStyle(.roundedBorder)
-                    .onChange(of: store.librarySearchQuery) { _, _ in store.refreshLibrary() }
+                    .onChange(of: store.librarySearchQuery) { _, _ in store.librarySearchQueryChanged() }
                 BoothIconButton(
                     systemImage: "globe",
                     label: "URL",
@@ -1303,8 +1344,14 @@ public struct SongsResourcePanel: View {
                     store.showOnboarding = true
                 }
             }
+            if store.libraryListIsTruncated {
+                Text("Showing the first \(store.libraryItems.count) songs — type in the search field to find the rest.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                // Lazy: the list can now hold the whole library, not just the first 250 rows.
+                LazyHStack(alignment: .top, spacing: 8) {
                     ForEach(store.libraryItems) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
@@ -1332,7 +1379,7 @@ public struct SongsResourcePanel: View {
                                 store.addLibraryItemToSchedule(item.id)
                             }
                             Button("Open in Lyric Editor") {
-                                store.openExistingSongInLyricEditor(itemId: item.id)
+                                store.openExistingSongInLyricEditor(itemId: item.id, item: item)
                             }
                         }
                     }
@@ -1424,7 +1471,7 @@ public struct MediaResourcePanel: View {
                 .padding(4)
         )
         .onDrop(
-            of: [.fileURL, .plainText],
+            of: [.fileURL, .plainText, PrezentDragCoordinator.internalDragType],
             delegate: MediaFileDropDelegate(store: store, coordinator: dragCoordinator, isMonitor: false)
         )
     }

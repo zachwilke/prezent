@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 namespace prezent::production {
 
@@ -18,11 +20,36 @@ std::string trim(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
+// One caption update / the stored caption. The on-screen window is two 48-character lines, so
+// anything longer is never shown; without a cap a runaway speech bridge (or plugin) grows the
+// buffer without bound and every render snapshot re-wraps all of it under the engine lock.
+constexpr size_t kMaxCaptionBytes = 1024;
+
+// Keeps the END of the text (captions scroll: the newest words matter) and never starts in the
+// middle of a UTF-8 sequence.
+std::string_view tail_utf8(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t start = s.size() - max_bytes;
+    while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) ++start;
+    return s.substr(start);
+}
+
 std::string wrap_tail_two_lines(std::string_view text, size_t max_chars_per_line = 48) {
     std::vector<std::string> words;
     std::istringstream iss{std::string(text)};
     std::string w;
-    while (iss >> w) words.push_back(std::move(w));
+    while (iss >> w) {
+        // A word longer than a line (a URL, a stuck recogniser, a script written without spaces)
+        // used to become one "line" of up to 1 KB: cut it into line-sized pieces, between code points.
+        while (w.size() > max_chars_per_line) {
+            size_t cut = max_chars_per_line;
+            while (cut > 0 && (static_cast<unsigned char>(w[cut]) & 0xC0) == 0x80) --cut;
+            if (cut == 0) cut = max_chars_per_line;  // not UTF-8 at all
+            words.push_back(w.substr(0, cut));
+            w.erase(0, cut);
+        }
+        words.push_back(std::move(w));
+    }
     if (words.empty()) return {};
 
     std::vector<std::string> lines;
@@ -46,7 +73,7 @@ std::string wrap_tail_two_lines(std::string_view text, size_t max_chars_per_line
 } // namespace
 
 void LiveCaptionBuffer::push(std::string_view text, bool is_final) {
-    const std::string cleaned = trim(text);
+    const std::string cleaned = trim(tail_utf8(text, kMaxCaptionBytes));
     if (cleaned.empty()) return;
     if (is_final) {
         last_final_ = cleaned;

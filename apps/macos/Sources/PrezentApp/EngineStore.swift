@@ -287,7 +287,7 @@ public struct AudioTrackModel: Identifiable, Hashable {
     public let isPlaying: Bool
 }
 
-public struct BroadcastStatusModel {
+public struct BroadcastStatusModel: Equatable {
     public let ndiRuntimeAvailable: Bool
     public let ndiSenderActive: Bool
     public let deckLinkRuntimeAvailable: Bool
@@ -313,9 +313,13 @@ public struct PluginSummaryModel: Identifiable, Hashable {
     public let version: String
     public let author: String
     public let eventsReceived: UInt32
+    /// Faults that escaped the plugin's event handler.
+    public let failures: UInt32
+    /// The core stopped sending it events after a failure; it stays listed.
+    public let disabled: Bool
 }
 
-public struct ProductionStatusModel {
+public struct ProductionStatusModel: Equatable {
     public let isRecording: Bool
     public let isStreamingRtmp: Bool
     public let liveCaptionsEnabled: Bool
@@ -391,6 +395,10 @@ public final class EngineStore: ObservableObject {
     @Published public var scheduleItems: [ScheduleItemModel] = []
     @Published public var libraryItems: [LibraryItemModel] = []
     @Published public var librarySearchQuery: String = ""
+    /// True when the library has more rows than one page: the list is a window, search finds the rest.
+    @Published public private(set) var libraryListIsTruncated: Bool = false
+    private var librarySearchDebounce: Task<Void, Never>?
+    public static let libraryPageSize = 1000
     @Published public var selectedItemId: String = ""
     @Published public var selectedSlides: [SlideModel] = []
     @Published public var liveSlides: [SlideModel] = []
@@ -408,6 +416,57 @@ public final class EngineStore: ObservableObject {
     @Published public var isBlackout: Bool = false
     @Published public var isLogoActive: Bool = false
     @Published public var isAudienceOutputOpen: Bool = false
+
+    // Reliability status the operator must always be able to see (OperatorStatusViews.swift)
+    @Published public private(set) var libraryOpenFailure: LibraryOpenFailureModel?
+    @Published public private(set) var persistenceWarning: String = ""
+    @Published public private(set) var audienceOutputStatus = AudienceOutputStatusModel()
+    @Published public private(set) var audienceOutputWarning: String = ""
+    /// The graphics engine could not be created; retried with back-off until it starts.
+    @Published public private(set) var rendererWarning: String = ""
+    /// One-off message for the main window (failed action, where a recording was saved); dismissible.
+    /// Every non-empty value is also kept in `noticeLog`.
+    @Published public var operatorNotice: String = "" {
+        didSet {
+            let revealPath = pendingNoticeRevealPath
+            pendingNoticeRevealPath = ""
+            if operatorNoticeRevealPath != revealPath { operatorNoticeRevealPath = revealPath }
+            guard !operatorNotice.isEmpty else { return }
+            noticeLog = OperatorSafety.appendingNotice(noticeLog, text: operatorNotice, revealPath: revealPath, date: Date())
+        }
+    }
+    /// File the current notice offers "Reveal in Finder" for; empty for plain notices.
+    @Published public private(set) var operatorNoticeRevealPath: String = ""
+    /// The last ~20 notices with their times, oldest first (OperatorNoticeHistoryButton).
+    @Published public private(set) var noticeLog: [OperatorNoticeEntry] = []
+    private var pendingNoticeRevealPath: String = ""
+    private var lastRendererNoticeSerial: UInt32 = 0
+    /// PREZENT_RENDER_CAP_* bits of the running renderer; 0 until it has started.
+    @Published public private(set) var rendererCapabilities: UInt32 = 0
+    /// True while a temporary session has no starter content (banner offers "Load sample content").
+    @Published public private(set) var canLoadSampleContent: Bool = false
+    /// CGDirectDisplayID the audience output should open on; 0 = automatic (first external display).
+    @Published public var audienceDisplayID: UInt32 = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: "prezent.screens.audienceDisplayID")) {
+        didSet { UserDefaults.standard.set(Int(audienceDisplayID), forKey: "prezent.screens.audienceDisplayID") }
+    }
+    private var libraryPath: String = ""
+    private var usesDefaultLibrary = true
+    private var isTemporarySession = false
+    private var libraryProblemForBanner: String = ""
+    private var sampleContentLoaded = false
+    private var startupAudienceOpenFailed = false
+    /// The audience output was asked for (startup setting or ⌘1) before the renderer existed.
+    private var audienceOutputWanted = false
+    private var rendererRetryTask: Task<Void, Never>?
+    /// Detached jobs currently inside the core; the engine must not be destroyed under them.
+    private let coreJobs = CoreJobTracker()
+    /// How long quitting waits for a detached import / export before abandoning it.
+    private static let shutdownJobGraceSeconds: TimeInterval = 10
+    private var didShutDown = false
+    private var lastRecordingPath: String = ""
+    /// True between a successful start and a stop made from this UI; lets a recording that ended
+    /// on its own (encoder failed to start, disk full, stopped by a remote) be reported.
+    private var recordingExpected = false
     @Published public var backendName: String = "Metal + AVFoundation"
     @Published public var activeGpu: GpuAdapterModel?
     @Published public var gpuAdapters: [GpuAdapterModel] = []
@@ -433,6 +492,9 @@ public final class EngineStore: ObservableObject {
         didSet { UserDefaults.standard.set(nltApiKey, forKey: "prezent.bible.nltApiKey") }
     }
     private var scriptureAutoFetchTask: Task<Void, Never>?
+    private var scriptureFetchTask: Task<Void, Never>?
+    private var scriptureFetchGeneration = 0
+    @Published public private(set) var bibleImportInProgress: Bool = false
 
     @Published public var showOnboarding: Bool = false
     @Published public var hasCompletedOnboarding: Bool = UserDefaults.standard.bool(forKey: "prezent.onboarding.completed") {
@@ -453,6 +515,9 @@ public final class EngineStore: ObservableObject {
     @Published public var activeShowControlTab: String = "Macros"
     @Published public var migrationScan: MigrationScanModel?
     @Published public var migrationStatusMessage: String = ""
+    @Published public private(set) var migrationScanInProgress: Bool = false
+    @Published public private(set) var migrationImportInProgress: Bool = false
+    private var pendingMigrationScan: (source: String, path: String)?
 
     // Console Appearance Mode: Booth Dark, Light Mode, or Low Light (Crowd Dimming)
     @Published public var appearanceMode: PrezentAppearanceMode = {
@@ -647,7 +712,7 @@ public final class EngineStore: ObservableObject {
     }
 
     // Audio & Inputs Settings (Settings > Audio & Settings > Inputs)
-    @Published public var audioChannelCount: Int = UserDefaults.standard.object(forKey: "prezent.audio.channels") as? Int ?? 4 {
+    @Published public var audioChannelCount: Int = OperatorSafety.clampedAudioChannelCount(UserDefaults.standard.object(forKey: "prezent.audio.channels") as? Int) {
         didSet { UserDefaults.standard.set(audioChannelCount, forKey: "prezent.audio.channels") }
     }
     @Published public var audioMainOutputDelayMs: Int = UserDefaults.standard.integer(forKey: "prezent.audio.mainDelayMs") {
@@ -669,7 +734,13 @@ public final class EngineStore: ObservableObject {
 
     // Screens, Looks, Capture & Test Patterns (Screens Menu)
     @Published public var isStageOutputEnabled: Bool = false
-    @Published public var slideDestinationStageOnly: Bool = false
+    @Published public var slideDestinationStageOnly: Bool = false {
+        didSet {
+            guard !syncingStageOnlyFromCore else { return }
+            setStageOnlyMode(slideDestinationStageOnly)
+        }
+    }
+    private var syncingStageOnlyFromCore: Bool = false
     @Published public var alphaKeyMode: String = UserDefaults.standard.string(forKey: "prezent.screens.alphaKey") ?? "premultiplied" {
         didSet { UserDefaults.standard.set(alphaKeyMode, forKey: "prezent.screens.alphaKey") }
     }
@@ -718,9 +789,6 @@ public final class EngineStore: ObservableObject {
     }
 
     // Network, Devices (OSC/DMX/MIDI/RossTalk) & Integrations (PCO)
-    @Published public var networkPassword: String = UserDefaults.standard.string(forKey: "prezent.net.password") ?? "" {
-        didSet { UserDefaults.standard.set(networkPassword, forKey: "prezent.net.password") }
-    }
     @Published public var networkLinkEnabled: Bool = false
     @Published public var networkLinkGroup: String = "Sanctuary Main"
     @Published public var oscTargetHost: String = "127.0.0.1"
@@ -761,6 +829,9 @@ public final class EngineStore: ObservableObject {
     @Published public var isMaskEnabled: Bool = false
     @Published public var stageServerRunning: Bool = false
     @Published public var stageServerPort: UInt16 = 0
+    @Published public private(set) var stageServerBusy: Bool = false
+    @Published public private(set) var stageServerHost: String = ""
+    @Published public private(set) var remoteAccessToken: String = ""
 
     // Phase 3 Macros, Multi-Channel Audio & Broadcast I/O state
     @Published public var macros: [MacroModel] = []
@@ -801,11 +872,32 @@ public final class EngineStore: ObservableObject {
     }
 
     @Published public var isMediaBusy: Bool = false
+    private var activeMediaJobs: Int = 0
     @Published public var activeMediaFileSizeText: String = ""
+    private let mediaStatQueue = DispatchQueue(label: "io.prezent.media-stat", qos: .utility)
+    private var mediaStatGeneration: UInt64 = 0
     private var uiTickCounter: Int = 0
+
+    public var isLibraryOpen: Bool { core != nil && libraryOpenFailure == nil }
+
+    private func beginMediaJob() {
+        activeMediaJobs += 1
+        isMediaBusy = activeMediaJobs > 0
+    }
+
+    private func endMediaJob() {
+        activeMediaJobs = max(0, activeMediaJobs - 1)
+        isMediaBusy = activeMediaJobs > 0
+    }
     private var caDisplayLink: CADisplayLink?
     private let displayLinkTarget = DisplayLinkTarget()
     private var housekeepingTimer: Timer?
+    /// 30 Hz watcher: presents when the core changed off the UI thread and recovers a stalled display link.
+    private var stateWatchTimer: Timer?
+    private var lastPresentedStateRevision: UInt64 = 0
+    private weak var displayLinkView: NSView?
+    private var displayLinkIsViewBound = false
+    private var lastRenderTickAt: CFTimeInterval = 0
     private var isContinuousLoopRunning = false
     private var pendingPreviewLayer: (layer: CAMetalLayer, size: CGSize)?
     private var lastMidiLogSeq: UInt64 = 0
@@ -825,57 +917,194 @@ public final class EngineStore: ObservableObject {
 
     public init(dbPathOverride: String? = nil) {
         let t0 = CFAbsoluteTimeGetCurrent()
-        let dbPath: String
+        // The old "Remote Control Password" was stored but never checked by anything; the remote
+        // is protected by the access code. Do not leave a password lying in the preferences.
+        UserDefaults.standard.removeObject(forKey: "prezent.net.password")
+        usesDefaultLibrary = (dbPathOverride == nil)
         if let dbPathOverride {
-            dbPath = dbPathOverride
+            libraryPath = dbPathOverride
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            let dbDir = appSupport?.appendingPathComponent("Prezent", isDirectory: true)
-            if let dbDir {
-                try? FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+            let location = Self.defaultLibraryLocation()
+            libraryPath = location.path
+            if let problem = location.problem {
+                // Never fall back to a throw-away database on our own: the operator decides.
+                libraryOpenFailure = LibraryOpenFailureModel(path: location.path, reason: problem, canQuarantine: false)
+                return
             }
-            dbPath = dbDir?.appendingPathComponent("prezent.sqlite3").path ?? ":memory:"
         }
+        openLibrary(temporary: false, startedAt: t0)
+    }
 
-        core = prezent_engine_create(dbPath) ?? prezent_engine_create(":memory:")
-        if let core {
-            _ = prezent_seed_demo_data(core)
-            hasDeterministicText = prezent_has_deterministic_text_engine(core)
+    private static func defaultLibraryLocation() -> (path: String, problem: String?) {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return ("", "The Application Support folder could not be located.")
+        }
+        let dbDir = appSupport.appendingPathComponent("Prezent", isDirectory: true)
+        let dbPath = dbDir.appendingPathComponent("prezent.sqlite3").path
+        do {
+            try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        } catch {
+            return (dbPath, "The library folder “\(dbDir.path)” could not be created: \(error.localizedDescription)")
+        }
+        return (dbPath, nil)
+    }
 
-            // Critical-path fast paint (< 5 ms): only load what Frame 1 needs to render immediately!
-            workspaceMode = prezent_get_workspace_mode(core) == PREZENT_WORKSPACE_CLASSIC ? .classic : .studio
-            refreshSchedule()
-            syncSnapshot()
-            if selectedItemId.isEmpty, let first = scheduleItems.first {
-                selectScheduleItem(first.itemId)
+    /// Opens the library, or records why it could not be opened so the main window can ask the
+    /// operator what to do (LibraryOpenFailureView). A failed open leaves `core` nil on purpose.
+    private func openLibrary(temporary: Bool, startedAt t0: CFAbsoluteTime? = nil) {
+        guard core == nil else { return }
+        guard let created = prezent_engine_create(temporary ? ":memory:" : libraryPath) else {
+            // Code and reason are thread-local in the core: read both right here, on the thread
+            // that called create, before anything else can call into the core.
+            let code = prezent_get_last_create_error_code()
+            var buf = [CChar](repeating: 0, count: 1024)
+            _ = prezent_get_last_create_error(&buf, buf.count)
+            let reason = OperatorSafety.libraryFailureReason(coreReason: String(cString: buf))
+            if temporary {
+                // Keep the real library's guidance; an in-memory session has nothing to move aside.
+                libraryOpenFailure = LibraryOpenFailureModel(
+                    path: libraryPath,
+                    reason: "A temporary session could not be started either: \(reason)",
+                    guidance: libraryOpenFailure?.guidance ?? "",
+                    canQuarantine: false
+                )
+                return
             }
-            if dbPathOverride == nil && !hasCompletedOnboarding {
-                showOnboarding = true
-            }
-            coldInitMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let recovery = OperatorSafety.libraryRecovery(
+                kind: LibraryOpenFailureKind(code: code),
+                libraryFileExists: !libraryPath.isEmpty && FileManager.default.fileExists(atPath: libraryPath),
+                otherInstanceRunning: Self.anotherCopyIsRunning()
+            )
+            libraryOpenFailure = LibraryOpenFailureModel(
+                path: libraryPath,
+                reason: reason,
+                guidance: recovery.guidance,
+                canQuarantine: recovery.canQuarantine,
+                quarantineWarning: recovery.quarantineWarning
+            )
+            return
+        }
+        core = created
+        isTemporarySession = temporary || libraryPath == ":memory:"
+        libraryProblemForBanner = temporary ? (libraryOpenFailure?.reason ?? "") : ""
+        libraryOpenFailure = nil
+        // Starter content stays out of a session the operator chose as "temporary": sample songs
+        // are too easy to mistake for the real library. The banner offers to load them.
+        finishEngineStartup(startedAt: t0, seedStarterContent: !temporary)
+    }
 
-            // Defer Metal GPU pipeline, MIDI/Blackmagic probing, Library & Bible hydration right after first frame paints!
-            let openLiveOnStartup = (dbPathOverride == nil && showLiveScreenOnStartup)
-            DispatchQueue.main.async { [weak self] in
-                self?.completeDeferredStartup(openLiveOnStartup: openLiveOnStartup)
-            }
+    private static func anotherCopyIsRunning() -> Bool {
+        guard let bundleId = Bundle.main.bundleIdentifier else { return false }
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+            .contains { $0.processIdentifier != me }
+    }
+
+    /// Startup choice (b): keep the unusable file as "<name>.corrupt-<timestamp>" and create a fresh library.
+    public func quarantineLibraryAndStartNew() {
+        guard core == nil, let failure = libraryOpenFailure, failure.canQuarantine else { return }
+        if !failure.quarantineWarning.isEmpty {
+            // The file may be intact (I/O or internal error): make the operator say so explicitly.
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Move your library aside and start with an empty one?"
+            alert.informativeText = failure.quarantineWarning
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Move Aside and Start New")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            // The window stayed live under the alert: the choice may have been made already.
+            guard core == nil, libraryOpenFailure == failure else { return }
+        }
+        var buf = [CChar](repeating: 0, count: 2048)
+        let rc = prezent_quarantine_database(libraryPath, &buf, buf.count)
+        guard rc == PREZENT_OK else {
+            libraryOpenFailure = LibraryOpenFailureModel(
+                path: failure.path,
+                reason: "The library could not be moved aside (error \(rc.rawValue)). Original problem: \(failure.reason)",
+                guidance: failure.guidance,
+                canQuarantine: false
+            )
+            return
+        }
+        let movedTo = String(cString: buf)
+        let keptAt = movedTo.isEmpty ? "the same folder (renamed .corrupt-…)" : movedTo
+        openLibrary(temporary: false)
+        if core != nil {
+            operatorNotice = "Started a new, empty library. Your previous library was kept at \(keptAt)."
+        } else if let again = libraryOpenFailure {
+            // The move worked but a new library still could not be created: say where the old one went.
+            libraryOpenFailure = LibraryOpenFailureModel(
+                path: again.path,
+                reason: "Your previous library was moved to \(keptAt), but a new library could not be created: \(again.reason)",
+                guidance: again.guidance,
+                canQuarantine: false
+            )
         }
     }
 
-    private func completeDeferredStartup(openLiveOnStartup: Bool) {
+    /// Startup choice (c): work in memory. The red banner stays up for the whole session.
+    public func continueWithTemporarySession() {
+        guard core == nil, libraryOpenFailure != nil else { return }
+        openLibrary(temporary: true)
+    }
+
+    private func finishEngineStartup(startedAt t0: CFAbsoluteTime?, seedStarterContent: Bool) {
         guard let core else { return }
-        if renderer == nil {
-            renderer = prezent_render_create(core)
+        if seedStarterContent {
+            // Built-in starter content (default schedule, themes, BSB); a no-op on later launches.
+            sampleContentLoaded = prezent_seed_demo_data(core) == PREZENT_OK
+            if !sampleContentLoaded {
+                operatorNotice = "The built-in starter content (default schedule, themes, sample Bible) could not be written to the library. Check the red banner for a saving problem."
+            }
         }
-        if let renderer, let cstr = prezent_render_backend_name(renderer) {
-            backendName = String(cString: cstr)
+        canLoadSampleContent = isTemporarySession && !sampleContentLoaded
+        hasDeterministicText = prezent_has_deterministic_text_engine(core)
+
+        // Critical-path fast paint (< 5 ms): only load what Frame 1 needs to render immediately!
+        workspaceMode = prezent_get_workspace_mode(core) == PREZENT_WORKSPACE_CLASSIC ? .classic : .studio
+        refreshSchedule()
+        syncSnapshot()
+        if selectedItemId.isEmpty, let first = scheduleItems.first {
+            selectScheduleItem(first.itemId)
         }
-        if let pending = pendingPreviewLayer {
-            pendingPreviewLayer = nil
-            attachMetalLayer(pending.layer, size: pending.size)
+        refreshPersistenceStatus()
+        // Not in a temporary session: the wizard's migration import would go into a library
+        // that is thrown away at quit.
+        if usesDefaultLibrary && !hasCompletedOnboarding && !isTemporarySession {
+            showOnboarding = true
         }
-        refreshGpuInfo()
-        refreshVideoTelemetry()
+        if let t0 {
+            coldInitMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        }
+
+        // Defer Metal GPU pipeline, MIDI/Blackmagic probing, Library & Bible hydration right after first frame paints!
+        let openLiveOnStartup = (usesDefaultLibrary && showLiveScreenOnStartup)
+        DispatchQueue.main.async { [weak self] in
+            self?.completeDeferredStartup(openLiveOnStartup: openLiveOnStartup)
+        }
+    }
+
+    /// Startup choice (c), later: the operator explicitly asks for the built-in sample content.
+    public func loadSampleContentIntoTemporarySession() {
+        guard let core, isTemporarySession, !sampleContentLoaded else { return }
+        guard prezent_seed_demo_data(core) == PREZENT_OK else {
+            operatorNotice = "The sample content could not be loaded into this temporary session."
+            return
+        }
+        sampleContentLoaded = true
+        canLoadSampleContent = false
+        // Every cached list was read from the empty session: read them all again.
+        refreshAll()
+        refreshMidi()
+        lookupScripture()
+        refreshPersistenceStatus()
+        presentGPUFrame()
+    }
+
+    private func completeDeferredStartup(openLiveOnStartup: Bool) {
+        guard let core, !didShutDown else { return }
+        if openLiveOnStartup { audienceOutputWanted = true }
+        let rendererStarted = startRenderer()
         refreshLibrary()
         refreshBibleTranslations()
         refreshPhase2Controls()
@@ -886,49 +1115,276 @@ public final class EngineStore: ObservableObject {
         refreshBlackmagic()
         _ = prezent_set_transition_duration_ms(core, UInt32(max(0, min(5000, slideTransitionMs))))
         startHousekeepingLoop()
+        startStateWatchLoop()
         applySleepPreventionSetting()
-        presentGPUFrame()
-        if openLiveOnStartup {
-            toggleAudienceOutput()
+        if rendererStarted {
+            presentGPUFrame()
+            openAudienceOutputIfWanted()
+        } else {
+            scheduleRendererRetry()
         }
     }
 
+    /// Creates the renderer and everything that hangs off it. Main thread only, like every other
+    /// renderer call. Returns false when the GPU pipeline could not be created (yet).
+    private func startRenderer() -> Bool {
+        guard let core, !didShutDown else { return false }
+        if renderer == nil {
+            guard let created = prezent_render_create(core) else { return false }
+            renderer = created
+            lastRendererNoticeSerial = 0
+        }
+        guard let renderer else { return false }
+        if let cstr = prezent_render_backend_name(renderer) {
+            backendName = String(cString: cstr)
+        }
+        rendererCapabilities = prezent_render_get_capabilities(renderer)
+        if let pending = pendingPreviewLayer {
+            pendingPreviewLayer = nil
+            attachMetalLayer(pending.layer, size: pending.size)
+        }
+        refreshGpuInfo()
+        refreshVideoTelemetry()
+        return true
+    }
+
+    /// Without a renderer there is no preview and no audience output at all. A failed create at
+    /// launch (GPU busy, display reconfiguring, transient driver failure) used to leave the app
+    /// like that for good; keep trying, and say so until it works.
+    private func scheduleRendererRetry() {
+        guard rendererRetryTask == nil, renderer == nil, !didShutDown else { return }
+        rendererWarning = "GRAPHICS ENGINE DID NOT START — there is no preview and no audience output. Prezent keeps retrying automatically; if this does not clear, quit and reopen Prezent."
+        rendererRetryTask = Task { @MainActor [weak self] in
+            var attempt = 0
+            while !Task.isCancelled {
+                let delay = OperatorSafety.rendererRetryDelaySeconds(attempt: attempt)
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                // `self` is only held for one attempt, never across the sleep.
+                guard !Task.isCancelled, let self, !self.didShutDown, self.core != nil else { return }
+                attempt += 1
+                guard self.startRenderer() else { continue }
+                self.rendererRetryTask = nil
+                self.rendererWarning = ""
+                self.operatorNotice = "The graphics engine has started — preview and audience output are available again."
+                self.presentGPUFrame()
+                self.openAudienceOutputIfWanted()
+                return
+            }
+        }
+    }
+
+    private func openAudienceOutputIfWanted() {
+        guard audienceOutputWanted else { return }
+        audienceOutputWanted = false
+        // Unattended: same rules as the startup open (never covers the operator's own display).
+        openAudienceOutput(atStartup: true)
+    }
+
+    /// Quitting does not run deinit, so this is the only place the recording is finalised and the
+    /// engines are torn down in order. Called from applicationWillTerminate; safe to call twice.
+    public func shutDownForTermination() {
+        guard !didShutDown else { return }
+        didShutDown = true   // from here on no new detached core job is started (runCoreJob)
+        rendererRetryTask?.cancel()
+        rendererRetryTask = nil
+        // A detached import / export still inside the core would be a use-after-free if the engine
+        // were destroyed under it. Give it a bounded chance to finish first; the output keeps
+        // presenting meanwhile because the timers and display link are still alive.
+        let jobsFinished = waitForBackgroundCoreJobs(timeout: Self.shutdownJobGraceSeconds)
+        caDisplayLink?.invalidate()
+        caDisplayLink = nil
+        housekeepingTimer?.invalidate()
+        housekeepingTimer = nil
+        stateWatchTimer?.invalidate()
+        stateWatchTimer = nil
+        frameTimer?.invalidate()
+        frameTimer = nil
+        isContinuousLoopRunning = false
+        if let core {
+            _ = prezent_stop_program_recording(core)
+        }
+        if let renderer {
+            // The recorder notices the stop on the next presented frame.
+            _ = prezent_render_present_frame(renderer)
+            self.renderer = nil
+            prezent_render_destroy(renderer)   // finalises the movie file; needs the core alive
+        }
+        // The job outlived the grace period: the recording is finalised and the renderer gone,
+        // but the engine is left to process exit rather than destroyed under the job.
+        if let core, jobsFinished, coreJobs.isIdle {
+            self.core = nil
+            prezent_engine_destroy(core)
+        }
+    }
+
+    /// True while a detached import / export / network-server call is inside the core.
+    public var hasBackgroundCoreJobs: Bool { !coreJobs.isIdle }
+
+    /// Bounded wait for detached core jobs. The run loop is pumped (timers, display link and the
+    /// jobs' own completion code keep running, so the output stays live and the "Finishing import…"
+    /// panel draws) but no user events are dispatched, so nothing new can be started meanwhile.
+    private func waitForBackgroundCoreJobs(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !coreJobs.isIdle {
+            if Date() >= deadline { return false }
+            if !RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05)) {
+                Thread.sleep(forTimeInterval: 0.02)   // no sources in this mode: do not spin
+            }
+        }
+        return true
+    }
+
+    /// Non-nil when quitting would interrupt something live; asked from applicationShouldTerminate.
+    public func terminationWarning() -> String? {
+        refreshAudienceOutputStatus()
+        refreshPhase5Production()
+        return OperatorSafety.terminationWarning(
+            outputOpen: isAudienceOutputOpen,
+            recording: productionStatus.isRecording,
+            streaming: productionStatus.isStreamingRtmp,
+            backgroundJobRunning: hasBackgroundCoreJobs
+        )
+    }
+
     deinit {
+        rendererRetryTask?.cancel()
         caDisplayLink?.invalidate()
         housekeepingTimer?.invalidate()
+        stateWatchTimer?.invalidate()
         frameTimer?.invalidate()
         if let renderer { prezent_render_destroy(renderer) }
-        if let core { prezent_engine_destroy(core) }
+        // Jobs only hold the store weakly, so one may still be inside the core: leak it then.
+        if let core, coreJobs.isIdle { prezent_engine_destroy(core) }
     }
 
     private func startHousekeepingLoop() {
         housekeepingTimer?.invalidate()
-        // Lean 3 Hz background housekeeping for timers & live MIDI monitor (~0.1% CPU at idle)
-        housekeepingTimer = Timer.scheduledTimer(withTimeInterval: 0.33, repeats: true) { [weak self] _ in
+        // Lean 3 Hz background housekeeping for timers & live MIDI monitor (~0.1% CPU at idle).
+        // Common modes: the "not saving" / "projector lost" banners must keep updating while a
+        // menu, an open panel or an alert is up.
+        let timer = Timer(timeInterval: 0.33, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.timers.contains(where: { $0.isRunning }) {
+                if self.timers.contains(where: { $0.isRunning }) || self.uiTickCounter % 3 == 0 {
                     self.refreshTimers()
                 }
                 self.pollLiveMidiUpdates()
                 if self.isContinuousLoopRunning {
                     self.refreshVideoTelemetry()
                 }
+                self.refreshPersistenceStatus()
+                self.refreshAudienceOutputStatus()
+                self.pollRendererNotice()
+                self.uiTickCounter &+= 1
+                if self.uiTickCounter % 3 == 0 {
+                    // ~1 Hz: a recording/stream that stopped by itself must not keep showing as live.
+                    self.refreshPhase5Production()
+                }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        housekeepingTimer = timer
+    }
+
+    /// Problems the renderer hit on its own (video unplayable, camera lost, recording stopped
+    /// because the disk filled, …): shown once per new serial, and kept in the notice history.
+    private func pollRendererNotice() {
+        guard let renderer else { return }
+        var buf = [CChar](repeating: 0, count: 1024)
+        let serial = prezent_render_get_last_notice(renderer, &buf, buf.count)
+        guard serial != 0, serial != lastRendererNoticeSerial else { return }
+        lastRendererNoticeSerial = serial
+        let text = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { operatorNotice = text }
+    }
+
+    /// Persistent banner while the library is in memory, read-only or failing writes; cleared when healthy.
+    private func refreshPersistenceStatus() {
+        guard let core else { return }
+        var st = PrezentPersistenceStatus()
+        let known = prezent_get_persistence_status(core, &st) == PREZENT_OK
+        let text = OperatorSafety.persistenceWarning(
+            temporarySession: isTemporarySession,
+            isInMemory: known && st.is_in_memory != 0,
+            isReadOnly: known && st.is_read_only != 0,
+            isDegraded: known && st.is_degraded != 0,
+            failedWriteCount: known ? Int(st.failed_write_count) : 0,
+            lastError: known ? cTupleToString(st.last_error, capacity: 256) : "",
+            libraryProblem: libraryProblemForBanner,
+            sampleContentLoaded: sampleContentLoaded
+        )
+        if text != persistenceWarning { persistenceWarning = text }
+    }
+
+    private func startStateWatchLoop() {
+        stateWatchTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.watchCoreState()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        stateWatchTimer = timer
+    }
+
+    /// The audience output is only redrawn when this app presents a frame. Slide changes made by a
+    /// MIDI controller, the LAN remote / REST API, a plugin, or a timed alert expiring happen inside
+    /// the core on other threads, so nothing on the UI side knows a new frame is due — the projector
+    /// stayed on the old slide. Watch the core's revision counter and present when it moves.
+    private func watchCoreState() {
+        guard let core else { return }
+        let revision = prezent_get_state_revision(core)
+        if revision != lastPresentedStateRevision {
+            lastPresentedStateRevision = revision
+            syncSnapshot()
+            // External triggers (LAN remote, MIDI, macros, plugins) can change looks, props,
+            // timers, or audio state without touching SwiftUI actions: keep the UI in sync.
+            refreshPhase2Controls()
+            refreshPhase3Controls()
+            presentGPUFrame()
+        } else {
+            // Every tick, not only after our own present: a transition, video or timer started by
+            // the remote / MIDI / an async load needs its display link even when nothing here
+            // presented, and the loop must stop again once the renderer no longer needs it.
+            ensureContinuousLoopIfNeeded()
+        }
+        // A view-bound CADisplayLink silently stops ticking when its window is closed, minimised or
+        // the app is hidden — which froze transitions and video on the audience output — and a
+        // screen-bound one stops when its display goes away. Replace a link whose ticks go missing:
+        // view-bound → screen-bound → plain timer.
+        if isContinuousLoopRunning, frameTimer == nil, CACurrentMediaTime() - lastRenderTickAt > 0.5 {
+            let stalledLinkWasScreenBound = (caDisplayLink != nil && !displayLinkIsViewBound)
+            caDisplayLink?.invalidate()
+            caDisplayLink = nil
+            displayLinkIsViewBound = false
+            isContinuousLoopRunning = false
+            startRenderLoop(timerOnly: stalledLinkWasScreenBound)
+        }
+    }
+
+    private var previewDisplayLinkCanTick: Bool {
+        guard let window = displayLinkView?.window else { return false }
+        return window.isVisible && !window.isMiniaturized && !NSApp.isHidden
     }
 
     /// Binds a reusable native macOS 14+ CADisplayLink to the Preview view's actual display.
     /// Kept paused (0% CPU) on static slides and resumed in <0.01 ms for transitions, video, or camera!
     public func bindDisplayLink(to view: NSView) {
+        guard !didShutDown else { return }
         displayLinkTarget.store = self
         let wasRunning = isContinuousLoopRunning
         caDisplayLink?.invalidate()
+        // The new link takes over from the timer fallback; both running would present twice per frame.
+        frameTimer?.invalidate()
+        frameTimer = nil
         let link = view.displayLink(target: displayLinkTarget, selector: #selector(DisplayLinkTarget.handleDisplayLinkTick(_:)))
         configureDisplayLinkRate(link)
         link.isPaused = !wasRunning
         link.add(to: .main, forMode: .common)
         caDisplayLink = link
+        displayLinkView = view
+        displayLinkIsViewBound = true
+        lastRenderTickAt = CACurrentMediaTime()
     }
 
     private func configureDisplayLinkRate(_ link: CADisplayLink) {
@@ -948,9 +1404,10 @@ public final class EngineStore: ObservableObject {
         isContinuousLoopRunning = false
     }
 
-    private func startRenderLoop() {
+    private func startRenderLoop(timerOnly: Bool = false) {
         // Fast path: unpause reusable window-synced CADisplayLink (zero spin-up latency, .common RunLoop mode!)
-        if let link = caDisplayLink {
+        lastRenderTickAt = CACurrentMediaTime()
+        if !timerOnly, let link = caDisplayLink, !displayLinkIsViewBound || previewDisplayLinkCanTick {
             configureDisplayLinkRate(link)
             frameTimer?.invalidate()
             frameTimer = nil
@@ -958,15 +1415,22 @@ public final class EngineStore: ObservableObject {
             isContinuousLoopRunning = true
             return
         }
+        // The preview view's window is closed / minimised / hidden: its link will not tick.
+        caDisplayLink?.invalidate()
+        caDisplayLink = nil
+        displayLinkIsViewBound = false
 
         // Screen-level CADisplayLink fallback if preview view hasn't attached to a window yet
-        if let screen = NSScreen.main {
+        if !timerOnly, let screen = NSScreen.main {
             displayLinkTarget.store = self
             let link = screen.displayLink(target: displayLinkTarget, selector: #selector(DisplayLinkTarget.handleDisplayLinkTick(_:)))
             configureDisplayLinkRate(link)
             link.isPaused = false
             link.add(to: .main, forMode: .common)
             caDisplayLink = link
+            displayLinkIsViewBound = false
+            frameTimer?.invalidate()   // never drive the loop from a link and a timer at once
+            frameTimer = nil
             isContinuousLoopRunning = true
             return
         }
@@ -1001,6 +1465,7 @@ public final class EngineStore: ObservableObject {
             stopContinuousRenderLoop()
             return
         }
+        lastRenderTickAt = CACurrentMediaTime()
         _ = prezent_render_present_frame(renderer)
         if !prezent_render_needs_continuous_present(renderer) {
             stopContinuousRenderLoop()
@@ -1032,8 +1497,8 @@ public final class EngineStore: ObservableObject {
             activeGpu = mapGpuInfo(active)
         }
         var buf = [PrezentGpuAdapterInfo](repeating: PrezentGpuAdapterInfo(), count: 16)
-        let n = prezent_render_list_gpu_adapters(renderer, &buf, Int32(buf.count))
-        gpuAdapters = (0..<Int(n)).map { mapGpuInfo(buf[$0]) }
+        let n = OperatorSafety.clampedCount(prezent_render_list_gpu_adapters(renderer, &buf, Int32(buf.count)), capacity: buf.count)
+        gpuAdapters = (0..<n).map { mapGpuInfo(buf[$0]) }
     }
 
     public func selectGpuAdapter(_ index: Int) {
@@ -1091,6 +1556,9 @@ public final class EngineStore: ObservableObject {
         if prezent_add_item_to_schedule(core, itemId, Int32(index)) == PREZENT_OK {
             refreshSchedule()
             selectScheduleItem(itemId)
+        } else {
+            // Every library now has a default schedule, so a failure here is a real storage error.
+            operatorNotice = "The item could not be added to the \(workspaceMode.scheduleLabel.lowercased())."
         }
     }
 
@@ -1314,6 +1782,8 @@ public final class EngineStore: ObservableObject {
 
     public func toggleBlackout() {
         guard let core else { return }
+        // Toggle from the core's state, not a cached flag: MIDI / the LAN remote may have changed it.
+        syncSnapshot()
         _ = prezent_set_blackout(core, !isBlackout)
         syncSnapshot()
         presentGPUFrame()
@@ -1321,19 +1791,110 @@ public final class EngineStore: ObservableObject {
 
     public func toggleLogo() {
         guard let core else { return }
+        syncSnapshot()
         _ = prezent_set_logo(core, !isLogoActive)
         syncSnapshot()
         presentGPUFrame()
     }
 
     public func toggleAudienceOutput() {
-        guard let renderer else { return }
+        guard let renderer else {
+            // Remember the request: the output opens as soon as the renderer retry succeeds.
+            audienceOutputWanted = true
+            operatorNotice = "The graphics engine has not started yet — the audience output will open on the external display as soon as it does."
+            return
+        }
+        startupAudienceOpenFailed = false
+        refreshAudienceOutputStatus()
         if isAudienceOutputOpen {
             _ = prezent_render_close_audience_output(renderer)
-            isAudienceOutputOpen = false
-        } else if prezent_render_open_audience_output(renderer, -1) == PREZENT_OK {
-            isAudienceOutputOpen = true
+            refreshAudienceOutputStatus()
+        } else {
+            openAudienceOutput(atStartup: false)
         }
+    }
+
+    public struct AttachedDisplay: Identifiable, Hashable {
+        public let id: UInt32          // CGDirectDisplayID
+        public let index: Int          // position in NSScreen.screens == the renderer's display_index
+        public let name: String
+        public let isPrimary: Bool
+    }
+
+    /// Displays the audience output can target, in the renderer's index order (NSScreen.screens; 0 = this Mac's main display).
+    public func attachedDisplays() -> [AttachedDisplay] {
+        NSScreen.screens.enumerated().map { index, screen in
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return AttachedDisplay(
+                id: number?.uint32Value ?? 0,
+                index: index,
+                name: "\(screen.localizedName) (\(Int(screen.frame.width))×\(Int(screen.frame.height)))",
+                isPrimary: index == 0
+            )
+        }
+    }
+
+    private func openAudienceOutput(atStartup: Bool) {
+        guard let renderer else {
+            audienceOutputWanted = true   // opened by the renderer retry (scheduleRendererRetry)
+            return
+        }
+        var targetIndex: Int32 = -1   // automatic: first external display
+        if audienceDisplayID != 0 {
+            if let chosen = attachedDisplays().first(where: { $0.id == audienceDisplayID }) {
+                if !chosen.isPrimary {
+                    targetIndex = Int32(chosen.index)
+                } else if !atStartup {
+                    // Covering the operator's own screen is only ever done on a confirmed request;
+                    // an unattended startup keeps to external displays (targetIndex stays -1).
+                    guard confirmOutputOnMainDisplay(chosen.name) else { return }
+                    targetIndex = Int32(chosen.index)
+                }
+            } else {
+                operatorNotice = "The display chosen for the audience output is not connected — using the first external display instead."
+            }
+        }
+        let rc = prezent_render_open_audience_output(renderer, targetIndex)
+        if rc == PREZENT_OK {
+            presentGPUFrame()
+        } else if atStartup {
+            startupAudienceOpenFailed = true   // shown as a persistent banner until the output opens
+        } else if rc == PREZENT_ERR_NOT_FOUND {
+            operatorNotice = "Audience output not opened: no second display is connected. Connect the projector and press ⌘1, or pick a display in Screens ▸ Configure Screens."
+        } else {
+            operatorNotice = "Audience output could not be opened (error \(rc.rawValue))."
+        }
+        refreshAudienceOutputStatus()
+    }
+
+    private func confirmOutputOnMainDisplay(_ name: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Show the audience output on this Mac’s main display?"
+        alert.informativeText = "\(name) is the screen you are working on. The audience output will cover it completely. Press ⌘1 to close it again."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Cover This Display")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// The renderer is the source of truth for the projector window: it can be closed, or lose its
+    /// display, without any action in this UI.
+    public func refreshAudienceOutputStatus() {
+        guard let renderer else { return }
+        var st = PrezentRenderOutputStatus()
+        guard prezent_render_get_output_status(renderer, &st) == PREZENT_OK else { return }
+        var status = AudienceOutputStatusModel()
+        status.isOpen = st.is_open != 0
+        status.displayConnected = st.display_connected != 0
+        status.isOnPrimary = st.is_on_primary != 0
+        status.displayCount = Int(st.display_count)
+        status.displayID = st.display_id
+        status.displayName = cTupleToString(st.display_name, capacity: 128)
+        if status != audienceOutputStatus { audienceOutputStatus = status }
+        if status.isOpen != isAudienceOutputOpen { isAudienceOutputOpen = status.isOpen }
+        if status.isOpen { startupAudienceOpenFailed = false }
+        let warning = OperatorSafety.audienceOutputWarning(status: status, startupOpenFailed: startupAudienceOpenFailed)
+        if warning != audienceOutputWarning { audienceOutputWarning = warning }
     }
 
     // ProPresenter F1–F7 Clear Group & Screen Actions
@@ -1378,11 +1939,16 @@ public final class EngineStore: ObservableObject {
         }
     }
 
-    public func toggleStageOutput() {
-        isStageOutputEnabled.toggle()
-        if isStageOutputEnabled && !stageServerRunning {
-            toggleStageServer()
+    public func setStageOnlyMode(_ enabled: Bool) {
+        guard let core else { return }
+        if prezent_set_stage_only_mode(core, enabled) == PREZENT_OK {
+            syncSnapshot()
+            presentGPUFrame()
         }
+    }
+
+    public func toggleStageOutput() {
+        toggleStageServer()
     }
 
     public func openSettings(tab: PrezentSettingsTab = .general) {
@@ -1390,7 +1956,33 @@ public final class EngineStore: ObservableObject {
         showSettingsSheet = true
     }
 
+    /// Whether the running renderer really implements a PREZENT_RENDER_CAP_* feature.
+    public func rendererSupports(_ capability: UInt32) -> Bool {
+        rendererCapabilities & capability != 0
+    }
+
+    public var canStreamRtmp: Bool { rendererSupports(UInt32(PREZENT_RENDER_CAP_RTMP_STREAM)) }
+    public var canRecordProgram: Bool { rendererSupports(UInt32(PREZENT_RENDER_CAP_PROGRAM_RECORDING)) }
+    public var canUseLiveCamera: Bool { rendererSupports(UInt32(PREZENT_RENDER_CAP_LIVE_CAMERA)) }
+    public var canPlayAudio: Bool { rendererSupports(UInt32(PREZENT_RENDER_CAP_AUDIO_PLAYBACK)) }
+
+    /// Tooltip for a control that is disabled because the renderer does not implement it.
+    public func unavailableReason(_ feature: String) -> String {
+        rendererCapabilities == 0 && !rendererWarning.isEmpty
+            ? "\(feature) is unavailable until the graphics engine has started."
+            : "\(feature) is not available in this version of Prezent on this Mac."
+    }
+
     public func toggleCaptureFromSettings() {
+        if captureDestination == "rtmp" && !canStreamRtmp && !productionStatus.isStreamingRtmp {
+            // Never "start" a stream nothing implements; a running recording can still be stopped.
+            if productionStatus.isRecording {
+                toggleProgramRecording()
+            } else {
+                operatorNotice = unavailableReason("RTMP streaming") + " Nothing was started — record to disk instead."
+            }
+            return
+        }
         if captureDestination == "rtmp" {
             let fullUrl = captureRtmpKey.isEmpty ? captureRtmpUrl : "\(captureRtmpUrl)/\(captureRtmpKey)"
             toggleRtmpStream(url: fullUrl)
@@ -1451,7 +2043,7 @@ public final class EngineStore: ObservableObject {
 
     public func autoMapAudioRouting() {
         var m: [String: Bool] = [:]
-        for ch in 1...audioChannelCount {
+        for ch in 1...max(1, audioChannelCount) {
             m["\(ch)_\(ch)"] = true
         }
         audioRoutingMatrix = m
@@ -1538,18 +2130,140 @@ public final class EngineStore: ObservableObject {
     }
 
     public func toggleStageServer() {
-        guard let core else { return }
-        if stageServerRunning {
-            _ = prezent_stop_stage_server(core)
-            stageServerRunning = false
-            stageServerPort = 0
-        } else {
-            var bound: UInt16 = 0
-            if prezent_start_stage_server(core, 50050, &bound) == PREZENT_OK {
-                stageServerRunning = true
-                stageServerPort = bound
+        guard core != nil, !stageServerBusy else { return }
+        let stopping = stageServerRunning
+        stageServerBusy = true
+        Task { @MainActor [weak self] in
+            // Off the main thread: stopping joins the listener thread and can take a few hundred ms.
+            let result = await self?.runCoreJob { ptr -> (ok: Bool, port: UInt16, token: String, host: String) in
+                if stopping {
+                    return (prezent_stop_stage_server(ptr) == PREZENT_OK, 0, "", "")
+                }
+                var bound: UInt16 = 0
+                guard prezent_start_stage_server(ptr, 50050, &bound) == PREZENT_OK else { return (false, 0, "", "") }
+                var tokenBuf = [CChar](repeating: 0, count: 256)
+                _ = prezent_get_remote_access_token(ptr, &tokenBuf, tokenBuf.count)
+                return (true, bound, String(cString: tokenBuf), EngineStore.primaryLanAddress())
+            }
+            guard let self else { return }
+            self.stageServerBusy = false
+            guard let result else { return }
+            if stopping {
+                if result.ok {
+                    self.stageServerRunning = false
+                    self.isStageOutputEnabled = false
+                    self.stageServerPort = 0
+                } else {
+                    self.operatorNotice = "The LAN stage / remote server could not be stopped."
+                }
+            } else if result.ok {
+                self.stageServerRunning = true
+                self.isStageOutputEnabled = true
+                self.stageServerPort = result.port
+                self.stageServerHost = result.host
+                self.remoteAccessToken = result.token
+            } else {
+                self.stageServerRunning = false
+                self.isStageOutputEnabled = false
+                self.operatorNotice = "The LAN stage / remote server could not be started (is the port in use by another copy of Prezent?)."
             }
         }
+    }
+
+    public var stageDisplayURL: String {
+        OperatorSafety.stageDisplayURL(host: stageServerHost.isEmpty ? "localhost" : stageServerHost, port: stageServerPort)
+    }
+
+    /// Full phone-remote link including the access code; empty until the server is running and the code is known.
+    public var remoteControlURL: String {
+        guard stageServerRunning, !remoteAccessToken.isEmpty else { return "" }
+        return OperatorSafety.remoteControlURL(
+            host: stageServerHost.isEmpty ? "localhost" : stageServerHost,
+            port: stageServerPort,
+            token: remoteAccessToken
+        )
+    }
+
+    public func copyToClipboard(_ text: String) {
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// Asks first: a new code immediately locks out every phone / Companion remote using the old one.
+    public func confirmAndRegenerateRemoteAccessToken() {
+        guard core != nil, !stageServerBusy else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Generate a new remote access code?"
+        alert.informativeText = "Every phone remote and Stream Deck / Companion connection using the current code will be disconnected and must be given the new link."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Generate New Code")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        stageServerBusy = true
+        Task { @MainActor [weak self] in
+            let token = await self?.runCoreJob { ptr -> String in
+                var buf = [CChar](repeating: 0, count: 256)
+                guard prezent_regenerate_remote_access_token(ptr, &buf, buf.count) == PREZENT_OK else { return "" }
+                return String(cString: buf)
+            }
+            guard let self else { return }
+            self.stageServerBusy = false
+            if let token, !token.isEmpty {
+                self.remoteAccessToken = token
+            } else {
+                self.operatorNotice = "A new remote access code could not be generated; the previous code is still in effect."
+            }
+        }
+    }
+
+    /// First non-loopback IPv4 address of an active interface, for links typed into a phone.
+    nonisolated static func primaryLanAddress() -> String {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return "" }
+        defer { freeifaddrs(list) }
+        var fallback = ""
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            let flags = Int32(entry.pointee.ifa_flags)
+            guard let addr = entry.pointee.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET),
+                  flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0 else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: host)
+            // Prefer built-in Ethernet / Wi-Fi (en*) over VPN and virtual interfaces.
+            if String(cString: entry.pointee.ifa_name).hasPrefix("en") { return ip }
+            if fallback.isEmpty { fallback = ip }
+        }
+        return fallback
+    }
+
+    /// Runs blocking core work off the main actor and counts it, so quitting never frees the
+    /// engine underneath a job that is still inside it (see shutDownForTermination).
+    private func runCoreJob<T: Sendable>(_ work: @escaping @Sendable (OpaquePointer) -> T) async -> T? {
+        guard let core, !didShutDown else { return nil }
+        let coreAddr = UInt(bitPattern: core)
+        let jobs = coreJobs
+        jobs.enter()
+        return await Task.detached(priority: .userInitiated) { () -> T? in
+            // Left on this thread the moment the core call returns: shutdown may be blocking the
+            // main thread, so it cannot wait for main-actor code to report the job as finished.
+            defer { jobs.leave() }
+            guard let ptr = OpaquePointer(bitPattern: coreAddr) else { return nil }
+            return work(ptr)
+        }.value
+    }
+
+    /// Reports how an import / export ended. A "successful" result that left content out is never
+    /// shown as a plain success (see OperatorSafety.importOutcome).
+    @discardableResult
+    private func reportImportResult(what: String, ok: Bool, message: String, warningsCount: Int = 0, itemsImported: Int? = nil) -> String {
+        let outcome = OperatorSafety.importOutcome(ok: ok, message: message, warningsCount: warningsCount, itemsImported: itemsImported)
+        let text = OperatorSafety.importNotice(what: what, outcome: outcome, message: message, warningsCount: warningsCount)
+        statusBanner = text
+        operatorNotice = text
+        return text
     }
 
     // Phase 3 Slide Navigation, Macros, Audio & Broadcast controls
@@ -1614,6 +2328,7 @@ public final class EngineStore: ObservableObject {
 
     public func toggleNdiOutput(sourceName: String = "Prezent Output") {
         guard let core else { return }
+        refreshPhase3Controls()   // toggle from the core's state, not a stale copy
         let target = !broadcastStatus.ndiSenderActive
         let rc = prezent_set_ndi_enabled(core, target, sourceName)
         if rc != PREZENT_OK && target {
@@ -1625,6 +2340,7 @@ public final class EngineStore: ObservableObject {
 
     public func toggleLiveVideoInput() {
         guard let core else { return }
+        refreshPhase3Controls()   // toggle from the core's state, not a stale copy
         _ = prezent_set_live_video_input_enabled(core, !broadcastStatus.liveVideoInputEnabled)
         refreshPhase3Controls()
         syncSnapshot()
@@ -1634,22 +2350,21 @@ public final class EngineStore: ObservableObject {
     // Phase 4: Ecosystem Formats, .pztpkg Bundles, CCLI Reporting, PCO Sync & BYOK Bible APIs
     // Streaming multi-GB .pptx and .pztpkg operations run off @MainActor (ShowEngine releases mu_ during disk I/O!)
     public func importEcosystemFile(path: String, insertAt slot: Int? = nil) {
-        guard let core else { return }
-        let coreAddr = UInt(bitPattern: core)
-        isMediaBusy = true
-        statusBanner = "Importing \(URL(fileURLWithPath: path).lastPathComponent)…"
+        guard core != nil else { return }
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        beginMediaJob()
+        statusBanner = "Importing \(fileName)…"
         Task { @MainActor [weak self] in
-            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentFormatImportResult in
+            let result = await self?.runCoreJob { ptr -> PrezentFormatImportResult in
                 var res = PrezentFormatImportResult()
-                if let ptr = OpaquePointer(bitPattern: coreAddr) {
-                    _ = prezent_import_format_file(ptr, path, &res)
-                }
+                _ = prezent_import_format_file(ptr, path, &res)
                 return res
-            }.value
+            }
             guard let self else { return }
-            self.isMediaBusy = false
+            self.endMediaJob()
+            guard let finalRes = result else { return }
             let msg = self.cTupleToString(finalRes.message, capacity: 256)
-            self.statusBanner = finalRes.ok != 0 ? msg : "Import failed: \(msg)"
+            self.reportImportResult(what: "Import of “\(fileName)”", ok: finalRes.ok != 0, message: msg, itemsImported: Int(finalRes.items_imported))
             if finalRes.ok != 0 {
                 self.refreshLibrary()
                 let firstId = self.cTupleToString(finalRes.first_item_id, capacity: 64)
@@ -1662,41 +2377,60 @@ public final class EngineStore: ObservableObject {
     }
 
     public func exportServiceBundle(to path: String, includeMedia: Bool = true) {
-        guard let core else { return }
-        let coreAddr = UInt(bitPattern: core)
-        isMediaBusy = true
-        statusBanner = "Streaming ZIP64 service bundle to \(URL(fileURLWithPath: path).lastPathComponent)…"
+        guard core != nil else { return }
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        beginMediaJob()
+        statusBanner = "Streaming ZIP64 service bundle to \(fileName)…"
         Task { @MainActor [weak self] in
-            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentBundleResult in
+            let result = await self?.runCoreJob { ptr -> PrezentBundleResult in
                 var res = PrezentBundleResult()
-                if let ptr = OpaquePointer(bitPattern: coreAddr) {
-                    _ = prezent_export_pztpkg(ptr, path, includeMedia, &res)
-                }
+                _ = prezent_export_pztpkg(ptr, path, includeMedia, &res)
                 return res
-            }.value
+            }
             guard let self else { return }
-            self.isMediaBusy = false
-            self.statusBanner = self.cTupleToString(finalRes.message, capacity: 256)
+            self.endMediaJob()
+            guard let finalRes = result else { return }
+            // A bundle that silently lacks media is found out on Sunday morning on another machine.
+            self.reportImportResult(
+                what: "Export of service bundle “\(fileName)”",
+                ok: finalRes.ok != 0,
+                message: self.cTupleToString(finalRes.message, capacity: 256)
+            )
         }
     }
 
     public func importServiceBundle(from path: String) {
         guard let core else { return }
-        let coreAddr = UInt(bitPattern: core)
-        let mediaDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrezentBundleMedia").path
-        isMediaBusy = true
-        statusBanner = "Unpacking ZIP64 service bundle \(URL(fileURLWithPath: path).lastPathComponent)…"
+        // Bundle media must outlive the session: the system temp directory is purged by macOS.
+        // One folder per import, so two bundles carrying the same file name cannot overwrite each other.
+        var dirBuf = [CChar](repeating: 0, count: 2048)
+        let storageDir = prezent_get_media_storage_dir(core, &dirBuf, dirBuf.count) == PREZENT_OK ? String(cString: dirBuf) : ""
+        guard !storageDir.isEmpty else {
+            operatorNotice = "Service bundle not imported: Prezent has no durable media folder to unpack it into."
+            return
+        }
+        let mediaDir = URL(fileURLWithPath: storageDir, isDirectory: true)
+            .appendingPathComponent("Bundles", isDirectory: true)
+            .appendingPathComponent(OperatorSafety.bundleMediaFolderName(bundlePath: path, date: Date()), isDirectory: true)
+            .path
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        beginMediaJob()
+        statusBanner = "Unpacking ZIP64 service bundle \(fileName)…"
         Task { @MainActor [weak self] in
-            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentBundleResult in
+            let result = await self?.runCoreJob { ptr -> PrezentBundleResult in
                 var res = PrezentBundleResult()
-                if let ptr = OpaquePointer(bitPattern: coreAddr) {
-                    _ = prezent_import_pztpkg(ptr, path, mediaDir, &res)
-                }
+                _ = prezent_import_pztpkg(ptr, path, mediaDir, &res)
                 return res
-            }.value
+            }
             guard let self else { return }
-            self.isMediaBusy = false
-            self.statusBanner = self.cTupleToString(finalRes.message, capacity: 256)
+            self.endMediaJob()
+            guard let finalRes = result else { return }
+            self.reportImportResult(
+                what: "Import of service bundle “\(fileName)”",
+                ok: finalRes.ok != 0,
+                message: self.cTupleToString(finalRes.message, capacity: 256),
+                itemsImported: Int(finalRes.items_count)
+            )
             if finalRes.ok != 0 {
                 self.refreshLibrary()
                 self.refreshSchedule()
@@ -1707,8 +2441,8 @@ public final class EngineStore: ObservableObject {
     public func refreshCcliUsage() {
         guard let core else { return }
         var buf = [PrezentCcliEntry](repeating: PrezentCcliEntry(), count: 128)
-        let n = prezent_list_ccli_usage(core, &buf, Int32(buf.count))
-        ccliEntries = (0..<Int(n)).map { i in
+        let n = OperatorSafety.clampedCount(prezent_list_ccli_usage(core, &buf, Int32(buf.count)), capacity: buf.count)
+        ccliEntries = (0..<n).map { i in
             let title = cTupleToString(buf[i].song_title, capacity: 256)
             let date = cTupleToString(buf[i].service_date, capacity: 16)
             return CcliUsageModel(
@@ -1723,11 +2457,23 @@ public final class EngineStore: ObservableObject {
     }
 
     public func exportCcliReport(to path: String, format: String = "csv") {
-        guard let core else { return }
-        if prezent_export_ccli_report(core, path, format) == PREZENT_OK {
-            statusBanner = "Exported CCLI usage report (\(format.uppercased())) to \(URL(fileURLWithPath: path).lastPathComponent)"
-        } else {
-            statusBanner = "Failed to export CCLI report."
+        guard core != nil else { return }
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        beginMediaJob()
+        statusBanner = "Exporting CCLI usage report (\(format.uppercased()))…"
+        Task { @MainActor [weak self] in
+            let rc = await self?.runCoreJob { ptr -> PrezentStatus in
+                prezent_export_ccli_report(ptr, path, format)
+            }
+            guard let self else { return }
+            self.endMediaJob()
+            guard let rc else { return }
+            if rc == PREZENT_OK {
+                self.statusBanner = "Exported CCLI usage report (\(format.uppercased())) to \(fileName)"
+            } else {
+                self.statusBanner = "Failed to export CCLI report."
+                self.operatorNotice = "CCLI report could not be written to “\(fileName)”."
+            }
         }
     }
 
@@ -1738,8 +2484,8 @@ public final class EngineStore: ObservableObject {
     public func refreshBibleTranslations() {
         guard let core else { return }
         var buf = [PrezentBibleTranslationSummary](repeating: PrezentBibleTranslationSummary(), count: 64)
-        let n = prezent_list_bible_translations(core, &buf, Int32(buf.count))
-        bibleTranslations = (0..<Int(n)).map { i in
+        let n = OperatorSafety.clampedCount(prezent_list_bible_translations(core, &buf, Int32(buf.count)), capacity: buf.count)
+        bibleTranslations = (0..<n).map { i in
             let b = buf[i]
             return BibleTranslationModel(
                 abbreviation: cTupleToString(b.abbreviation, capacity: 16),
@@ -1789,7 +2535,7 @@ public final class EngineStore: ObservableObject {
     }
 
     public func fetchByokBiblePassage(provider: String, apiKey: String, bibleId: String, abbrev: String, query: String) {
-        guard let core else { return }
+        guard core != nil else { return }
         let effectiveBibleId = (provider == "nlt") ? (apiKey.isEmpty ? "TEST" : apiKey) : bibleId
         var urlBuf = [CChar](repeating: 0, count: 1024)
         guard prezent_build_byok_bible_url(provider, effectiveBibleId, query, &urlBuf, urlBuf.count) == PREZENT_OK,
@@ -1804,34 +2550,60 @@ public final class EngineStore: ObservableObject {
         } else if provider == "api_bible" {
             req.setValue(apiKey, forHTTPHeaderField: "api-key")
         }
+        // Latest request wins: drop the previous fetch, and never let an old response touch the
+        // search field the operator has kept typing in.
+        scriptureFetchTask?.cancel()
+        scriptureFetchGeneration += 1
+        let generation = scriptureFetchGeneration
+        let requestedQuery = scriptureQuery
+        let requestedTranslation = scriptureTranslation
         scriptureFetchInProgress = true
         statusBanner = "Fetching \(query) (\(abbrev.uppercased())) via \(provider.uppercased())…"
-        Task {
-            defer { scriptureFetchInProgress = false }
+        scriptureFetchTask = Task { @MainActor [weak self] in
+            var outcome: (ok: Bool, message: String)?
+            var failureText = ""
             do {
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await BoundedHTTPFetch.data(for: req, maxBytes: OperatorSafety.downloadBodyLimitBytes)
                 if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-                    statusBanner = "\(abbrev.uppercased()) API returned HTTP \(http.statusCode) — check API key in Keys / Paste."
-                    scripturePreviewText = "\(abbrev.uppercased()) API returned HTTP \(http.statusCode). Verify your key or paste/import the passage offline."
-                    return
-                }
-                let body = String(data: data, encoding: .utf8) ?? ""
-                var res = PrezentBibleImportResult()
-                _ = body.withCString { cstr in
-                    prezent_ingest_byok_bible_json(core, provider, abbrev, cstr, body.utf8.count, &res)
-                }
-                let msg = cTupleToString(res.message, capacity: 256)
-                statusBanner = msg
-                if res.ok != 0 {
-                    refreshBibleTranslations()
-                    scriptureTranslation = abbrev.uppercased()
-                    scriptureQuery = query
-                    lookupScripture(allowAutoFetch: false)
-                } else {
-                    scripturePreviewText = msg
+                    failureText = "\(abbrev.uppercased()) API returned HTTP \(http.statusCode) — check API key in Keys / Paste."
+                } else if let self {
+                    // JSON parsing + SQLite caching happen in the core, off the main thread.
+                    outcome = await self.runCoreJob { ptr -> (ok: Bool, message: String) in
+                        let body = String(data: data, encoding: .utf8) ?? ""
+                        var res = PrezentBibleImportResult()
+                        _ = body.withCString { cstr in
+                            prezent_ingest_byok_bible_json(ptr, provider, abbrev, cstr, body.utf8.count, &res)
+                        }
+                        let message = withUnsafePointer(to: res.message) {
+                            $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+                        }
+                        return (res.ok != 0, message)
+                    }
                 }
             } catch {
-                statusBanner = "\(abbrev.uppercased()) fetch error: \(error.localizedDescription)"
+                failureText = "\(abbrev.uppercased()) fetch error: \(error.localizedDescription)"
+            }
+            guard let self else { return }
+            let isLatest = (generation == self.scriptureFetchGeneration)
+            if isLatest { self.scriptureFetchInProgress = false }
+            if let outcome, outcome.ok {
+                self.refreshBibleTranslations()   // the passage is cached now, whoever asked for it
+            }
+            // Superseded, cancelled, or the operator moved on: leave the field and preview alone.
+            guard isLatest, !Task.isCancelled,
+                  self.scriptureQuery == requestedQuery, self.scriptureTranslation == requestedTranslation else { return }
+            if let outcome {
+                self.statusBanner = outcome.message
+                if outcome.ok {
+                    self.scriptureTranslation = abbrev.uppercased()
+                    self.scriptureQuery = query
+                    self.lookupScripture(allowAutoFetch: false)
+                } else {
+                    self.scripturePreviewText = outcome.message
+                }
+            } else if !failureText.isEmpty {
+                self.statusBanner = failureText
+                self.scripturePreviewText = failureText + " You can also paste or import the passage offline."
             }
         }
     }
@@ -1880,23 +2652,107 @@ public final class EngineStore: ObservableObject {
 
     public func toggleProgramRecording(outputPath: String? = nil) {
         guard let core else { return }
-        if productionStatus.isRecording {
+        refreshPhase5Production()   // toggle from the core's state, not a stale copy
+        let stopping = productionStatus.isRecording
+        if stopping {
+            recordingExpected = false
             _ = prezent_stop_program_recording(core)
             statusBanner = "Stopped local program recording."
         } else {
-            let dest = outputPath ?? FileManager.default.temporaryDirectory.appendingPathComponent("Prezent_Program.mp4").path
-            _ = prezent_start_program_recording(core, dest, 8000, false)
-            statusBanner = "Recording H.264 program to \(URL(fileURLWithPath: dest).lastPathComponent)"
+            guard canRecordProgram else {
+                operatorNotice = unavailableReason("Program recording") + " Nothing is being recorded."
+                return
+            }
+            let dest: String
+            if let outputPath {
+                dest = outputPath
+            } else {
+                // A new file per recording in ~/Movies/Prezent: the temp directory is purged by
+                // macOS and a fixed name overwrote the previous service.
+                guard let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first else {
+                    operatorNotice = "Recording not started: the Movies folder could not be located."
+                    return
+                }
+                let folder = movies.appendingPathComponent("Prezent", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                } catch {
+                    operatorNotice = "Recording not started: could not create \(folder.path) (\(error.localizedDescription))."
+                    return
+                }
+                dest = folder.appendingPathComponent(OperatorSafety.programRecordingFileName(date: Date())).path
+            }
+            // The recorder writes H.264 or HEVC MP4; say so rather than silently ignoring another choice.
+            let useHevc = (captureCodec == "hevc")
+            let bitrate = UInt32(max(500, min(100_000, captureBitrateKbps)))
+            let rc = prezent_start_program_recording(core, dest, bitrate, useHevc)
+            guard rc == PREZENT_OK else {
+                operatorNotice = "Recording could not be started (error \(rc.rawValue))."
+                refreshPhase5Production()
+                return
+            }
+            lastRecordingPath = dest
+            recordingExpected = true
+            let codecNote = (captureCodec == "hevc" || captureCodec == "h264") ? "" : " (the selected codec is not available for disk recording; using H.264)"
+            statusBanner = "Recording \(useHevc ? "HEVC" : "H.264") program to \(URL(fileURLWithPath: dest).lastPathComponent)"
+            if !codecNote.isEmpty { operatorNotice = statusBanner + codecNote }
         }
         refreshPhase5Production()
+        // The renderer starts / finalises its recorder when it next presents a frame; on a static
+        // slide nothing else would trigger one.
+        presentGPUFrame()
+        if stopping {
+            postRecordingNotice("Recording stopped — finalizing")
+        }
+    }
+
+    /// The file the renderer really wrote: it never overwrites, so the name can differ from the
+    /// one that was requested. Falls back to the requested path while the renderer reports none.
+    private func actualRecordingPath() -> String {
+        if let renderer {
+            var buf = [CChar](repeating: 0, count: 2048)
+            if prezent_render_get_recording_path(renderer, &buf, buf.count) == PREZENT_OK {
+                let path = String(cString: buf)
+                if !path.isEmpty { return path }
+            }
+        }
+        return lastRecordingPath
+    }
+
+    private func postRecordingNotice(_ headline: String) {
+        let path = actualRecordingPath()
+        guard !path.isEmpty else {
+            operatorNotice = headline
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        pendingNoticeRevealPath = path   // consumed by operatorNotice.didSet
+        operatorNotice = "\(headline) “\(url.lastPathComponent)” in \(url.deletingLastPathComponent().path)."
+    }
+
+    /// "Reveal in Finder" for a finished recording; falls back to its folder if the file is gone.
+    public func revealInFinder(_ path: String) {
+        guard !path.isEmpty else { return }
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
     }
 
     public func toggleRtmpStream(url: String) {
         guard let core else { return }
+        refreshPhase5Production()
         let target = !productionStatus.isStreamingRtmp
-        let rc = prezent_set_rtmp_stream(core, target, url, 6000)
+        guard !target || canStreamRtmp else {
+            operatorNotice = unavailableReason("RTMP streaming") + " Nothing is being streamed."
+            return
+        }
+        let rc = prezent_set_rtmp_stream(core, target, url, UInt32(max(500, min(100_000, captureBitrateKbps))))
         if rc != PREZENT_OK && target {
             statusBanner = "Invalid RTMP URL (must start with rtmp:// or rtmps://)."
+            operatorNotice = statusBanner
         }
         refreshPhase5Production()
     }
@@ -1933,17 +2789,32 @@ public final class EngineStore: ObservableObject {
     }
 
     public func loadPlugin(path: String) {
-        guard let core else { return }
-        let rc = prezent_load_plugin(core, path)
-        statusBanner = rc == PREZENT_OK ? "Loaded C ABI plugin: \(URL(fileURLWithPath: path).lastPathComponent)" : "Failed to load plugin."
-        refreshPhase5Production()
+        guard core != nil else { return }
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        beginMediaJob()
+        statusBanner = "Loading plugin \(fileName)…"
+        Task { @MainActor [weak self] in
+            let rc = await self?.runCoreJob { ptr -> PrezentStatus in
+                prezent_load_plugin(ptr, path)
+            }
+            guard let self else { return }
+            self.endMediaJob()
+            guard let rc else { return }
+            if rc == PREZENT_OK {
+                self.statusBanner = "Loaded C ABI plugin: \(fileName)"
+            } else {
+                self.statusBanner = "Failed to load plugin \(fileName)."
+                self.operatorNotice = "Plugin “\(fileName)” could not be loaded."
+            }
+            self.refreshPhase5Production()
+        }
     }
 
     public func refreshPhase5Production() {
         guard let core else { return }
         var st = PrezentProductionStatus()
         if prezent_get_production_status(core, &st) == PREZENT_OK {
-            productionStatus = ProductionStatusModel(
+            let status = ProductionStatusModel(
                 isRecording: st.is_recording != 0,
                 isStreamingRtmp: st.is_streaming_rtmp != 0,
                 liveCaptionsEnabled: st.live_captions_enabled != 0,
@@ -1953,17 +2824,33 @@ public final class EngineStore: ObservableObject {
                 activeLocale: cTupleToString(st.active_locale, capacity: 16),
                 activeCaptionText: cTupleToString(st.active_caption_text, capacity: 512)
             )
+            if status != productionStatus { productionStatus = status }
+            if recordingExpected && !status.isRecording {
+                recordingExpected = false
+                postRecordingNotice("PROGRAM RECORDING HAS STOPPED — it was not stopped from this window (recorder error, disk full, or a remote). Check the file.")
+            }
         }
         var pBuf = [PrezentPluginSummary](repeating: PrezentPluginSummary(), count: 16)
         let pn = prezent_list_plugins(core, &pBuf, Int32(pBuf.count))
-        loadedPlugins = (0..<Int(pn)).map { i in
+        let plugins = (0..<OperatorSafety.clampedCount(pn, capacity: pBuf.count)).map { i in
             PluginSummaryModel(
                 id: cTupleToString(pBuf[i].id, capacity: 64),
                 name: cTupleToString(pBuf[i].name, capacity: 128),
                 version: cTupleToString(pBuf[i].version, capacity: 32),
                 author: cTupleToString(pBuf[i].author, capacity: 128),
-                eventsReceived: pBuf[i].events_received
+                eventsReceived: pBuf[i].events_received,
+                failures: pBuf[i].failures,
+                disabled: pBuf[i].disabled != 0
             )
+        }
+        if plugins != loadedPlugins {
+            // A plugin the core just switched off mid-service must not go unnoticed.
+            let alreadyDisabled = Set(loadedPlugins.filter(\.disabled).map(\.id))
+            let newlyDisabled = plugins.filter { $0.disabled && !alreadyDisabled.contains($0.id) }
+            loadedPlugins = plugins
+            if let plugin = newlyDisabled.first {
+                operatorNotice = "Plugin “\(plugin.name.isEmpty ? plugin.id : plugin.name)” was disabled after an error (\(plugin.failures) failure\(plugin.failures == 1 ? "" : "s")). The show continues without it."
+            }
         }
     }
 
@@ -2025,38 +2912,60 @@ public final class EngineStore: ObservableObject {
             statusBanner = "Invalid online song query."
             return
         }
+        guard !onlineSearchLoading else { return }
         onlineSearchLoading = true
         var req = URLRequest(url: url)
+        req.timeoutInterval = 15
         req.setValue("Prezent/1.1.0 (https://github.com/zachwilke/prezent)", forHTTPHeaderField: "User-Agent")
-        Task {
-            defer { onlineSearchLoading = false }
+        Task { @MainActor [weak self] in
+            var hits: [OnlineSongHitModel] = []
+            var failureText = ""
             do {
-                let (data, _) = try await URLSession.shared.data(for: req)
-                let body = String(data: data, encoding: .utf8) ?? ""
-                var buf = [PrezentOnlineSongHit](repeating: PrezentOnlineSongHit(), count: 24)
-                let count = body.withCString { cstr in
-                    prezent_parse_online_song_search_json(provider, cstr, body.utf8.count, &buf, Int32(buf.count))
-                }
-                onlineSongHits = (0..<Int(count)).map { i in
-                    let h = buf[i]
-                    let extId = cTupleToString(h.external_id, capacity: 64)
-                    let title = cTupleToString(h.title, capacity: 256)
-                    return OnlineSongHitModel(
-                        id: "\(provider)_\(extId)_\(i)_\(title)",
-                        provider: cTupleToString(h.provider, capacity: 24),
-                        externalId: extId,
-                        title: title,
-                        author: cTupleToString(h.author, capacity: 128),
-                        ccliNumber: cTupleToString(h.ccli_number, capacity: 32),
-                        copyright: cTupleToString(h.copyright, capacity: 256),
-                        isPublicDomain: h.is_public_domain != 0,
-                        previewLyrics: cTupleToString(h.preview_lyrics, capacity: 4096)
-                    )
-                }
-                statusBanner = onlineSongHits.isEmpty ? "No online matches found for '\(trimmed)'." : "Found \(onlineSongHits.count) online song(s)."
+                let (data, _) = try await BoundedHTTPFetch.data(for: req, maxBytes: OperatorSafety.downloadBodyLimitBytes)
+                // Pure parser (no engine handle): run it off the main thread.
+                hits = await Task.detached(priority: .userInitiated) {
+                    EngineStore.parseOnlineSongHits(provider: provider, data: data)
+                }.value
             } catch {
-                statusBanner = "Online search error: \(error.localizedDescription)"
+                failureText = "Online search error: \(error.localizedDescription)"
             }
+            guard let self else { return }
+            self.onlineSearchLoading = false
+            if failureText.isEmpty {
+                self.onlineSongHits = hits
+                self.statusBanner = hits.isEmpty ? "No online matches found for '\(trimmed)'." : "Found \(hits.count) online song(s)."
+            } else {
+                self.statusBanner = failureText
+            }
+        }
+    }
+
+    nonisolated private static func parseOnlineSongHits(provider: String, data: Data) -> [OnlineSongHitModel] {
+        func text<T>(_ tuple: T, _ capacity: Int) -> String {
+            withUnsafePointer(to: tuple) {
+                $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+            }
+        }
+        let body = String(data: data, encoding: .utf8) ?? ""
+        var buf = [PrezentOnlineSongHit](repeating: PrezentOnlineSongHit(), count: 24)
+        let count = body.withCString { cstr in
+            prezent_parse_online_song_search_json(provider, cstr, body.utf8.count, &buf, Int32(buf.count))
+        }
+        return (0..<OperatorSafety.clampedCount(count, capacity: buf.count)).map { i in
+            let h = buf[i]
+            let extId = text(h.external_id, 64)
+            let title = text(h.title, 256)
+            return OnlineSongHitModel(
+                id: "\(provider)_\(extId)_\(i)_\(title)",
+                provider: text(h.provider, 24),
+                externalId: extId,
+                title: title,
+                author: text(h.author, 128),
+                ccliNumber: text(h.ccli_number, 32),
+                copyright: text(h.copyright, 256),
+                isPublicDomain: h.is_public_domain != 0,
+                previewLyrics: text(h.preview_lyrics, 4096)
+            )
         }
     }
 
@@ -2117,9 +3026,11 @@ public final class EngineStore: ObservableObject {
         showLyricEditor = true
     }
 
-    public func openExistingSongInLyricEditor(itemId: String) {
+    public func openExistingSongInLyricEditor(itemId: String, item: LibraryItemModel? = nil) {
         let slides = fetchSlides(for: itemId)
-        let meta = libraryItems.first { $0.id == itemId }
+        // A search hit may lie outside the listed page; without its metadata the song would be
+        // re-saved as "Edited Song" with no author / CCLI number.
+        let meta = item ?? libraryItems.first { $0.id == itemId }
         var lines: [String] = []
         var lastLabel = ""
         for sl in slides {
@@ -2139,35 +3050,50 @@ public final class EngineStore: ObservableObject {
         )
     }
 
-    public func extractLyricsFromHtml(url: String, htmlOrText: String) -> ExtractedWebLyricsModel {
+    /// Pure (no engine handle), so it may run on any thread.
+    nonisolated public static func extractLyricsFromHtml(url: String, htmlOrText: String) -> ExtractedWebLyricsModel {
+        func text<T>(_ tuple: T, _ capacity: Int) -> String {
+            withUnsafePointer(to: tuple) {
+                $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+            }
+        }
         var res = PrezentExtractedWebLyrics()
-        var lyricsBuf = [CChar](repeating: 0, count: 32768)
+        // The core truncates to the buffer without reporting it; extracted lyrics are never
+        // longer than the page they came from.
+        var lyricsBuf = [CChar](repeating: 0, count: htmlOrText.utf8.count + 4096)
         _ = htmlOrText.withCString { cHtml in
             prezent_extract_lyrics_from_web_html(url, cHtml, htmlOrText.utf8.count, &res, &lyricsBuf, lyricsBuf.count)
         }
         return ExtractedWebLyricsModel(
             ok: res.ok != 0,
             blockedByCaptcha: res.blocked_by_captcha != 0,
-            title: cTupleToString(res.title, capacity: 256),
-            author: cTupleToString(res.author, capacity: 128),
-            ccliNumber: cTupleToString(res.ccli_number, capacity: 32),
-            copyright: cTupleToString(res.copyright, capacity: 256),
-            sourceHost: cTupleToString(res.source_host, capacity: 128),
-            extractionMethod: cTupleToString(res.extraction_method, capacity: 48),
-            message: cTupleToString(res.message, capacity: 256),
+            title: text(res.title, 256),
+            author: text(res.author, 128),
+            ccliNumber: text(res.ccli_number, 32),
+            copyright: text(res.copyright, 256),
+            sourceHost: text(res.source_host, 128),
+            extractionMethod: text(res.extraction_method, 48),
+            message: text(res.message, 256),
             lyrics: String(cString: lyricsBuf)
         )
     }
 
+    /// Pure URL check from the core; also used to vet every redirect hop of a lyric fetch.
+    nonisolated private static func validatedPublicURL(_ raw: String) -> URL? {
+        // Sized from the input so a long URL is never silently cut into a different address.
+        var normBuf = [CChar](repeating: 0, count: raw.utf8.count * 3 + 64)
+        guard prezent_validate_public_url(raw, &normBuf, normBuf.count) == PREZENT_OK else { return nil }
+        return URL(string: String(cString: normBuf))
+    }
+
     public func fetchLyricsFromUrl(_ rawUrl: String) {
+        guard !editorFetchingUrl else { return }
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             editorStatusMessage = "Enter a public http:// or https:// website URL."
             return
         }
-        var normBuf = [CChar](repeating: 0, count: 2048)
-        guard prezent_validate_public_url(trimmed, &normBuf, normBuf.count) == PREZENT_OK,
-              let url = URL(string: String(cString: normBuf)) else {
+        guard let url = Self.validatedPublicURL(trimmed) else {
             editorStatusMessage = "Invalid or non-public URL. Enter a public http:// or https:// webpage."
             return
         }
@@ -2176,6 +3102,7 @@ public final class EngineStore: ObservableObject {
         editorFetchingUrl = true
         editorBlockedByCaptcha = false
         editorStatusMessage = "Fetching \(url.host ?? url.absoluteString)…"
+        let lyricsAtRequest = editorLyrics
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
@@ -2183,52 +3110,89 @@ public final class EngineStore: ObservableObject {
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Prezent/1.3", forHTTPHeaderField: "User-Agent")
 
-        Task {
-            defer { editorFetchingUrl = false }
+        Task { @MainActor [weak self] in
+            var extracted: ExtractedWebLyricsModel?
+            var httpStatus = 0
+            var failureText = ""
             do {
-                let (data, response) = try await URLSession.shared.data(for: req)
+                // A public page may redirect to a LAN / loopback address: vet every hop.
+                let (data, response) = try await BoundedHTTPFetch.data(
+                    for: req,
+                    maxBytes: OperatorSafety.downloadBodyLimitBytes,
+                    allowRedirect: { target in EngineStore.validatedPublicURL(target.absoluteString) != nil }
+                )
                 if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-                    editorBlockedByCaptcha = (http.statusCode == 403 || http.statusCode == 429)
-                    editorStatusMessage = "Website returned HTTP \(http.statusCode). If it blocks direct fetching, open the page in your browser, copy the lyrics, and paste them below."
-                    return
-                }
-                let rawBody = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .isoLatin1)
-                    ?? ""
-                let extracted = extractLyricsFromHtml(url: url.absoluteString, htmlOrText: rawBody)
-                editorBlockedByCaptcha = extracted.blockedByCaptcha
-                editorStatusMessage = extracted.message
-                if extracted.ok {
-                    editorTitle = extracted.title
-                    editorAuthor = extracted.author
-                    editorCcliNumber = extracted.ccliNumber
-                    editorCopyright = extracted.copyright
-                    editorSourceOrigin = extracted.sourceHost.isEmpty ? "web_url" : extracted.sourceHost
-                    editorLyrics = extracted.lyrics
-                    statusBanner = extracted.message
+                    httpStatus = http.statusCode
+                } else {
+                    extracted = await Task.detached(priority: .userInitiated) {
+                        let rawBody = String(data: data, encoding: .utf8)
+                            ?? String(data: data, encoding: .isoLatin1)
+                            ?? ""
+                        return EngineStore.extractLyricsFromHtml(url: url.absoluteString, htmlOrText: rawBody)
+                    }.value
                 }
             } catch {
-                editorStatusMessage = "Could not fetch URL: \(error.localizedDescription)"
+                failureText = "Could not fetch URL: \(error.localizedDescription)"
             }
+            guard let self else { return }
+            self.editorFetchingUrl = false
+            if httpStatus != 0 {
+                self.editorBlockedByCaptcha = (httpStatus == 403 || httpStatus == 429)
+                self.editorStatusMessage = "Website returned HTTP \(httpStatus). If it blocks direct fetching, open the page in your browser, copy the lyrics, and paste them below."
+                return
+            }
+            guard let extracted else {
+                self.editorStatusMessage = failureText
+                return
+            }
+            self.editorBlockedByCaptcha = extracted.blockedByCaptcha
+            self.editorStatusMessage = extracted.message
+            guard extracted.ok else { return }
+            // The page arrived late: never replace lyrics the operator typed or loaded meanwhile.
+            guard self.editorLyrics == lyricsAtRequest, self.editorUrlInput == url.absoluteString else {
+                self.editorStatusMessage = "Fetched lyrics were not applied because the editor text changed while the page was loading. Fetch again to replace it."
+                return
+            }
+            self.editorTitle = extracted.title
+            self.editorAuthor = extracted.author
+            self.editorCcliNumber = extracted.ccliNumber
+            self.editorCopyright = extracted.copyright
+            self.editorSourceOrigin = extracted.sourceHost.isEmpty ? "web_url" : extracted.sourceHost
+            self.editorLyrics = extracted.lyrics
+            self.statusBanner = extracted.message
         }
     }
 
     public func applyLyricFormatting(flags: UInt32) {
         let raw = editorLyrics
         guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        var outBuf = [CChar](repeating: 0, count: 16384)
+        // prezent_format_lyrics returns OK even when it truncates to the buffer, and the result
+        // replaces the editor text — so the buffer must always be big enough for the whole song.
+        var outBuf = [CChar](repeating: 0, count: raw.utf8.count * 2 + 4096)
         let rc = raw.withCString { cstr in
             prezent_format_lyrics(cstr, raw.utf8.count, flags, Int32(editorMaxLinesPerSlide), &outBuf, outBuf.count)
         }
-        if rc == PREZENT_OK {
-            editorLyrics = String(cString: outBuf)
-            editorStatusMessage = "Formatted lyrics for projection (\(editorMaxLinesPerSlide) lines/slide)."
+        guard rc == PREZENT_OK else {
+            editorStatusMessage = "Formatting failed; your lyrics were left unchanged."
+            return
         }
+        let formatted = String(cString: outBuf)
+        // A full buffer means the output was cut: keep the operator's text rather than a shortened song.
+        guard formatted.utf8.count < outBuf.count - 1 else {
+            editorStatusMessage = "Formatting was skipped because the result would have been truncated; your lyrics were left unchanged."
+            return
+        }
+        editorLyrics = formatted
+        editorStatusMessage = "Formatted lyrics for projection (\(editorMaxLinesPerSlide) lines/slide)."
     }
 
     @discardableResult
     public func saveEditedSong(addToSchedule: Bool) -> Bool {
-        guard let core else { return false }
+        guard let core else {
+            // Reachable from the menu while the library-failure screen is up: say why, keep the text.
+            editorStatusMessage = "No library is open yet — choose how to continue in the main window, then save again."
+            return false
+        }
         let trimmedLyrics = editorLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedLyrics.isEmpty else {
             editorStatusMessage = "Add or fetch some lyrics before saving."
@@ -2276,8 +3240,8 @@ public final class EngineStore: ObservableObject {
     public func refreshPhase3Controls() {
         guard let core else { return }
         var mBuf = [PrezentMacroSummary](repeating: PrezentMacroSummary(), count: 32)
-        let mn = prezent_list_macros(core, &mBuf, Int32(mBuf.count))
-        macros = (0..<Int(mn)).map { i in
+        let mn = OperatorSafety.clampedCount(prezent_list_macros(core, &mBuf, Int32(mBuf.count)), capacity: mBuf.count)
+        macros = (0..<mn).map { i in
             MacroModel(
                 id: cTupleToString(mBuf[i].id, capacity: 64),
                 name: cTupleToString(mBuf[i].name, capacity: 128),
@@ -2287,8 +3251,8 @@ public final class EngineStore: ObservableObject {
         }
 
         var bBuf = [PrezentAudioBusSummary](repeating: PrezentAudioBusSummary(), count: 16)
-        let bn = prezent_list_audio_buses(core, &bBuf, Int32(bBuf.count))
-        audioBuses = (0..<Int(bn)).map { i in
+        let bn = OperatorSafety.clampedCount(prezent_list_audio_buses(core, &bBuf, Int32(bBuf.count)), capacity: bBuf.count)
+        audioBuses = (0..<bn).map { i in
             AudioBusModel(
                 id: cTupleToString(bBuf[i].id, capacity: 64),
                 name: cTupleToString(bBuf[i].name, capacity: 128),
@@ -2300,8 +3264,8 @@ public final class EngineStore: ObservableObject {
         }
 
         var tBuf = [PrezentAudioTrackSummary](repeating: PrezentAudioTrackSummary(), count: 64)
-        let tn = prezent_list_audio_tracks(core, &tBuf, Int32(tBuf.count))
-        audioTracks = (0..<Int(tn)).map { i in
+        let tn = OperatorSafety.clampedCount(prezent_list_audio_tracks(core, &tBuf, Int32(tBuf.count)), capacity: tBuf.count)
+        audioTracks = (0..<tn).map { i in
             AudioTrackModel(
                 id: cTupleToString(tBuf[i].id, capacity: 64),
                 playlistName: cTupleToString(tBuf[i].playlist_name, capacity: 128),
@@ -2332,7 +3296,7 @@ public final class EngineStore: ObservableObject {
         guard let core else { return }
         var buf = [PrezentTimerSummary](repeating: PrezentTimerSummary(), count: 16)
         let n = prezent_list_timers(core, &buf, Int32(buf.count))
-        timers = (0..<Int(n)).map { i in
+        let list = (0..<OperatorSafety.clampedCount(n, capacity: buf.count)).map { i in
             let t = buf[i]
             return TimerModel(
                 id: cTupleToString(t.id, capacity: 64),
@@ -2342,13 +3306,15 @@ public final class EngineStore: ObservableObject {
                 formattedTime: cTupleToString(t.formatted_time, capacity: 32)
             )
         }
+        // Polled at 3 Hz while a timer runs; the text only changes once a second.
+        if list != timers { timers = list }
     }
 
     public func refreshPhase2Controls() {
         guard let core else { return }
         var sBuf = [PrezentScreenSummary](repeating: PrezentScreenSummary(), count: 16)
-        let sn = prezent_list_screens(core, &sBuf, Int32(sBuf.count))
-        screens = (0..<Int(sn)).map { i in
+        let sn = OperatorSafety.clampedCount(prezent_list_screens(core, &sBuf, Int32(sBuf.count)), capacity: sBuf.count)
+        screens = (0..<sn).map { i in
             ScreenModel(
                 id: cTupleToString(sBuf[i].id, capacity: 64),
                 name: cTupleToString(sBuf[i].name, capacity: 128),
@@ -2357,8 +3323,8 @@ public final class EngineStore: ObservableObject {
         }
 
         var lBuf = [PrezentLookSummary](repeating: PrezentLookSummary(), count: 16)
-        let ln = prezent_list_looks(core, &lBuf, Int32(lBuf.count))
-        looks = (0..<Int(ln)).map { i in
+        let ln = OperatorSafety.clampedCount(prezent_list_looks(core, &lBuf, Int32(lBuf.count)), capacity: lBuf.count)
+        looks = (0..<ln).map { i in
             LookModel(
                 id: cTupleToString(lBuf[i].id, capacity: 64),
                 name: cTupleToString(lBuf[i].name, capacity: 128),
@@ -2367,8 +3333,8 @@ public final class EngineStore: ObservableObject {
         }
 
         var pBuf = [PrezentPropSummary](repeating: PrezentPropSummary(), count: 32)
-        let pn = prezent_list_props(core, &pBuf, Int32(pBuf.count))
-        props = (0..<Int(pn)).map { i in
+        let pn = OperatorSafety.clampedCount(prezent_list_props(core, &pBuf, Int32(pBuf.count)), capacity: pBuf.count)
+        props = (0..<pn).map { i in
             PropModel(
                 id: cTupleToString(pBuf[i].id, capacity: 64),
                 name: cTupleToString(pBuf[i].name, capacity: 128),
@@ -2383,10 +3349,10 @@ public final class EngineStore: ObservableObject {
     public func refreshScriptureSuggestions() {
         guard let core else { return }
         var buf = [PrezentScriptureSuggestion](repeating: PrezentScriptureSuggestion(), count: 16)
-        let count = prezent_suggest_scripture(core, scriptureTranslation, scriptureQuery, &buf, Int32(buf.count))
+        let count = OperatorSafety.clampedCount(prezent_suggest_scripture(core, scriptureTranslation, scriptureQuery, &buf, Int32(buf.count)), capacity: buf.count)
         var out: [ScriptureSuggestionModel] = []
         out.reserveCapacity(Int(count))
-        for i in 0..<Int(count) {
+        for i in 0..<count {
             let s = buf[i]
             let kind = ScriptureSuggestionKind(rawValue: Int(s.kind)) ?? .verse
             let abb = cTupleToString(s.bible_abbrev, capacity: 16)
@@ -2432,8 +3398,9 @@ public final class EngineStore: ObservableObject {
         // Always update fuzzy book, reference, and verse autocomplete suggestions in < 1 ms
         refreshScriptureSuggestions()
 
-        var refBuf = [CChar](repeating: 0, count: 128)
-        var textBuf = [CChar](repeating: 0, count: 2048)
+        var refBuf = [CChar](repeating: 0, count: 256)
+        // Large enough for a whole chapter: a 2 KB buffer silently cut long passages in the preview.
+        var textBuf = [CChar](repeating: 0, count: 65536)
         let status = prezent_lookup_scripture_text(
             core,
             scriptureTranslation,
@@ -2509,66 +3476,146 @@ public final class EngineStore: ObservableObject {
     }
 
     public func importBibleFile(path: String) {
-        guard let core else { return }
-        var res = PrezentBibleImportResult()
-        _ = prezent_import_bible_file(core, path, nil, nil, &res)
-        let msg = cTupleToString(res.message, capacity: 256)
-        let abbrev = cTupleToString(res.abbreviation, capacity: 32)
-        statusBanner = res.ok != 0 ? "Bible imported (\(abbrev)): \(msg)" : "Bible import failed: \(msg)"
-        if res.ok != 0 && !abbrev.isEmpty {
-            refreshBibleTranslations()
-            scriptureTranslation = abbrev
-            lookupScripture(allowAutoFetch: false)
+        guard core != nil else { return }
+        guard !bibleImportInProgress else {
+            statusBanner = "A Bible import is already running — please wait for it to finish."
+            return
+        }
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        bibleImportInProgress = true
+        statusBanner = "Importing Bible \(fileName)…"
+        Task { @MainActor [weak self] in
+            // A full Bible is ~31,000 verses of parsing and inserts: never on the main thread.
+            let res = await self?.runCoreJob { ptr -> PrezentBibleImportResult in
+                var res = PrezentBibleImportResult()
+                _ = prezent_import_bible_file(ptr, path, nil, nil, &res)
+                return res
+            }
+            guard let self else { return }
+            self.bibleImportInProgress = false
+            guard let res else { return }
+            let msg = self.cTupleToString(res.message, capacity: 256)
+            let abbrev = self.cTupleToString(res.abbreviation, capacity: 32)
+            self.statusBanner = res.ok != 0 ? "Bible imported (\(abbrev)): \(msg)" : "Bible import failed: \(msg)"
+            if res.ok == 0 {
+                self.operatorNotice = "Bible import failed (\(fileName)): \(msg)"
+            }
+            if res.ok != 0 && !abbrev.isEmpty {
+                self.refreshBibleTranslations()
+                self.scriptureTranslation = abbrev
+                self.lookupScripture(allowAutoFetch: false)
+            }
         }
     }
 
     public func scanMigrationFolder(source: String, path: String) {
-        var scan = PrezentMigrationScan()
-        if source == "propresenter" {
-            _ = prezent_scan_propresenter_workspace(path, &scan)
-        } else {
-            _ = prezent_scan_easyworship_workspace(path, &scan)
+        // One scan at a time, newest request wins: flipping the source picker must not queue up
+        // a pile of recursive folder walks, and a slow old scan must not overwrite a newer result.
+        if migrationScanInProgress {
+            pendingMigrationScan = (source, path)
+            return
         }
-        migrationScan = MigrationScanModel(
-            found: scan.found != 0,
-            sourceKind: cTupleToString(scan.source_kind, capacity: 32),
-            presentations: Int(scan.presentations_count),
-            libraries: Int(scan.libraries_count),
-            playlists: Int(scan.playlists_count),
-            themes: Int(scan.themes_count),
-            media: Int(scan.media_count),
-            summary: cTupleToString(scan.summary, capacity: 512)
-        )
+        migrationScanInProgress = true
+        Task { @MainActor [weak self] in
+            // Pure functions (no engine handle): safe on any thread.
+            let scan = await Task.detached(priority: .userInitiated) { () -> PrezentMigrationScan in
+                var scan = PrezentMigrationScan()
+                if source == "propresenter" {
+                    _ = prezent_scan_propresenter_workspace(path, &scan)
+                } else {
+                    _ = prezent_scan_easyworship_workspace(path, &scan)
+                }
+                return scan
+            }.value
+            guard let self else { return }
+            self.migrationScanInProgress = false
+            if let next = self.pendingMigrationScan {
+                self.pendingMigrationScan = nil
+                self.scanMigrationFolder(source: next.source, path: next.path)
+                return
+            }
+            self.migrationScan = MigrationScanModel(
+                found: scan.found != 0,
+                sourceKind: self.cTupleToString(scan.source_kind, capacity: 32),
+                presentations: Int(scan.presentations_count),
+                libraries: Int(scan.libraries_count),
+                playlists: Int(scan.playlists_count),
+                themes: Int(scan.themes_count),
+                media: Int(scan.media_count),
+                summary: self.cTupleToString(scan.summary, capacity: 512)
+            )
+        }
     }
 
     public func runMigrationImport(source: String, path: String) {
-        guard let core else { return }
-        var res = PrezentMigrationResult()
-        if source == "propresenter" {
-            _ = prezent_import_propresenter_workspace(core, path, &res)
-        } else {
-            _ = prezent_import_easyworship_workspace(core, path, &res)
-        }
-        migrationStatusMessage = cTupleToString(res.message, capacity: 512)
-        if res.ok != 0 {
-            refreshLibrary()
-            refreshSchedule()
+        guard core != nil, !migrationImportInProgress else { return }
+        migrationImportInProgress = true
+        migrationStatusMessage = "Importing… large libraries can take a few minutes. Prezent stays usable meanwhile."
+        Task { @MainActor [weak self] in
+            let res = await self?.runCoreJob { ptr -> PrezentMigrationResult in
+                var res = PrezentMigrationResult()
+                if source == "propresenter" {
+                    _ = prezent_import_propresenter_workspace(ptr, path, &res)
+                } else {
+                    _ = prezent_import_easyworship_workspace(ptr, path, &res)
+                }
+                return res
+            }
+            guard let self else { return }
+            self.migrationImportInProgress = false
+            guard let res else {
+                self.migrationStatusMessage = "Import could not be started."
+                return
+            }
+            // Also as a notice: the wizard may have been closed while the import ran.
+            self.migrationStatusMessage = self.reportImportResult(
+                what: source == "propresenter" ? "ProPresenter import" : "EasyWorship import",
+                ok: res.ok != 0,
+                message: self.cTupleToString(res.message, capacity: 512),
+                warningsCount: Int(res.warnings_count),
+                itemsImported: Int(res.items_imported)
+            )
+            if res.ok != 0 {
+                self.refreshLibrary()
+                self.refreshSchedule()
+            }
         }
     }
 
     public func presentGPUFrame() {
         guard let renderer else { return }
+        if let core { lastPresentedStateRevision = prezent_get_state_revision(core) }
         _ = prezent_render_present_frame(renderer)
         ensureContinuousLoopIfNeeded()
     }
 
     public func refreshLibrary() {
-        guard let core else { return }
-        var buf = [PrezentLibraryItemSummary](repeating: PrezentLibraryItemSummary(), count: 250)
-        let n = prezent_search_library_items(core, librarySearchQuery, &buf, Int32(buf.count))
+        guard core != nil else { return }
+        let rows = searchLibraryItems(librarySearchQuery, limit: Self.libraryPageSize)
+        libraryItems = rows
+        let truncated = rows.count >= Self.libraryPageSize
+        if truncated != libraryListIsTruncated { libraryListIsTruncated = truncated }
+    }
+
+    /// Debounced refresh for search-as-you-type fields (one FTS query per pause, not per keystroke).
+    public func librarySearchQueryChanged() {
+        librarySearchDebounce?.cancel()
+        librarySearchDebounce = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            self?.refreshLibrary()
+        }
+    }
+
+    /// Searches the whole library in the core (SQLite FTS), not just the rows currently listed.
+    public func searchLibraryItems(_ query: String, limit: Int) -> [LibraryItemModel] {
+        guard let core, limit > 0 else { return [] }
+        var buf = [PrezentLibraryItemSummary](repeating: PrezentLibraryItemSummary(), count: limit)
+        let n = prezent_search_library_items(core, query, &buf, Int32(buf.count))
+        let count = OperatorSafety.clampedCount(n, capacity: buf.count)
         var list: [LibraryItemModel] = []
-        list.reserveCapacity(Int(n))
-        for i in 0..<Int(n) {
+        list.reserveCapacity(count)
+        for i in 0..<count {
             let item = buf[i]
             list.append(LibraryItemModel(
                 id: cTupleToString(item.item_id, capacity: 64),
@@ -2580,7 +3627,7 @@ public final class EngineStore: ObservableObject {
                 sourceOrigin: cTupleToString(item.source_origin, capacity: 32)
             ))
         }
-        libraryItems = list
+        return list
     }
 
     private func refreshAll() {
@@ -2601,7 +3648,7 @@ public final class EngineStore: ObservableObject {
 
     private func refreshSchedule() {
         guard let core else { return }
-        let count = prezent_get_schedule_item_count(core)
+        let count = max(0, prezent_get_schedule_item_count(core))
         var list: [ScheduleItemModel] = []
         list.reserveCapacity(Int(count))
         var seenCount: [String: Int] = [:]
@@ -2629,21 +3676,32 @@ public final class EngineStore: ObservableObject {
 
     private func fetchSlides(for itemId: String) -> [SlideModel] {
         guard let core, !itemId.isEmpty else { return [] }
-        let count = prezent_get_item_slide_count(core, itemId)
+        let count = max(0, prezent_get_item_slide_count(core, itemId))
         var slides: [SlideModel] = []
         slides.reserveCapacity(Int(count))
         for i in 0..<count {
             var labelBuf = [CChar](repeating: 0, count: 64)
             var colorBuf = [CChar](repeating: 0, count: 16)
-            var textBuf = [CChar](repeating: 0, count: 2048)
-            if prezent_get_item_slide_summary(
-                core, itemId, i,
-                &labelBuf, labelBuf.count,
-                &colorBuf, colorBuf.count,
-                &textBuf, textBuf.count
-            ) == PREZENT_OK {
-                var mediaBuf = [CChar](repeating: 0, count: 512)
-                var notesBuf = [CChar](repeating: 0, count: 512)
+            // The core truncates to the buffer without saying so, and this text is what the Lyric
+            // Editor re-saves: grow until the slide fits instead of silently cutting a long slide.
+            var textCap = 4096
+            var text = ""
+            var found = false
+            while true {
+                var textBuf = [CChar](repeating: 0, count: textCap)
+                found = prezent_get_item_slide_summary(
+                    core, itemId, i,
+                    &labelBuf, labelBuf.count,
+                    &colorBuf, colorBuf.count,
+                    &textBuf, textBuf.count
+                ) == PREZENT_OK
+                text = String(cString: textBuf)
+                if !found || text.utf8.count < textCap - 1 || textCap >= 1 << 20 { break }
+                textCap *= 4
+            }
+            if found {
+                var mediaBuf = [CChar](repeating: 0, count: 2048)
+                var notesBuf = [CChar](repeating: 0, count: 8192)
                 _ = prezent_get_item_slide_media_and_notes(
                     core, itemId, i,
                     &mediaBuf, mediaBuf.count,
@@ -2655,7 +3713,7 @@ public final class EngineStore: ObservableObject {
                     index: Int(i),
                     groupLabel: String(cString: labelBuf),
                     groupColorHex: String(cString: colorBuf),
-                    text: String(cString: textBuf),
+                    text: text,
                     mediaPath: String(cString: mediaBuf),
                     notes: String(cString: notesBuf)
                 ))
@@ -2680,14 +3738,29 @@ public final class EngineStore: ObservableObject {
             let newMediaPath = cTupleToString(snap.active_media_path, capacity: 512)
             if newMediaPath != activeMediaPath {
                 activeMediaPath = newMediaPath
-                if newMediaPath.isEmpty {
-                    activeMediaFileSizeText = ""
-                } else if let attrs = try? FileManager.default.attributesOfItem(atPath: newMediaPath),
-                          let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 {
-                    activeMediaFileSizeText = ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
-                } else {
-                    activeMediaFileSizeText = ""
+                activeMediaFileSizeText = ""
+                mediaStatGeneration &+= 1
+                let gen = mediaStatGeneration
+                if !newMediaPath.isEmpty {
+                    // Never stat media paths synchronously on @MainActor (dead SMB/NFS shares can stall 30–60 s).
+                    mediaStatQueue.async { [weak self] in
+                        var formatted = ""
+                        if let attrs = try? FileManager.default.attributesOfItem(atPath: newMediaPath),
+                           let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 {
+                            formatted = ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
+                        }
+                        Task { @MainActor [weak self] in
+                            guard let self, self.mediaStatGeneration == gen, self.activeMediaPath == newMediaPath else { return }
+                            self.activeMediaFileSizeText = formatted
+                        }
+                    }
                 }
+            }
+            let coreStageOnly = prezent_get_stage_only_mode(core)
+            if coreStageOnly != slideDestinationStageOnly {
+                syncingStageOnlyFromCore = true
+                slideDestinationStageOnly = coreStageOnly
+                syncingStageOnlyFromCore = false
             }
             let newPreviewItemId = cTupleToString(snap.preview_item_id, capacity: 64)
             if newPreviewItemId != previewItemId { previewItemId = newPreviewItemId }
@@ -2697,29 +3770,31 @@ public final class EngineStore: ObservableObject {
             if newPreviewText != previewSlideText { previewSlideText = newPreviewText }
             if snap.is_blackout != isBlackout { isBlackout = snap.is_blackout }
             if snap.is_logo_active != isLogoActive { isLogoActive = snap.is_logo_active }
+            if snap.mask_enabled != isMaskEnabled { isMaskEnabled = snap.mask_enabled }
             if liveItemChanged || liveSlides.isEmpty {
-                liveSlides = fetchSlides(for: liveItemId)
+                let slides = fetchSlides(for: liveItemId)
+                if slides != liveSlides { liveSlides = slides }
             }
         }
     }
 
     // MARK: - PowerPoint Import, High-Refresh Video Engine, ProPresenter MIDI & Blackmagic Design (ABI v10)
     public func importPowerPoint(path: String, addToSchedule: Bool = true) {
-        guard let core else { return }
-        let coreAddr = UInt(bitPattern: core)
-        isMediaBusy = true
-        statusBanner = "Importing PowerPoint \(URL(fileURLWithPath: path).lastPathComponent)…"
+        guard core != nil else { return }
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        beginMediaJob()
+        statusBanner = "Importing PowerPoint \(fileName)…"
         Task { @MainActor [weak self] in
-            let finalRes = await Task.detached(priority: .userInitiated) { () -> PrezentFormatImportResult in
+            let result = await self?.runCoreJob { ptr -> PrezentFormatImportResult in
                 var res = PrezentFormatImportResult()
-                if let ptr = OpaquePointer(bitPattern: coreAddr) {
-                    _ = prezent_import_format_file(ptr, path, &res)
-                }
+                _ = prezent_import_format_file(ptr, path, &res)
                 return res
-            }.value
+            }
             guard let self else { return }
-            self.isMediaBusy = false
+            self.endMediaJob()
+            guard let finalRes = result else { return }
             let msg = self.cTupleToString(finalRes.message, capacity: 256)
+            self.reportImportResult(what: "PowerPoint import of “\(fileName)”", ok: finalRes.ok != 0, message: msg, itemsImported: Int(finalRes.items_imported))
             if finalRes.ok != 0 {
                 let itemId = self.cTupleToString(finalRes.first_item_id, capacity: 64)
                 self.refreshLibrary()
@@ -2727,9 +3802,6 @@ public final class EngineStore: ObservableObject {
                     self.addLibraryItemToSchedule(itemId, at: -1)
                     self.selectScheduleItem(itemId)
                 }
-                self.statusBanner = msg.isEmpty ? "Imported PowerPoint deck." : msg
-            } else {
-                self.statusBanner = msg.isEmpty ? "Unable to import PowerPoint file." : msg
             }
         }
     }
@@ -2738,24 +3810,26 @@ public final class EngineStore: ObservableObject {
         guard let renderer else { return }
         var cfg = PrezentVideoPlaybackConfig()
         if prezent_render_get_video_config(renderer, &cfg) == PREZENT_OK {
-            videoConfig = VideoPlaybackConfigModel(
+            let config = VideoPlaybackConfigModel(
                 targetRefreshHz: Int(cfg.target_refresh_hz),
                 highQuality10Bit: cfg.high_quality_10bit != 0,
                 vsyncEnabled: cfg.vsync_enabled != 0,
                 hwVideoDecode: cfg.hw_video_decode != 0,
                 lowLatencyTripleBuffer: cfg.low_latency_triple_buffer != 0
             )
+            if config != videoConfig { videoConfig = config }
         }
         var t = PrezentPlaybackTelemetry()
         if prezent_render_get_playback_telemetry(renderer, &t) == PREZENT_OK {
-            playbackTelemetry = PlaybackTelemetryModel(
-                displayRefreshHz: t.display_refresh_hz,
-                targetRefreshHz: t.target_refresh_hz,
-                measuredFps: t.measured_fps,
-                videoFps: t.video_fps,
+            var telemetry = PlaybackTelemetryModel(
+                displayRefreshHz: OperatorSafety.finiteOrZero(t.display_refresh_hz),
+                targetRefreshHz: OperatorSafety.finiteOrZero(t.target_refresh_hz),
+                // Shown with one decimal; rounding here keeps frame-to-frame jitter from publishing.
+                measuredFps: (OperatorSafety.finiteOrZero(t.measured_fps) * 10).rounded() / 10,
+                videoFps: OperatorSafety.finiteOrZero(t.video_fps),
                 videoWidth: Int(t.video_width),
                 videoHeight: Int(t.video_height),
-                totalFrames: t.total_frames,
+                totalFrames: playbackTelemetry.totalFrames,
                 droppedFrames: t.dropped_frames,
                 vsyncLocked: t.vsync_locked != 0,
                 is10BitPipeline: t.is_10bit_pipeline != 0,
@@ -2763,6 +3837,13 @@ public final class EngineStore: ObservableObject {
                 pixelFormat: cTupleToString(t.pixel_format, capacity: 32),
                 pacerMode: cTupleToString(t.pacer_mode, capacity: 48)
             )
+            // This runs at 3 Hz during playback and every publish re-evaluates the whole window:
+            // publish only when something an operator can see changed. The ever-increasing frame
+            // counter (never displayed) rides along with the next visible change.
+            if telemetry != playbackTelemetry {
+                telemetry.totalFrames = t.total_frames
+                playbackTelemetry = telemetry
+            }
         }
     }
 
@@ -2786,8 +3867,8 @@ public final class EngineStore: ObservableObject {
     public func refreshMidi() {
         guard let core else { return }
         var devBuf = [PrezentMidiDeviceInfo](repeating: PrezentMidiDeviceInfo(), count: 64)
-        let dn = prezent_midi_list_devices(core, &devBuf, Int32(devBuf.count))
-        midiDevices = (0..<Int(dn)).map { i in
+        let dn = OperatorSafety.clampedCount(prezent_midi_list_devices(core, &devBuf, Int32(devBuf.count)), capacity: devBuf.count)
+        midiDevices = (0..<dn).map { i in
             MidiDeviceModel(
                 index: Int(devBuf[i].index),
                 isInput: devBuf[i].is_input != 0,
@@ -2811,8 +3892,8 @@ public final class EngineStore: ObservableObject {
         }
 
         var mapBuf = [PrezentMidiMappingInfo](repeating: PrezentMidiMappingInfo(), count: 64)
-        let mn = prezent_midi_list_mappings(core, &mapBuf, Int32(mapBuf.count))
-        midiMappings = (0..<Int(mn)).map { i in
+        let mn = OperatorSafety.clampedCount(prezent_midi_list_mappings(core, &mapBuf, Int32(mapBuf.count)), capacity: mapBuf.count)
+        midiMappings = (0..<mn).map { i in
             MidiMappingModel(
                 noteOrCC: Int(mapBuf[i].note_or_cc),
                 messageKind: Int(mapBuf[i].message_kind),
@@ -2831,11 +3912,11 @@ public final class EngineStore: ObservableObject {
     private func pollLiveMidiUpdates() {
         guard let core else { return }
         var logBuf = [PrezentMidiLogItem](repeating: PrezentMidiLogItem(), count: 64)
-        let ln = prezent_midi_list_log(core, &logBuf, Int32(logBuf.count))
-        let latestSeq = ln > 0 ? logBuf[Int(ln) - 1].sequence : 0
+        let ln = OperatorSafety.clampedCount(prezent_midi_list_log(core, &logBuf, Int32(logBuf.count)), capacity: logBuf.count)
+        let latestSeq = ln > 0 ? logBuf[ln - 1].sequence : 0
         if latestSeq != lastMidiLogSeq {
             lastMidiLogSeq = latestSeq
-            midiLog = (0..<Int(ln)).reversed().map { i in
+            midiLog = (0..<ln).reversed().map { i in
                 MidiLogModel(
                     sequence: logBuf[i].sequence,
                     isOutbound: logBuf[i].is_outbound != 0,
@@ -2899,8 +3980,8 @@ public final class EngineStore: ObservableObject {
     public func refreshBlackmagic() {
         guard let core else { return }
         var devBuf = [PrezentDeckLinkDeviceInfo](repeating: PrezentDeckLinkDeviceInfo(), count: 16)
-        let dn = prezent_decklink_list_devices(core, &devBuf, Int32(devBuf.count))
-        deckLinkDevices = (0..<Int(dn)).map { i in
+        let dn = OperatorSafety.clampedCount(prezent_decklink_list_devices(core, &devBuf, Int32(devBuf.count)), capacity: devBuf.count)
+        deckLinkDevices = (0..<dn).map { i in
             DeckLinkDeviceModel(
                 deviceIndex: Int(devBuf[i].device_index),
                 modelName: cTupleToString(devBuf[i].model_name, capacity: 128),

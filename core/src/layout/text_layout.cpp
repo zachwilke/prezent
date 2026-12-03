@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <memory>
 #include <sstream>
+#include <utility>
 
 #ifdef PREZENT_HAS_HARFBUZZ
 #include <ft2build.h>
@@ -49,7 +52,58 @@ std::string locate_default_font(std::string_view explicit_path) {
     return {};
 }
 
+// Hard limits so a hostile or accidental input cannot stall or exhaust the render path.
+constexpr uint32_t kMaxCanvasDim = 8192;      // 8192 x 8192 x 4 = 256 MB worst case; 8K UHD is 7680 x 4320
+constexpr float kMinFontPx = 4.0f;
+constexpr float kMaxFontPx = 1024.0f;
+constexpr size_t kMaxLayoutTextBytes = 8192;  // far beyond anything legible on one slide
+constexpr size_t kMaxLineBytes = 1024;        // bounds the re-shaping work per wrapped line
+
+bool canvas_size_ok(uint32_t width, uint32_t height) {
+    return width > 0 && height > 0 && width <= kMaxCanvasDim && height <= kMaxCanvasDim;
+}
+
+// NaN / inf / out-of-range style values fall back to a usable one.
+[[maybe_unused]] float sane(float v, float lo, float hi, float fallback) {
+    if (!std::isfinite(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
+
+// Cuts at `max_bytes` without splitting a UTF-8 sequence.
+[[maybe_unused]] std::string_view clamp_utf8(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n);
+}
+
+// The snapshot is a caller-supplied C struct: its text fields are not guaranteed to be terminated.
+template <size_t N>
+[[maybe_unused]] std::string_view field_view(const char (&field)[N]) {
+    return std::string_view(field, strnlen(field, N));
+}
+
 #ifdef PREZENT_HAS_HARFBUZZ
+
+struct HbFontDeleter {
+    void operator()(hb_font_t* f) const { hb_font_destroy(f); }
+};
+struct HbBufferDeleter {
+    void operator()(hb_buffer_t* b) const { hb_buffer_destroy(b); }
+};
+using HbFontPtr = std::unique_ptr<hb_font_t, HbFontDeleter>;
+using HbBufferPtr = std::unique_ptr<hb_buffer_t, HbBufferDeleter>;
+
+// Sets the pixel size and returns a HarfBuzz font for it, or null when the face cannot be sized.
+HbFontPtr make_sized_font(FT_Face face, float px) {
+    const auto size = static_cast<FT_UInt>(std::lround(sane(px, kMinFontPx, kMaxFontPx, kMinFontPx)));
+    if (!face || FT_Set_Pixel_Sizes(face, 0, size) != 0) return nullptr;
+    return HbFontPtr(hb_ft_font_create_referenced(face));
+}
+
+// Embedded bitmap strikes are 1-bit (pitch = (width + 7) / 8) and would be over-read by the 8-bit
+// blender, so glyphs are always rendered from outlines.
+constexpr FT_Int32 kGlyphLoadFlags = FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL | FT_LOAD_NO_BITMAP;
 
 struct ShapedGlyph {
     uint32_t glyph_id = 0;
@@ -65,19 +119,24 @@ struct ShapedLine {
 
 ShapedLine shape_single_line(hb_font_t* hb_font, std::string_view utf8) {
     ShapedLine line;
-    if (utf8.empty()) return line;
+    if (utf8.empty() || !hb_font) return line;
+    utf8 = clamp_utf8(utf8, kMaxLayoutTextBytes);
 
-    hb_buffer_t* buf = hb_buffer_create();
+    const HbBufferPtr owned(hb_buffer_create());
+    hb_buffer_t* buf = owned.get();
     hb_buffer_add_utf8(buf, utf8.data(), static_cast<int>(utf8.size()), 0, static_cast<int>(utf8.size()));
     hb_buffer_guess_segment_properties(buf);
     if (prezent::production::contains_rtl_script(utf8)) {
         hb_buffer_set_direction(buf, HB_DIRECTION_RTL);
     }
     hb_shape(hb_font, buf, nullptr, 0);
+    if (!hb_buffer_allocation_successful(buf)) return line;
 
     unsigned int count = 0;
+    unsigned int pos_count = 0;
     hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buf, &count);
-    hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buf, &count);
+    hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buf, &pos_count);
+    if (!infos || !pos || pos_count != count) return line;
 
     line.glyphs.reserve(count);
     float pen_x = 0.0f;
@@ -91,12 +150,13 @@ ShapedLine shape_single_line(hb_font_t* hb_font, std::string_view utf8) {
         line.glyphs.push_back(g);
     }
     line.width_px = pen_x;
-    hb_buffer_destroy(buf);
     return line;
 }
 
 std::vector<ShapedLine> wrap_paragraph_lines(hb_font_t* hb_font, std::string_view text, float max_width) {
     std::vector<ShapedLine> out;
+    if (!hb_font) return out;
+    text = clamp_utf8(text, kMaxLayoutTextBytes);
     std::istringstream para_stream{std::string(text)};
     std::string para;
     while (std::getline(para_stream, para)) {
@@ -111,7 +171,9 @@ std::vector<ShapedLine> wrap_paragraph_lines(hb_font_t* hb_font, std::string_vie
         while (ws >> word) {
             std::string candidate = current.empty() ? word : (current + " " + word);
             ShapedLine shaped = shape_single_line(hb_font, candidate);
-            if (!current.empty() && shaped.width_px > max_width) {
+            // The byte cap stops zero-advance tokens (which never exceed max_width) from growing
+            // one line without bound and re-shaping all of it for every further word.
+            if (!current.empty() && (shaped.width_px > max_width || candidate.size() > kMaxLineBytes)) {
                 out.push_back(shape_single_line(hb_font, current));
                 current = word;
             } else {
@@ -136,10 +198,16 @@ void blend_glyph_mask(
     uint8_t g,
     uint8_t b,
     float alpha_scale) {
+    // Only top-down 8-bit coverage bitmaps have one byte per pixel; reading anything else
+    // (1-bit mono strikes, BGRA colour glyphs) as such runs off the end of the glyph buffer.
+    if (!bmp.buffer || bmp.pixel_mode != FT_PIXEL_MODE_GRAY || bmp.pitch < 0 ||
+        static_cast<unsigned int>(bmp.pitch) < bmp.width) {
+        return;
+    }
     for (unsigned int row = 0; row < bmp.rows; ++row) {
         const int32_t py = dst_y + static_cast<int32_t>(row);
         if (py < 0 || py >= static_cast<int32_t>(canvas_h)) continue;
-        const uint8_t* src_row = bmp.buffer + static_cast<size_t>(row) * static_cast<size_t>(std::abs(bmp.pitch));
+        const uint8_t* src_row = bmp.buffer + static_cast<size_t>(row) * static_cast<size_t>(bmp.pitch);
         for (unsigned int col = 0; col < bmp.width; ++col) {
             const int32_t px = dst_x + static_cast<int32_t>(col);
             if (px < 0 || px >= static_cast<int32_t>(canvas_w)) continue;
@@ -189,7 +257,7 @@ void draw_lines(
         float pen_x = (static_cast<float>(canvas_w) - line.width_px) * 0.5f;
 
         for (const auto& gl : line.glyphs) {
-            if (FT_Load_Glyph(face, gl.glyph_id, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0) {
+            if (FT_Load_Glyph(face, gl.glyph_id, kGlyphLoadFlags) == 0) {
                 const FT_GlyphSlot slot = face->glyph;
                 const int32_t gx = static_cast<int32_t>(std::lround(pen_x + gl.x_offset)) + slot->bitmap_left;
                 const int32_t gy = static_cast<int32_t>(std::lround(baseline_y - gl.y_offset)) - slot->bitmap_top;
@@ -222,8 +290,15 @@ DeterministicTextRenderer::DeterministicTextRenderer() : impl_(new Impl()) {
 #ifdef PREZENT_HAS_HARFBUZZ
     if (FT_Init_FreeType(&impl_->ft_lib) == 0) {
         const std::string path = locate_default_font({});
-        if (!path.empty() && FT_New_Face(impl_->ft_lib, path.c_str(), 0, &impl_->ft_face) == 0) {
-            impl_->loaded_font_path = path;
+        FT_Face face = nullptr;
+        if (!path.empty() && FT_New_Face(impl_->ft_lib, path.c_str(), 0, &face) == 0) {
+            // Bitmap-only faces cannot be scaled to the requested sizes.
+            if (FT_IS_SCALABLE(face)) {
+                impl_->ft_face = face;
+                impl_->loaded_font_path = path;
+            } else {
+                FT_Done_Face(face);
+            }
         }
     }
 #endif
@@ -258,9 +333,10 @@ RenderedBitmap DeterministicTextRenderer::render_slide(
     std::string_view reference_footer,
     const SlideRenderStyle& style) {
     RenderedBitmap bmp;
+    if (style.width > kMaxCanvasDim || style.height > kMaxCanvasDim) return bmp; // empty 0 x 0 bitmap
     bmp.width = style.width;
     bmp.height = style.height;
-    if (style.width == 0 || style.height == 0) return bmp;
+    if (!canvas_size_ok(style.width, style.height)) return bmp;
     bmp.rgba.assign(static_cast<size_t>(style.width) * static_cast<size_t>(style.height) * 4, 0);
 
 #ifdef PREZENT_HAS_HARFBUZZ
@@ -268,35 +344,43 @@ RenderedBitmap DeterministicTextRenderer::render_slide(
     if (!style.font_path.empty() && style.font_path != impl_->loaded_font_path) {
         FT_Face new_face = nullptr;
         if (FT_New_Face(impl_->ft_lib, style.font_path.c_str(), 0, &new_face) == 0) {
-            if (impl_->ft_face) FT_Done_Face(impl_->ft_face);
-            impl_->ft_face = new_face;
-            impl_->loaded_font_path = style.font_path;
+            if (FT_IS_SCALABLE(new_face)) {
+                if (impl_->ft_face) FT_Done_Face(impl_->ft_face);
+                impl_->ft_face = new_face;
+                impl_->loaded_font_path = style.font_path;
+            } else {
+                FT_Done_Face(new_face); // keep the current face
+            }
         }
     }
     if (!impl_->ft_face) return bmp;
 
-    const float max_width = static_cast<float>(style.width) * (1.0f - 2.0f * style.margin_x_ratio);
-    const float max_height = static_cast<float>(style.height) * (1.0f - 2.2f * style.margin_y_ratio);
+    const float margin_x = sane(style.margin_x_ratio, 0.0f, 0.45f, 0.09f);
+    const float margin_y = sane(style.margin_y_ratio, 0.0f, 0.45f, 0.12f);
+    const float line_spacing = sane(style.line_spacing_ratio, 0.5f, 4.0f, 1.28f);
+    const float max_width = static_cast<float>(style.width) * (1.0f - 2.0f * margin_x);
+    const float max_height = static_cast<float>(style.height) * (1.0f - 2.2f * margin_y);
 
     // Auto-shrink-to-fit loop so long passages never clip off screen
-    float font_px = style.base_font_size;
+    const float base_px = sane(style.base_font_size, kMinFontPx, kMaxFontPx, 66.0f);
+    const float min_px = sane(style.min_font_size, kMinFontPx, base_px, kMinFontPx);
+    float font_px = base_px;
     std::vector<ShapedLine> lines;
     if (!main_text.empty()) {
-        while (font_px >= style.min_font_size) {
-            FT_Set_Pixel_Sizes(impl_->ft_face, 0, static_cast<FT_UInt>(std::lround(font_px)));
-            hb_font_t* hb_font = hb_ft_font_create_referenced(impl_->ft_face);
-            lines = wrap_paragraph_lines(hb_font, main_text, max_width);
-            hb_font_destroy(hb_font);
+        for (;;) {
+            const HbFontPtr hb_font = make_sized_font(impl_->ft_face, font_px);
+            lines = wrap_paragraph_lines(hb_font.get(), main_text, max_width);
 
-            const float total_h = static_cast<float>(lines.size()) * (font_px * style.line_spacing_ratio);
-            if (total_h <= max_height || font_px <= style.min_font_size + 1.0f) {
+            const float total_h = static_cast<float>(lines.size()) * (font_px * line_spacing);
+            if (total_h <= max_height || font_px <= min_px + 1.0f) {
                 break;
             }
-            font_px -= 4.0f;
+            // Never step below the minimum: an unclamped step went negative with a tiny minimum
+            // and FreeType turned that into a 65535 px font.
+            font_px = std::max(min_px, font_px - 4.0f);
         }
 
-        FT_Set_Pixel_Sizes(impl_->ft_face, 0, static_cast<FT_UInt>(std::lround(font_px)));
-        const float line_h = font_px * style.line_spacing_ratio;
+        const float line_h = font_px * line_spacing;
         const float block_h = static_cast<float>(lines.size()) * line_h;
         const float start_y = (static_cast<float>(style.height) - block_h) * 0.5f + font_px * 0.82f;
 
@@ -317,10 +401,8 @@ RenderedBitmap DeterministicTextRenderer::render_slide(
 
     if (!reference_footer.empty()) {
         const float ref_px = std::max(20.0f, static_cast<float>(style.height) * 0.028f);
-        FT_Set_Pixel_Sizes(impl_->ft_face, 0, static_cast<FT_UInt>(std::lround(ref_px)));
-        hb_font_t* hb_font = hb_ft_font_create_referenced(impl_->ft_face);
-        auto ref_lines = wrap_paragraph_lines(hb_font, reference_footer, max_width);
-        hb_font_destroy(hb_font);
+        const HbFontPtr hb_font = make_sized_font(impl_->ft_face, ref_px);
+        auto ref_lines = wrap_paragraph_lines(hb_font.get(), reference_footer, max_width);
 
         draw_lines(
             impl_->ft_face,
@@ -387,9 +469,10 @@ RenderedBitmap DeterministicTextRenderer::render_styled_overlay(
     uint32_t width,
     uint32_t height) {
     RenderedBitmap bmp;
+    if (width > kMaxCanvasDim || height > kMaxCanvasDim) return bmp; // empty 0 x 0 bitmap
     bmp.width = width;
     bmp.height = height;
-    if (width == 0 || height == 0) return bmp;
+    if (!canvas_size_ok(width, height)) return bmp;
     bmp.rgba.assign(static_cast<size_t>(width) * static_cast<size_t>(height) * 4, 0);
     if (snap.is_blackout) return bmp;
 
@@ -402,8 +485,8 @@ RenderedBitmap DeterministicTextRenderer::render_styled_overlay(
     const bool show_slide = snap.is_logo_active ||
                             ((snap.active_layers_mask & PREZENT_LAYER_SLIDE) != 0 && snap.live_slide_text[0] != '\0');
     if (show_slide) {
-        const std::string_view txt = snap.is_logo_active ? std::string_view("PREZENT") : std::string_view(snap.live_slide_text);
-        const std::string_view ref = snap.is_logo_active ? std::string_view("") : std::string_view(snap.live_reference);
+        const std::string_view txt = snap.is_logo_active ? std::string_view("PREZENT") : field_view(snap.live_slide_text);
+        const std::string_view ref = snap.is_logo_active ? std::string_view("") : field_view(snap.live_reference);
 
         if (!snap.is_logo_active && snap.theme_style == PREZENT_THEME_LOWER_THIRD) {
             // Broadcast Lower-Third bar along bottom 22% with crisp Prism Cyan top hairline
@@ -414,10 +497,8 @@ RenderedBitmap DeterministicTextRenderer::render_styled_overlay(
             fill_rect_premul(bmp.rgba, width, height, pad_x, bar_top, static_cast<int32_t>(width) - pad_x, bar_top + 4, 34, 211, 238, 0.95f);
 
             const float lt_px = std::max(22.0f, static_cast<float>(height) * 0.042f);
-            FT_Set_Pixel_Sizes(impl_->ft_face, 0, static_cast<FT_UInt>(std::lround(lt_px)));
-            hb_font_t* hb_font = hb_ft_font_create_referenced(impl_->ft_face);
-            auto lines = wrap_paragraph_lines(hb_font, txt, max_width);
-            hb_font_destroy(hb_font);
+            const HbFontPtr hb_font = make_sized_font(impl_->ft_face, lt_px);
+            auto lines = wrap_paragraph_lines(hb_font.get(), txt, max_width);
             if (lines.size() > 2) lines.resize(2);
 
             const float line_h = lt_px * 1.24f;
@@ -447,10 +528,8 @@ RenderedBitmap DeterministicTextRenderer::render_styled_overlay(
         fill_rect_premul(bmp.rgba, width, height, x0, y0, x1, y0 + 5, 251, 146, 60, 0.95f);
 
         const float px = std::max(24.0f, static_cast<float>(height) * 0.052f);
-        FT_Set_Pixel_Sizes(impl_->ft_face, 0, static_cast<FT_UInt>(std::lround(px)));
-        hb_font_t* hb_font = hb_ft_font_create_referenced(impl_->ft_face);
-        auto lines = wrap_paragraph_lines(hb_font, snap.announcement_text, static_cast<float>(x1 - x0) * 0.86f);
-        hb_font_destroy(hb_font);
+        const HbFontPtr hb_font = make_sized_font(impl_->ft_face, px);
+        auto lines = wrap_paragraph_lines(hb_font.get(), field_view(snap.announcement_text), static_cast<float>(x1 - x0) * 0.86f);
         const float line_h = px * 1.28f;
         const float start_y = (static_cast<float>(y0 + y1) - static_cast<float>(lines.size()) * line_h) * 0.5f + px * 0.80f;
         draw_lines(impl_->ft_face, lines, bmp.rgba, width, height, start_y, line_h, 248, 250, 252, true);
@@ -466,16 +545,14 @@ RenderedBitmap DeterministicTextRenderer::render_styled_overlay(
         fill_rect_premul(bmp.rgba, width, height, px0, py0, px0 + 4, py1, 34, 211, 238, 1.0f);
 
         const float px = std::max(16.0f, static_cast<float>(height) * 0.026f);
-        FT_Set_Pixel_Sizes(impl_->ft_face, 0, static_cast<FT_UInt>(std::lround(px)));
-        hb_font_t* hb_font = hb_ft_font_create_referenced(impl_->ft_face);
-        auto line = shape_single_line(hb_font, snap.active_props_text);
-        hb_font_destroy(hb_font);
+        const HbFontPtr hb_font = make_sized_font(impl_->ft_face, px);
+        auto line = shape_single_line(hb_font.get(), field_view(snap.active_props_text));
 
         float pen_x = static_cast<float>(px0 + 18);
         const float baseline_y = static_cast<float>(py0 + py1) * 0.5f + px * 0.34f;
         for (const auto& gl : line.glyphs) {
             if (pen_x > static_cast<float>(px1 - 12)) break;
-            if (FT_Load_Glyph(impl_->ft_face, gl.glyph_id, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0) {
+            if (FT_Load_Glyph(impl_->ft_face, gl.glyph_id, kGlyphLoadFlags) == 0) {
                 const FT_GlyphSlot slot = impl_->ft_face->glyph;
                 const int32_t gx = static_cast<int32_t>(std::lround(pen_x + gl.x_offset)) + slot->bitmap_left;
                 const int32_t gy = static_cast<int32_t>(std::lround(baseline_y - gl.y_offset)) - slot->bitmap_top;
@@ -485,23 +562,28 @@ RenderedBitmap DeterministicTextRenderer::render_styled_overlay(
         }
     }
 
-    // Layer 7: Real-Time Messages / Nursery Alerts Banner
+    // Layer 7: Real-Time Messages / Nursery Alerts / 2-Line Live Captions Banner
     if ((snap.active_layers_mask & PREZENT_LAYER_MESSAGES) != 0 && snap.active_message_text[0] != '\0') {
-        const int32_t my0 = static_cast<int32_t>(static_cast<float>(height) * 0.03f);
-        const int32_t my1 = static_cast<int32_t>(static_cast<float>(height) * 0.12f);
-        const int32_t mx0 = static_cast<int32_t>(static_cast<float>(width) * 0.16f);
-        const int32_t mx1 = static_cast<int32_t>(static_cast<float>(width) * 0.84f);
-        fill_rect_premul(bmp.rgba, width, height, mx0, my0, mx1, my1, 180, 83, 9, 0.94f);
-        fill_rect_premul(bmp.rgba, width, height, mx0, my1 - 4, mx1, my1, 251, 191, 36, 1.0f);
+        const int32_t mx0 = static_cast<int32_t>(static_cast<float>(width) * 0.14f);
+        const int32_t mx1 = static_cast<int32_t>(static_cast<float>(width) * 0.86f);
+        const float px = std::max(18.0f, static_cast<float>(height) * 0.032f);
+        const HbFontPtr hb_font = make_sized_font(impl_->ft_face, px);
+        auto lines = wrap_paragraph_lines(hb_font.get(), field_view(snap.active_message_text), static_cast<float>(mx1 - mx0) * 0.92f);
+        if (lines.size() > 2) lines.resize(2);
+        if (!lines.empty()) {
+            const float line_h = px * 1.24f;
+            const int32_t my0 = static_cast<int32_t>(static_cast<float>(height) * 0.03f);
+            const float target_h = lines.size() > 1
+                ? std::max(static_cast<float>(height) * 0.125f, line_h * 2.0f + px * 0.95f)
+                : static_cast<float>(height) * 0.09f;
+            const int32_t my1 = std::min(static_cast<int32_t>(height), my0 + static_cast<int32_t>(std::lround(target_h)));
+            fill_rect_premul(bmp.rgba, width, height, mx0, my0, mx1, my1, 180, 83, 9, 0.94f);
+            fill_rect_premul(bmp.rgba, width, height, mx0, my1 - 4, mx1, my1, 251, 191, 36, 1.0f);
 
-        const float px = std::max(18.0f, static_cast<float>(height) * 0.034f);
-        FT_Set_Pixel_Sizes(impl_->ft_face, 0, static_cast<FT_UInt>(std::lround(px)));
-        hb_font_t* hb_font = hb_ft_font_create_referenced(impl_->ft_face);
-        auto lines = wrap_paragraph_lines(hb_font, snap.active_message_text, static_cast<float>(mx1 - mx0) * 0.92f);
-        hb_font_destroy(hb_font);
-        if (lines.size() > 1) lines.resize(1);
-        const float baseline_y = static_cast<float>(my0 + my1) * 0.5f + px * 0.34f;
-        draw_lines(impl_->ft_face, lines, bmp.rgba, width, height, baseline_y, px, 255, 255, 255, true);
+            const float block_h = static_cast<float>(lines.size()) * line_h;
+            const float start_y = static_cast<float>(my0) + (static_cast<float>(my1 - my0 - 4) - block_h) * 0.5f + px * 0.80f;
+            draw_lines(impl_->ft_face, lines, bmp.rgba, width, height, start_y, line_h, 255, 255, 255, true);
+        }
     }
 
     // Layer 8: Mask Layer (architectural / widescreen cinema letterbox mask)

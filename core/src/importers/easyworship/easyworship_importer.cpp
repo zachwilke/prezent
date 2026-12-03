@@ -1,5 +1,9 @@
 #include "importers/propresenter/propresenter_importer.hpp"
+#include "importers/common/fs_walk.hpp"
+#include "importers/common/path_utf8.hpp"
 #include "importers/common/rtf_parser.hpp"
+#include "importers/common/untrusted_sqlite.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 
 #include <sqlite3.h>
 
@@ -25,9 +29,11 @@ std::string trim_str(std::string_view s) {
     return std::string(s);
 }
 
-std::string col_str(sqlite3_stmt* stmt, int idx) {
-    const unsigned char* p = sqlite3_column_text(stmt, idx);
-    return p ? reinterpret_cast<const char*>(p) : std::string{};
+// Trimmed, valid-UTF-8 text column of an untrusted EasyWorship database.
+std::string col_str(UntrustedSqlite& db, sqlite3_stmt* stmt, int idx) {
+    std::string s = trim_str(db.column_text(stmt, idx));
+    sanitize_utf8(s);
+    return s;
 }
 
 bool is_section_header(std::string_view line) {
@@ -90,10 +96,9 @@ std::vector<ImportedSlide> split_lyrics_into_slides(std::string_view plain_lyric
 std::filesystem::path find_file_case_insensitive(const std::filesystem::path& root, std::string_view target_lower) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    for (const auto& entry : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (to_lower_copy(entry.path().filename().string()) == target_lower) {
-            return entry.path();
+    for (const fs::path& entry_path : list_regular_files_recursive(root)) {
+        if (to_lower_copy(path_to_utf8(entry_path.filename())) == target_lower) {
+            return entry_path;
         }
     }
     return {};
@@ -108,7 +113,7 @@ MigrationScanSummary scan_easyworship_workspace(const std::string& root_dir) {
     summary.root_path = root_dir;
 
     std::error_code ec;
-    const fs::path root(root_dir);
+    const fs::path root = path_from_utf8(root_dir);
     if (!fs::exists(root, ec)) {
         summary.summary_note = "EasyWorship directory not found.";
         return summary;
@@ -118,25 +123,22 @@ MigrationScanSummary scan_easyworship_workspace(const std::string& root_dir) {
     const fs::path words_db = find_file_case_insensitive(root, "songwords.db");
 
     if (!songs_db.empty()) {
-        sqlite3* sdb = nullptr;
-        if (sqlite3_open_v2(songs_db.string().c_str(), &sdb, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(sdb, "SELECT COUNT(*) FROM song;", -1, &stmt, nullptr) == SQLITE_OK) {
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
+        UntrustedSqlite sdb;
+        if (sdb.open(path_to_utf8(songs_db)) && sdb.is_plain_table("song")) {
+            if (sqlite3_stmt* stmt = sdb.prepare("SELECT COUNT(*) FROM song;")) {
+                if (sdb.step(stmt) == SQLITE_ROW) {
                     summary.song_or_presentation_count = sqlite3_column_int(stmt, 0);
                     summary.library_count = 1;
                 }
                 sqlite3_finalize(stmt);
             }
-            sqlite3_close_v2(sdb);
         }
     }
 
-    for (const auto& entry : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        const std::string ext = to_lower_copy(entry.path().extension().string());
+    for (const fs::path& entry_path : list_regular_files_recursive(root)) {
+        const std::string ext = to_lower_copy(path_to_utf8(entry_path.extension()));
         if (ext == ".ews" || ext == ".ewsx") ++summary.playlist_or_schedule_count;
-        else if (to_lower_copy(entry.path().filename().string()) == "themes.db") ++summary.theme_count;
+        else if (to_lower_copy(path_to_utf8(entry_path.filename())) == "themes.db") ++summary.theme_count;
         else if (ext == ".mp4" || ext == ".mov" || ext == ".wmv" || ext == ".jpg" || ext == ".png") ++summary.media_count;
     }
 
@@ -149,13 +151,13 @@ MigrationScanSummary scan_easyworship_workspace(const std::string& root_dir) {
     return summary;
 }
 
-MigrationImportReport import_easyworship_workspace(db::Database& db, const std::string& root_dir) {
+MigrationImportReport import_easyworship_workspace(db::ImportSink& db, const std::string& root_dir) {
     namespace fs = std::filesystem;
     MigrationImportReport report;
     report.source_kind = "easyworship";
 
     std::error_code ec;
-    const fs::path root(root_dir);
+    const fs::path root = path_from_utf8(root_dir);
     if (!fs::exists(root, ec)) {
         report.error_message = "EasyWorship directory not found: " + root_dir;
         return report;
@@ -169,14 +171,14 @@ MigrationImportReport import_easyworship_workspace(db::Database& db, const std::
     }
 
     // Strictly READ-ONLY open — Prezent never modifies a church's existing EasyWorship database!
-    sqlite3* songs_db = nullptr;
-    sqlite3* words_db = nullptr;
-    if (sqlite3_open_v2(songs_db_path.string().c_str(), &songs_db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    // The files are also untrusted input (see UntrustedSqlite): only real tables are queried.
+    UntrustedSqlite songs_db;
+    UntrustedSqlite words_db;
+    if (!songs_db.open(path_to_utf8(songs_db_path))) {
         report.error_message = "Failed to open EasyWorship Songs.db read-only.";
         return report;
     }
-    if (sqlite3_open_v2(words_db_path.string().c_str(), &words_db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
-        sqlite3_close_v2(songs_db);
+    if (!words_db.open(path_to_utf8(words_db_path))) {
         report.error_message = "Failed to open EasyWorship SongWords.db read-only.";
         return report;
     }
@@ -184,15 +186,12 @@ MigrationImportReport import_easyworship_workspace(db::Database& db, const std::
     // Index SongWords.db (song_id -> RTF lyrics blob)
     std::unordered_map<int64_t, std::string> words_by_song_id;
     {
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(words_db, "SELECT song_id, words FROM word;", -1, &stmt, nullptr) == SQLITE_OK) {
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
+        sqlite3_stmt* stmt = words_db.is_plain_table("word") ? words_db.prepare("SELECT song_id, words FROM word;") : nullptr;
+        if (stmt) {
+            for (int64_t row = 0; row < UntrustedSqlite::kMaxRows && words_db.step(stmt) == SQLITE_ROW; ++row) {
                 const int64_t sid = sqlite3_column_int64(stmt, 0);
-                const void* blob = sqlite3_column_blob(stmt, 1);
-                const int bytes = sqlite3_column_bytes(stmt, 1);
-                if (blob && bytes > 0) {
-                    words_by_song_id[sid] = std::string(static_cast<const char*>(blob), static_cast<size_t>(bytes));
-                }
+                std::string words = words_db.column_blob(stmt, 1);
+                if (!words.empty()) words_by_song_id[sid] = std::move(words);
             }
             sqlite3_finalize(stmt);
         } else {
@@ -202,18 +201,18 @@ MigrationImportReport import_easyworship_workspace(db::Database& db, const std::
 
     // Read Songs.db metadata and merge with parsed RTF lyrics
     {
-        sqlite3_stmt* stmt = nullptr;
         const char* sql =
             "SELECT rowid, COALESCE(title, ''), COALESCE(author, ''), "
             "       COALESCE(copyright, ''), COALESCE(reference_number, '') "
             "FROM song ORDER BY title ASC;";
-        if (sqlite3_prepare_v2(songs_db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
+        sqlite3_stmt* stmt = songs_db.is_plain_table("song") ? songs_db.prepare(sql) : nullptr;
+        if (stmt) {
+            for (int64_t row = 0; row < UntrustedSqlite::kMaxRows && songs_db.step(stmt) == SQLITE_ROW; ++row) {
                 const int64_t sid = sqlite3_column_int64(stmt, 0);
-                const std::string title = trim_str(col_str(stmt, 1));
-                const std::string author = trim_str(col_str(stmt, 2));
-                const std::string copyright = trim_str(col_str(stmt, 3));
-                const std::string ccli = trim_str(col_str(stmt, 4));
+                const std::string title = col_str(songs_db, stmt, 1);
+                const std::string author = col_str(songs_db, stmt, 2);
+                const std::string copyright = col_str(songs_db, stmt, 3);
+                const std::string ccli = col_str(songs_db, stmt, 4);
 
                 auto it = words_by_song_id.find(sid);
                 if (title.empty() || it == words_by_song_id.end()) {
@@ -244,19 +243,18 @@ MigrationImportReport import_easyworship_workspace(db::Database& db, const std::
             report.error_message = "Could not query 'song' table in Songs.db.";
         }
     }
-
-    sqlite3_close_v2(words_db);
-    sqlite3_close_v2(songs_db);
+    if (songs_db.limits_hit() || words_db.limits_hit()) {
+        report.warnings.push_back("Stopped early: the EasyWorship database exceeded the import time/size limits.");
+    }
 
     // Phase 2: Read-only EasyWorship Themes.db import (if present)
     const fs::path themes_db_path = find_file_case_insensitive(root, "themes.db");
     if (!themes_db_path.empty()) {
-        sqlite3* tdb = nullptr;
-        if (sqlite3_open_v2(themes_db_path.string().c_str(), &tdb, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(tdb, "SELECT COALESCE(title, '') FROM theme;", -1, &stmt, nullptr) == SQLITE_OK) {
-                while (sqlite3_step(stmt) == SQLITE_ROW) {
-                    const std::string tname = trim_str(col_str(stmt, 0));
+        UntrustedSqlite tdb;
+        if (tdb.open(path_to_utf8(themes_db_path)) && tdb.is_plain_table("theme")) {
+            if (sqlite3_stmt* stmt = tdb.prepare("SELECT COALESCE(title, '') FROM theme;")) {
+                for (int64_t row = 0; row < UntrustedSqlite::kMaxRows && tdb.step(stmt) == SQLITE_ROW; ++row) {
+                    const std::string tname = col_str(tdb, stmt, 0);
                     if (tname.empty()) continue;
                     const std::string low = to_lower_copy(tname);
                     db::ThemeRecord theme;
@@ -272,7 +270,6 @@ MigrationImportReport import_easyworship_workspace(db::Database& db, const std::
                 }
                 sqlite3_finalize(stmt);
             }
-            sqlite3_close_v2(tdb);
         }
     }
 
@@ -337,6 +334,11 @@ ImportedSong parse_songselect_or_chordpro(std::string_view text, std::string_vie
     }
 
     song.slides = split_lyrics_into_slides(cleaned.str());
+    sanitize_utf8(song.title);
+    sanitize_utf8(song.author);
+    sanitize_utf8(song.copyright);
+    sanitize_utf8(song.ccli_number);
+    sanitize_slides_utf8(song.slides);
     return song;
 }
 

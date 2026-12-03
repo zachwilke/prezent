@@ -1,10 +1,12 @@
 #include "ecosystem/byok_bible.hpp"
+#include "importers/common/utf8_sanitize.hpp"
 #include "scripture/reference_parser.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <unordered_map>
@@ -13,9 +15,13 @@ namespace prezent::ecosystem {
 
 namespace {
 
+// One API response / pasted passage is a chapter or less: a few KB of text and at most 176 verses.
+constexpr size_t kMaxPassageBytes = 8 * 1024 * 1024;
+constexpr size_t kMaxPassageVerses = 2000;
+
 void write_cstr(char* dst, size_t cap, std::string_view src) {
     if (!dst || cap == 0) return;
-    const size_t n = std::min(cap - 1, src.size());
+    const size_t n = importers::utf8_truncated_length(src, cap - 1);  // never cut a UTF-8 sequence in half
     std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
 }
@@ -188,22 +194,30 @@ std::string strip_html(std::string_view in) {
 std::string strip_nlt_footnotes(std::string_view html) {
     std::string out;
     out.reserve(html.size());
+    // Once a terminator is not found it is absent for the rest of the text: never search for it
+    // again (a run of unterminated "<h3" made every one of them scan to the end).
+    bool span_end_missing = false;
+    bool a_end_missing = false;
+    bool h_end_missing = false;
     size_t i = 0;
     while (i < html.size()) {
-        if (html.substr(i, 16) == "<span class=\"tn\"") {
+        if (!span_end_missing && html.substr(i, 16) == "<span class=\"tn\"") {
             const size_t end = html.find("</span>", i + 16);
             if (end != std::string_view::npos) { i = end + 7; continue; }
+            span_end_missing = true;
         }
-        if (html.substr(i, 15) == "<a class=\"a-tn\"") {
+        if (!a_end_missing && html.substr(i, 15) == "<a class=\"a-tn\"") {
             const size_t end = html.find("</a>", i + 15);
             if (end != std::string_view::npos) { i = end + 4; continue; }
+            a_end_missing = true;
         }
-        if (html.substr(i, 3) == "<h2" || html.substr(i, 3) == "<h3") {
+        if (!h_end_missing && (html.substr(i, 3) == "<h2" || html.substr(i, 3) == "<h3")) {
             const size_t end = html.find("</h", i + 3);
             if (end != std::string_view::npos) {
                 const size_t gt = html.find('>', end);
                 if (gt != std::string_view::npos) { i = gt + 1; continue; }
             }
+            h_end_missing = true;
         }
         out.push_back(html[i++]);
     }
@@ -250,7 +264,7 @@ std::vector<db::BibleVerseInput> split_bracketed_verses(
             int32_t num = 0;
             bool has_digits = false;
             while (end < raw_text.size() && std::isdigit(static_cast<unsigned char>(raw_text[end]))) {
-                num = num * 10 + (raw_text[end] - '0');
+                if (num < 100000) num = num * 10 + (raw_text[end] - '0');
                 has_digits = true;
                 ++end;
             }
@@ -345,16 +359,22 @@ std::vector<db::BibleVerseInput> parse_nlt_html_passages(std::string_view html) 
     }
 
     if (header_ref) {
-        std::string cleaned = strip_nlt_footnotes(html);
+        const std::string cleaned = strip_nlt_footnotes(html);
         // Convert <span class="vn">N</span> into [N] so split_bracketed_verses handles it cleanly!
+        // (Built in one pass: an in-place replace per span is quadratic.)
+        std::string bracketed;
+        bracketed.reserve(cleaned.size());
         size_t p = 0;
-        while ((p = cleaned.find("<span class=\"vn\">", p)) != std::string::npos) {
-            const size_t end = cleaned.find("</span>", p);
+        while (true) {
+            const size_t open = cleaned.find("<span class=\"vn\">", p);
+            const size_t end = (open == std::string::npos) ? open : cleaned.find("</span>", open);
             if (end == std::string::npos) break;
-            const std::string num = trim(std::string_view(cleaned).substr(p + 17, end - (p + 17)));
-            cleaned.replace(p, (end + 7) - p, " [" + num + "] ");
+            bracketed.append(cleaned, p, open - p);
+            bracketed += " [" + trim(std::string_view(cleaned).substr(open + 17, end - (open + 17))) + "] ";
+            p = end + 7;
         }
-        return split_bracketed_verses(*header_ref, strip_html(cleaned));
+        bracketed.append(cleaned, p, std::string::npos);
+        return split_bracketed_verses(*header_ref, strip_html(bracketed));
     }
 
     return verses;
@@ -451,7 +471,7 @@ std::string build_byok_bible_url(
 }
 
 scripture::BibleImportReport ingest_byok_bible_json(
-    db::Database& db,
+    db::ImportSink& db,
     std::string_view provider,
     std::string_view bible_abbrev,
     std::string_view response_body) {
@@ -464,8 +484,13 @@ scripture::BibleImportReport ingest_byok_bible_json(
         rep.error_message = "Empty BYOK Bible API response.";
         return rep;
     }
+    if (response_body.size() > kMaxPassageBytes) {
+        rep.error_message = "BYOK Bible API response is too large (over 8 MB).";
+        return rep;
+    }
 
     std::string abbrev = to_upper(bible_abbrev);
+    importers::sanitize_utf8(abbrev);
     if (abbrev.empty()) {
         if (provider == "esv") abbrev = "ESV";
         else if (provider == "nlt") abbrev = "NLT";
@@ -511,6 +536,11 @@ scripture::BibleImportReport ingest_byok_bible_json(
         rep.error_message = "No verse text extracted from BYOK API response.";
         return rep;
     }
+    if (verses.size() > kMaxPassageVerses) {
+        rep.error_message = "BYOK Bible API response is not a single passage (too many verses).";
+        return rep;
+    }
+    for (auto& v : verses) importers::sanitize_utf8(v.text);
 
     const int32_t inserted = db.upsert_bible_verses_incremental(
         abbrev, full_name, "en", license, license, verses);
@@ -522,14 +552,19 @@ scripture::BibleImportReport ingest_byok_bible_json(
 }
 
 scripture::BibleImportReport ingest_scripture_paste(
-    db::Database& db,
+    db::ImportSink& db,
     std::string_view bible_abbrev,
     std::string_view reference_hint,
     std::string_view raw_text) {
     scripture::BibleImportReport rep;
     rep.format_detected = "ScripturePaste";
+    if (raw_text.size() > kMaxPassageBytes) {
+        rep.error_message = "Pasted text is too large (over 8 MB) to be a scripture passage.";
+        return rep;
+    }
 
-    const std::string abbrev = to_upper(bible_abbrev.empty() ? "ESV" : bible_abbrev);
+    std::string abbrev = to_upper(bible_abbrev.empty() ? "ESV" : bible_abbrev);
+    importers::sanitize_utf8(abbrev);
     std::optional<scripture::ParsedReference> parsed_ref = scripture::parse_reference(normalize_dashes(reference_hint));
 
     std::istringstream iss{std::string(raw_text)};
@@ -579,8 +614,9 @@ scripture::BibleImportReport ingest_scripture_paste(
         };
         while (ws >> tok) {
             bool all_digits = !tok.empty() && std::all_of(tok.begin(), tok.end(), [](unsigned char c) { return std::isdigit(c); });
-            if (all_digits) {
-                const int32_t num = std::stoi(tok);
+            // Verse numbers are at most 3 digits; longer digit runs (phone numbers, ISBNs) are text.
+            if (all_digits && tok.size() <= 3) {
+                const int32_t num = std::atoi(tok.c_str());
                 const int32_t expected_min = std::max(1, parsed_ref->verse_start);
                 const int32_t expected_max = (parsed_ref->verse_end > 0) ? parsed_ref->verse_end : 176;
                 if (num >= expected_min && num <= expected_max && (cur_v == 0 || num == cur_v + 1)) {
@@ -597,6 +633,12 @@ scripture::BibleImportReport ingest_scripture_paste(
             verses.push_back(db::BibleVerseInput{parsed_ref->book_num, parsed_ref->chapter, std::max(1, parsed_ref->verse_start), body});
         }
     }
+
+    if (verses.size() > kMaxPassageVerses) {
+        rep.error_message = "Pasted text is not a single passage (too many verses).";
+        return rep;
+    }
+    for (auto& v : verses) importers::sanitize_utf8(v.text);
 
     const CanonicalTranslationMeta* meta = lookup_canonical_meta(abbrev);
     const std::string full_name = meta ? meta->name : abbrev;

@@ -9,14 +9,23 @@
 #include <sqlite3.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+  #include <arpa/inet.h>
+  #include <netinet/in.h>
+  #include <sys/socket.h>
+  #include <unistd.h>
+#endif
 
 namespace {
 
@@ -411,6 +420,7 @@ void test_crash_journal_recovery_and_dual_mode_hot_switch() {
     fs::remove(tmp_db, ec);
     fs::remove(tmp_db.string() + "-wal", ec);
     fs::remove(tmp_db.string() + "-shm", ec);
+    fs::remove(tmp_db.string() + ".lock", ec);  // single-instance lock sidecar
 }
 
 void test_phase2_eight_layers_looks_timers_props_messages_stage() {
@@ -535,7 +545,7 @@ void test_phase3_macros_slide_actions_audio_broadcast_rest_hap_osc_dmx() {
     char body[8192]{};
     EXPECT_EQ(prezent_dispatch_http_request(engine, "GET", "/v1/status", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
-    EXPECT_EQ(std::string(body).find("1.3.0-web-lyric-editor") != std::string::npos, true);
+    EXPECT_EQ(std::string(body).find("\"version\":\"" + std::string(prezent_version_string()) + "\"") != std::string::npos, true);
 
     EXPECT_EQ(prezent_dispatch_http_request(engine, "POST", "/v1/macro/macro_sermon_mode/trigger", &status, body, sizeof(body)), PREZENT_OK);
     EXPECT_EQ(status, 200);
@@ -886,6 +896,7 @@ void test_phase4_fuzz_and_soak_chaos_hardening() {
     fs::remove(soak_db, ec);
     fs::remove(soak_db.string() + "-wal", ec);
     fs::remove(soak_db.string() + "-shm", ec);
+    fs::remove(soak_db.string() + ".lock", ec);  // single-instance lock sidecar
 
     PrezentEngine* engine = prezent_engine_create(soak_db.string().c_str());
     EXPECT_TRUE(engine != nullptr);
@@ -921,6 +932,7 @@ void test_phase4_fuzz_and_soak_chaos_hardening() {
     fs::remove(soak_db, ec);
     fs::remove(soak_db.string() + "-wal", ec);
     fs::remove(soak_db.string() + "-shm", ec);
+    fs::remove(soak_db.string() + ".lock", ec);  // single-instance lock sidecar
 }
 
 void test_phase5_edge_blend_recording_captions_rtl_i18n_and_plugin_sdk() {
@@ -1907,6 +1919,154 @@ void test_fuzzy_scripture_search_and_autocomplete() {
     fs::remove(db_path, ec);
 }
 
+
+// Regressions from the reliability audit: every case below used to kill or hang the process.
+void test_reliability_regressions() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path() / "prezent_reliability_regress";
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "sub", ec);
+    const fs::path db_path = dir / "regress.sqlite3";
+
+    PrezentEngine* engine = prezent_engine_create(db_path.string().c_str());
+    EXPECT_TRUE(engine != nullptr);
+    if (!engine) return;
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+
+    // 1. Dropping a folder used to throw std::length_error (file_size() == -1) through the C ABI.
+    PrezentFormatImportResult fmt{};
+    prezent_import_format_file(engine, (dir / "sub").string().c_str(), &fmt);
+    EXPECT_EQ(fmt.ok, 0);
+
+    // 2. FreeShow JSON with a "group" key that has no string value used to loop forever
+    //    while holding the engine mutex.
+    for (const char* body : {"{\"slides\":{\"a\":{\"group\":null}}}",
+                             "{\"slides\":{\"a\":{\"group\"",
+                             "{\"slides\":{\"a\":{\"group\":\"Verse"}) {
+        const fs::path show = dir / "broken.show";
+        { std::ofstream(show, std::ios::binary) << body; }
+        fmt = PrezentFormatImportResult{};
+        prezent_import_format_file(engine, show.string().c_str(), &fmt);
+        EXPECT_EQ(fmt.ok, 0);
+    }
+
+    // 3. Pasted scripture containing a long digit run used to throw std::out_of_range from stoi.
+    PrezentBibleImportResult paste{};
+    const std::string paste_text =
+        "16 For God so loved the world call 18005551234 or 99999999999999999999 "
+        "17 For God did not send his Son [99999999999] into the world";
+    prezent_ingest_scripture_paste(engine, "ESV", "John 3:16-17", paste_text.c_str(), paste_text.size(), &paste);
+    const std::string bracket_text = "[16] For God so loved [99999999999] the world [17] For God did not send";
+    prezent_ingest_scripture_paste(engine, "ESV", "John 3:16-17", bracket_text.c_str(), bracket_text.size(), &paste);
+
+    // 4. Migration / Bible scans must survive an unreadable subfolder (EACCES/EPERM mid-walk).
+    const fs::path locked = dir / "locked";
+    fs::create_directories(locked / "inner", ec);
+    { std::ofstream(dir / "song.pro6") << "<RVPresentationDocument></RVPresentationDocument>"; }
+    fs::permissions(locked, fs::perms::none, ec);
+    PrezentMigrationScan scan{};
+    EXPECT_EQ(prezent_scan_propresenter_workspace(dir.string().c_str(), &scan), PREZENT_OK);
+    EXPECT_TRUE(scan.presentations_count >= 1);
+    scan = PrezentMigrationScan{};
+    prezent_scan_easyworship_workspace(dir.string().c_str(), &scan);
+    PrezentBibleImportResult bible{};
+    prezent_import_bible_file(engine, dir.string().c_str(), "TST", "Test", &bible);
+    fs::permissions(locked, fs::perms::owner_all, ec);
+
+    // 5. Timer control for unknown ids must not create runtime state (unbounded growth via LAN API).
+    EXPECT_EQ(prezent_timer_control(engine, "no_such_timer", PREZENT_TIMER_RUNNING), PREZENT_ERR_NOT_FOUND);
+    EXPECT_EQ(prezent_timer_reset(engine, "no_such_timer", -1), PREZENT_ERR_NOT_FOUND);
+
+    // 6. A pasted paragraph in the scripture box used to hold the engine mutex for minutes.
+    {
+        std::string huge;
+        while (huge.size() < 256 * 1024) huge += "the lord is my shepherd i shall not want ";
+        PrezentScriptureSuggestion suggs[8]{};
+        const auto t0 = std::chrono::steady_clock::now();
+        prezent_suggest_scripture(engine, "BSB", huge.c_str(), suggs, 8);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(ms < 2000);
+    }
+
+    // 7. LAN stage server: a silent client must not block other clients or stop(); a client that
+    //    resets its connection before reading the response must not raise SIGPIPE.
+#ifndef _WIN32
+    {
+        uint16_t port = 0;
+        EXPECT_EQ(prezent_start_stage_server(engine, 0, &port), PREZENT_OK);
+        auto connect_local = [&]() {
+            const int fd = socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(port);
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { close(fd); return -1; }
+            return fd;
+        };
+        // Abortive closes: request, then RST without reading. Before the fix this delivered SIGPIPE.
+        const std::string big_req = "GET /stage HTTP/1.1\r\nHost: x\r\n\r\n";
+        for (int i = 0; i < 200; ++i) {
+            const int fd = connect_local();
+            if (fd < 0) continue;
+            (void)!write(fd, big_req.data(), big_req.size());
+            linger lg{1, 0};
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+            close(fd);
+        }
+        // /v1/* needs the LAN access token since the remote API was locked down.
+        char access_token[128]{};
+        EXPECT_EQ(prezent_get_remote_access_token(engine, access_token, sizeof(access_token)), PREZENT_OK);
+        const std::string token_header = std::string("X-Prezent-Token: ") + access_token + "\r\n";
+        // Slow-loris: connect and send nothing.
+        const int silent = connect_local();
+        EXPECT_TRUE(silent >= 0);
+        // A well-behaved client with large headers must still be served promptly and completely.
+        const int good = connect_local();
+        EXPECT_TRUE(good >= 0);
+        if (good >= 0) {
+            timeval tv{8, 0};
+            setsockopt(good, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            const std::string req = "GET /v1/status HTTP/1.1\r\nHost: x\r\n" + token_header + "Cookie: " + std::string(6000, 'c') + "\r\n\r\n";
+            (void)!write(good, req.data(), req.size());
+            std::string resp;
+            char buf[4096];
+            for (;;) {
+                const auto n = read(good, buf, sizeof(buf));
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            EXPECT_TRUE(resp.rfind("HTTP/1.1 200", 0) == 0);
+            EXPECT_TRUE(resp.find("\"live_slide_index\"") != std::string::npos);
+            close(good);
+        }
+        // Unknown timer ids over HTTP are rejected instead of growing engine state.
+        const int tfd = connect_local();
+        if (tfd >= 0) {
+            timeval tv{8, 0};
+            setsockopt(tfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            const std::string req = "POST /v1/timer/bogus_id/start HTTP/1.1\r\nHost: x\r\n" + token_header + "\r\n";
+            (void)!write(tfd, req.data(), req.size());
+            char buf[256]{};
+            const auto n = read(tfd, buf, sizeof(buf) - 1);
+            EXPECT_TRUE(n > 0 && std::string(buf).rfind("HTTP/1.1 404", 0) == 0);
+            close(tfd);
+        }
+        // stop() must return promptly even though `silent` is still connected (a fresh one, in flight).
+        const int silent2 = connect_local();
+        const auto t0 = std::chrono::steady_clock::now();
+        EXPECT_EQ(prezent_stop_stage_server(engine), PREZENT_OK);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(ms < 2000);
+        if (silent >= 0) close(silent);
+        if (silent2 >= 0) close(silent2);
+    }
+#endif
+
+    prezent_engine_destroy(engine);
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1929,11 +2089,12 @@ int main() {
     test_propresenter_midi_and_blackmagic_integration();
     test_large_media_zip64_streaming_and_guards();
     test_fuzzy_scripture_search_and_autocomplete();
+    test_reliability_regressions();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";
         return 1;
     }
-    std::cout << "All Prezent v1.4 (ABI v10 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM) tests passed!\n";
+    std::cout << "All Prezent core tests passed (version " << prezent_version_string() << ", C ABI v" << PREZENT_ABI_VERSION << ").\n";
     return 0;
 }

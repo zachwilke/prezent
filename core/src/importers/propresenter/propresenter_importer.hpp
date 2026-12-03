@@ -61,11 +61,11 @@ ImportedSong parse_pro7_protobuf(std::span<const uint8_t> bytes, std::string_vie
 
 // Read-only workspace discovery + transactional bulk onboarding
 MigrationScanSummary scan_propresenter_workspace(const std::string& root_dir);
-MigrationImportReport import_propresenter_workspace(db::Database& db, const std::string& root_dir);
+MigrationImportReport import_propresenter_workspace(db::ImportSink& db, const std::string& root_dir);
 
 // EasyWorship 6/7 read-only SQLite (Songs.db + SongWords.db) + .ews/.ewsx scanner & importer
 MigrationScanSummary scan_easyworship_workspace(const std::string& root_dir);
-MigrationImportReport import_easyworship_workspace(db::Database& db, const std::string& root_dir);
+MigrationImportReport import_easyworship_workspace(db::ImportSink& db, const std::string& root_dir);
 
 // SongSelect (.txt / .usr / clipboard) & ChordPro parser
 ImportedSong parse_songselect_or_chordpro(std::string_view text, std::string_view fallback_title = "Untitled Song");

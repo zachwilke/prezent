@@ -26,7 +26,7 @@ std::string build_pco_oauth_authorize_url(
 // Parses Planning Center Services v2 JSON:API plan response (with included Song & Arrangement resources)
 // into Prezent Library songs + Schedule items.
 PcoSyncReport import_pco_plan_json(
-    db::Database& db,
+    db::ImportSink& db,
     const std::string& schedule_id,
     std::string_view pco_json);
 

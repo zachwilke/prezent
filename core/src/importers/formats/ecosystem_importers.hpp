@@ -1,8 +1,11 @@
 #pragma once
 
+#include <filesystem>
 #include "db/database.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,16 +43,42 @@ struct UnpackedPptxPresentation {
     std::vector<db::SlideInput> slides;
     int extracted_media_count = 0;
     int notes_slides_count = 0;
+    bool truncated = false;  // some slides/text/media were dropped by the limits below
     std::string error;
 };
 
+// Limits for one untrusted .pptx (a few KB of ZIP can otherwise inflate to gigabytes of slide text).
+inline constexpr size_t kPptxMaxSlides = 2000;
+inline constexpr uint64_t kPptxMaxXmlPartBytes = 16ULL * 1024ULL * 1024ULL;     // one XML part, inflated
+inline constexpr uint64_t kPptxMaxTotalXmlBytes = 256ULL * 1024ULL * 1024ULL;   // all XML parts read, inflated
+inline constexpr size_t kPptxMaxSlideTextBytes = 64 * 1024;                     // text, and notes, per slide
+inline constexpr uint64_t kPptxMaxTotalMediaBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr char kPptxMediaDirName[] = "prezent_pptx_media";               // under the media cache root
+
 // Lock-free two-phase PowerPoint helpers (streams multi-GB embedded media outside ShowEngine mutex!)
 bool is_pptx_zip_file(const std::string& file_path);
-UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path);
-FormatImportReport commit_unpacked_pptx(db::Database& db, const UnpackedPptxPresentation& unpacked);
+// Graphics are extracted under `cache_root` (empty = media_cache_root()). `max_total_xml_bytes`
+// is lowered by tests only.
+UnpackedPptxPresentation unpack_pptx_presentation(const std::string& pptx_path,
+                                                  const std::filesystem::path& cache_root = {},
+                                                  uint64_t max_total_xml_bytes = kPptxMaxTotalXmlBytes);
+FormatImportReport commit_unpacked_pptx(db::ImportSink& db, const UnpackedPptxPresentation& unpacked);
 
-// Auto-detects & imports OpenLyrics (.xml), ChordPro (.cho/.chopro/.crd), SongSelect (.usr/.txt),
-// FreeShow (.show/.json), OpenLP (songs.sqlite read-only), and PowerPoint (.pptx).
-FormatImportReport import_ecosystem_format_file(db::Database& db, const std::string& file_path);
+// Auto-detects & imports OpenLyrics (.xml), ChordPro (.cho/.chopro/.crd/.pro), SongSelect (.usr/.txt),
+// FreeShow (.show/.json), ProPresenter 6 (.pro6) / 7 (.pro, told apart from ChordPro by content),
+// OpenLP (songs.sqlite read-only), and PowerPoint (.pptx).
+FormatImportReport import_ecosystem_format_file(db::ImportSink& db, const std::string& file_path);
+
+// Root directory under which extracted presentation media (PPTX slide graphics, ...) is cached
+// when unpack_pptx_presentation is given no cache_root.
+// Defaults to the system temp directory; the engine points it at durable storage next to the
+// database at start-up so imported graphics do not vanish when the OS purges temp files.
+void set_media_cache_root(const std::filesystem::path& root);
+std::filesystem::path media_cache_root();
+
+// Bounds the PPTX graphics cache: deletes every extracted file under `cache_root` that none of
+// `referenced_paths` points at (compared on "<archive id>/<file name>", so a library that was
+// moved still matches). Returns the number of files removed.
+int prune_pptx_media_cache(const std::filesystem::path& cache_root, const std::vector<std::string>& referenced_paths);
 
 } // namespace prezent::importers
