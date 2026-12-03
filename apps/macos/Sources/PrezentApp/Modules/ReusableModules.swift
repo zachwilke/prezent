@@ -279,6 +279,8 @@ public struct SchedulePlaylistPanel: View {
                 Text(title.uppercased())
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if !store.currentScheduleFilePath.isEmpty {
                     Text("· \(URL(fileURLWithPath: store.currentScheduleFilePath).deletingPathExtension().lastPathComponent)")
                         .font(.system(size: 10.5, weight: .medium))
@@ -1526,16 +1528,24 @@ public struct ClearControlStrip: View {
     @ObservedObject var store: EngineStore
 
     public var body: some View {
+        ViewThatFits(in: .horizontal) {
+            stripBody(showClearLabel: true)
+            stripBody(showClearLabel: false)
+        }
+    }
+
+    private func stripBody(showClearLabel: Bool) -> some View {
         HStack(spacing: 4) {
             BoothIconButton(
                 systemImage: "xmark.circle.fill",
-                label: "Clear",
+                label: showClearLabel ? "Clear" : nil,
                 tooltip: "Clear All Layers (F1)",
                 tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
                 isProminent: true
             ) {
                 store.clearAllLayers()
             }
+            .fixedSize(horizontal: true, vertical: false)
 
             BoothIconButton(systemImage: "text.aligncenter", tooltip: "Clear Slide Layer (F2)") {
                 store.clearSlideLayer()
