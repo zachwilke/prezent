@@ -1034,9 +1034,15 @@ public struct ScriptureDockPanel: View {
                     .frame(width: 440)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
 
-            // Book & Reference autocomplete chips (e.g. "John · 21 ch", "1 John · 5 ch", "John 3")
-            if !bookAndRefSuggestions.isEmpty {
+            // Book & Reference autocomplete chips (hide single redundant chip when that exact ref is already previewed below)
+            let showBookChips = !bookAndRefSuggestions.isEmpty && (
+                store.scripturePreviewRef.isEmpty ||
+                bookAndRefSuggestions.contains(where: { $0.kind == .book }) ||
+                bookAndRefSuggestions.count > 1
+            )
+            if showBookChips {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(bookAndRefSuggestions.enumerated()), id: \.element.id) { idx, item in
@@ -1083,46 +1089,52 @@ public struct ScriptureDockPanel: View {
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
 
-            // Main area: Exact Preview Card (when resolved) + Scrollable Fuzzy Verse Matches
+            // Main area: Scrollable Exact Preview Card + Fuzzy Verse Matches (never overflows dock height)
             if !store.scripturePreviewRef.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(store.scripturePreviewRef)
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
-                        Text("• Drag onto \(store.workspaceMode.scheduleLabel) or press Enter to add")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
-                        Spacer()
-                    }
-                    Text(store.scripturePreviewText)
-                        .font(.system(size: 12))
-                        .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
-                        .lineLimit(3)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
-                .cornerRadius(6)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Semantic.scriptureAmber.swiftUIColor.opacity(0.45), lineWidth: 1))
-                .onDrag {
-                    PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: store.scriptureTranslation, query: store.scriptureQuery))
-                }
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(store.scripturePreviewRef)
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                                Text("• Drag onto \(store.workspaceMode.scheduleLabel) or press Enter to add")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                                Spacer()
+                            }
+                            Text(store.scripturePreviewText)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(9)
+                        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                        .cornerRadius(6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Semantic.scriptureAmber.swiftUIColor.opacity(0.45), lineWidth: 1))
+                        .onDrag {
+                            PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: store.scriptureTranslation, query: store.scriptureQuery))
+                        }
 
-                // Companion chapter/prefix verses when multiple verses match (e.g. typing "john 3" or "john 3:1")
-                if verseSuggestions.count > 1 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(verseSuggestions.enumerated()), id: \.element.id) { offset, item in
-                                let globalIdx = bookAndRefSuggestions.count + offset
-                                let isSelected = (globalIdx == highlightedIndex)
-                                verseSuggestionCompactChip(item, isSelected: isSelected)
+                        // Companion chapter/prefix verses when multiple verses match (e.g. typing "john 3" or "john 3:1")
+                        if verseSuggestions.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(verseSuggestions.enumerated()), id: \.element.id) { offset, item in
+                                        let globalIdx = bookAndRefSuggestions.count + offset
+                                        let isSelected = (globalIdx == highlightedIndex)
+                                        verseSuggestionCompactChip(item, isSelected: isSelected)
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else if !verseSuggestions.isEmpty {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 5) {
@@ -1133,7 +1145,7 @@ public struct ScriptureDockPanel: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(store.scripturePreviewText)
@@ -1146,9 +1158,12 @@ public struct ScriptureDockPanel: View {
                 .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                 .cornerRadius(6)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
+                Spacer(minLength: 0)
             }
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 
@@ -1325,6 +1340,7 @@ public struct SongsResourcePanel: View {
             }
         }
         .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
     }
 }

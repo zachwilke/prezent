@@ -12,12 +12,12 @@ public struct ProStudioShell: View {
     @ObservedObject private var layout = PrezentPanelLayoutPrefs.shared
     @State private var activeBottomTab: String = "Scriptures"
 
-    private let handleThickness: CGFloat = 7
+    private let handleThickness: CGFloat = PrezentResizeHandle.thickness
 
     public var body: some View {
         GeometryReader { outer in
-            let maxBottomH = max(110, min(440, outer.size.height - 240))
-            let bottomH = min(max(layout.studioBottomHeight, 94), maxBottomH)
+            let maxBottomH = max(240, min(680, outer.size.height * 0.68))
+            let bottomH = min(max(layout.studioBottomHeight, 120), maxBottomH)
             let topH = max(180, outer.size.height - bottomH - handleThickness)
 
             let maxLeftW = max(180, min(460, outer.size.width * 0.34))
@@ -185,13 +185,15 @@ public struct ProStudioShell: View {
                     .frame(width: rightW, height: topH)
                     .clipped()
                 }
-                .frame(height: topH)
+                .frame(height: topH, alignment: .top)
+                .clipped()
+                .contentShape(Rectangle())
 
                 PrezentResizeHandle(
                     axis: .horizontal,
                     value: $layout.studioBottomHeight,
-                    range: 94...maxBottomH,
-                    defaultValue: 152,
+                    range: 120...maxBottomH,
+                    defaultValue: 240,
                     inverted: true
                 )
 
@@ -202,10 +204,26 @@ public struct ProStudioShell: View {
                         dockTabButton("Songs", icon: "music.note", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                         dockTabButton("Media", icon: "film", tint: BrandTokens.BrandAccents.prismCoral.swiftUIColor)
                         Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                let tall = min(maxBottomH, max(360, outer.size.height * 0.44))
+                                layout.studioBottomHeight = (bottomH >= tall - 20) ? 240 : tall
+                            }
+                        } label: {
+                            Image(systemName: bottomH >= min(maxBottomH, max(360, outer.size.height * 0.44)) - 20 ? "chevron.down" : "chevron.up")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                                .frame(width: 22, height: 18)
+                                .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
+                                .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Toggle expanded / standard dock height (or drag top divider)")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
 
                     Group {
                         if activeBottomTab == "Scriptures" {
@@ -216,10 +234,11 @@ public struct ProStudioShell: View {
                             MediaResourcePanel(store: store)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .frame(height: bottomH)
+                .frame(height: bottomH, alignment: .top)
                 .clipped()
+                .contentShape(Rectangle())
             }
         }
         .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
@@ -258,12 +277,12 @@ public struct ClassicScheduleShell: View {
     @State private var mediaSubFilter: String = "All"
     @State private var liveJumpInput: String = ""
 
-    private let handleThickness: CGFloat = 7
+    private let handleThickness: CGFloat = PrezentResizeHandle.thickness
 
     public var body: some View {
         GeometryReader { outer in
-            let maxBottomH = max(116, min(440, outer.size.height - 240))
-            let bottomH = min(max(layout.classicBottomHeight, 104), maxBottomH)
+            let maxBottomH = max(250, min(680, outer.size.height * 0.68))
+            let bottomH = min(max(layout.classicBottomHeight, 128), maxBottomH)
             let topH = max(180, outer.size.height - bottomH - handleThickness)
 
             let maxLeftW = max(180, min(460, outer.size.width * 0.34))
@@ -339,13 +358,15 @@ public struct ClassicScheduleShell: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                 }
-                .frame(height: topH)
+                .frame(height: topH, alignment: .top)
+                .clipped()
+                .contentShape(Rectangle())
 
                 PrezentResizeHandle(
                     axis: .horizontal,
                     value: $layout.classicBottomHeight,
-                    range: 104...maxBottomH,
-                    defaultValue: 168,
+                    range: 128...maxBottomH,
+                    defaultValue: 250,
                     inverted: true
                 )
 
@@ -371,10 +392,27 @@ public struct ClassicScheduleShell: View {
                                 isProminent: true
                             ) { store.goLiveFromPreview() }
                         }
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                let tall = min(maxBottomH, max(370, outer.size.height * 0.45))
+                                layout.classicBottomHeight = (bottomH >= tall - 20) ? 250 : tall
+                            }
+                        } label: {
+                            Image(systemName: bottomH >= min(maxBottomH, max(370, outer.size.height * 0.45)) - 20 ? "chevron.down" : "chevron.up")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                                .frame(width: 22, height: 18)
+                                .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
+                                .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Toggle expanded / standard resource area height (or drag top divider)")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
 
                     Group {
                         if activeResourceTab == "Scriptures" && store.showHouseOfWorshipIntegrations {
@@ -444,10 +482,11 @@ public struct ClassicScheduleShell: View {
                             .background(BrandTokens.Surface.surfacePanel.swiftUIColor)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .frame(height: bottomH)
+                .frame(height: bottomH, alignment: .top)
                 .clipped()
+                .contentShape(Rectangle())
             }
         }
         .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)

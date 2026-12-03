@@ -8,7 +8,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="*" MinHeight="220" />
             <RowDefinition Height="6" />
-            <RowDefinition x:Name="BottomResourceRow" Height="155" MinHeight="104" />
+            <RowDefinition x:Name="BottomResourceRow" Height="240" MinHeight="128" />
         </Grid.RowDefinitions>
         <Grid.ColumnDefinitions>
             <ColumnDefinition x:Name="ScheduleCol" Width="240" MinWidth="160" />

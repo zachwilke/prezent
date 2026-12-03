@@ -8,7 +8,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="*" MinHeight="220" />
             <RowDefinition Height="6" />
-            <RowDefinition x:Name="BottomDockRow" Height="142" MinHeight="96" />
+            <RowDefinition x:Name="BottomDockRow" Height="230" MinHeight="120" />
         </Grid.RowDefinitions>
         <Grid.ColumnDefinitions>
             <ColumnDefinition x:Name="LeftRailCol" Width="250" MinWidth="160" />

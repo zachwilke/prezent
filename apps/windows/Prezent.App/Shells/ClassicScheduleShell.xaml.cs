@@ -35,7 +35,7 @@ public sealed partial class ClassicScheduleShell : UserControl
         PanelSplitterHelper.AttachColumnSplitter(DeckSplitter, PreviewCol, 240, 900, 420, inverted: false, referenceFrame: ClassicRootGrid);
         PanelSplitterHelper.AttachRowSplitter(PreviewMonitorSplitter, PreviewMonitorRow, 96, 380, 170, inverted: false, referenceFrame: ClassicRootGrid);
         PanelSplitterHelper.AttachRowSplitter(LiveMonitorSplitter, LiveMonitorRow, 96, 380, 170, inverted: false, referenceFrame: ClassicRootGrid);
-        PanelSplitterHelper.AttachRowSplitter(BottomSplitter, BottomResourceRow, 104, 420, 155, inverted: true, referenceFrame: ClassicRootGrid);
+        PanelSplitterHelper.AttachRowSplitter(BottomSplitter, BottomResourceRow, 128, 620, 240, inverted: true, referenceFrame: ClassicRootGrid);
     }
 
     private string ActiveBibleAbbrev =>

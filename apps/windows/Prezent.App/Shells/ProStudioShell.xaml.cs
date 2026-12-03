@@ -32,7 +32,7 @@ public sealed partial class ProStudioShell : UserControl
         PanelSplitterHelper.AttachColumnSplitter(LeftSplitter, LeftRailCol, 160, 460, 250, inverted: false, referenceFrame: StudioRootGrid);
         PanelSplitterHelper.AttachColumnSplitter(RightSplitter, RightRailCol, 260, 640, 360, inverted: true, referenceFrame: StudioRootGrid);
         PanelSplitterHelper.AttachRowSplitter(RightMonitorSplitter, LiveMonitorRow, 110, 420, 186, inverted: false, referenceFrame: StudioRootGrid);
-        PanelSplitterHelper.AttachRowSplitter(BottomSplitter, BottomDockRow, 96, 420, 142, inverted: true, referenceFrame: StudioRootGrid);
+        PanelSplitterHelper.AttachRowSplitter(BottomSplitter, BottomDockRow, 120, 620, 230, inverted: true, referenceFrame: StudioRootGrid);
     }
 
     private string ActiveBibleAbbrev =>
