@@ -3,16 +3,19 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- Studio Shell (ProPresenter-Familiar): Left Library/Playlist | Center 1-Click Show Canvas | Right Live Monitor & Clear Layers | Bottom Scripture/Media Bin -->
-    <Grid RowSpacing="1" ColumnSpacing="1" Background="{StaticResource BoothCanvasBrush}">
+    <!-- Studio Shell (ProPresenter-Familiar): Sizable Left Playlist | Center Show Canvas | Right Live Monitor & Controls | Bottom Dock -->
+    <Grid x:Name="StudioRootGrid" Background="{StaticResource BoothCanvasBrush}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="*" />
-            <RowDefinition Height="130" />
+            <RowDefinition Height="*" MinHeight="220" />
+            <RowDefinition Height="6" />
+            <RowDefinition x:Name="BottomDockRow" Height="142" MinHeight="96" />
         </Grid.RowDefinitions>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="250" />
-            <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="360" />
+            <ColumnDefinition x:Name="LeftRailCol" Width="250" MinWidth="160" />
+            <ColumnDefinition Width="6" />
+            <ColumnDefinition Width="*" MinWidth="280" />
+            <ColumnDefinition Width="6" />
+            <ColumnDefinition x:Name="RightRailCol" Width="360" MinWidth="260" />
         </Grid.ColumnDefinitions>
 
         <!-- Left Rail: Playlist -->
@@ -56,8 +59,11 @@
             </ListView>
         </Grid>
 
+        <!-- Vertical Splitter: Left Rail / Show Canvas -->
+        <Border x:Name="LeftSplitter" Grid.Row="0" Grid.Column="1" ToolTipService.ToolTip="Drag to resize · Double-click to reset" />
+
         <!-- Center: Wide 1-Click Direct-Fire Slide Grid -->
-        <Grid Grid.Row="0" Grid.Column="1" Background="{StaticResource BoothPanelBrush}" Padding="12">
+        <Grid Grid.Row="0" Grid.Column="2" Background="{StaticResource BoothPanelBrush}" Padding="12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
@@ -77,12 +83,21 @@
             </GridView>
         </Grid>
 
-        <!-- Right Rail: Live Output Preview + Clear Layer Strip -->
-        <StackPanel Grid.Row="0" Grid.Column="2" Background="{StaticResource BoothPanelBrush}" Padding="12" Spacing="10">
-            <TextBlock Text="LIVE AUDIENCE • DIRECT3D 11" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" />
+        <!-- Vertical Splitter: Show Canvas / Right Rail -->
+        <Border x:Name="RightSplitter" Grid.Row="0" Grid.Column="3" ToolTipService.ToolTip="Drag to resize · Double-click to reset" />
+
+        <!-- Right Rail: Live Output Preview + Clear Layer Strip (sizable monitor height) -->
+        <Grid Grid.Row="0" Grid.Column="4" Background="{StaticResource BoothPanelBrush}" Padding="12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition x:Name="LiveMonitorRow" Height="186" MinHeight="110" />
+                <RowDefinition Height="6" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <TextBlock Grid.Row="0" Text="LIVE AUDIENCE • DIRECT3D 11" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TallyLiveBrush}" Margin="0,0,0,8" />
             <Border
                 x:Name="LiveMonitorBorder"
-                Height="186"
+                Grid.Row="1"
                 Background="{StaticResource StageMonitorBgBrush}"
                 BorderBrush="{StaticResource TallyLiveBrush}"
                 BorderThickness="2"
@@ -94,23 +109,29 @@
                 Drop="OnMonitorDrop">
                 <TextBlock x:Name="LiveMonitorText" Foreground="{StaticResource StageMonitorTextBrush}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" />
             </Border>
-            <StackPanel Orientation="Horizontal" Spacing="6">
-                <Button Content="Prev" Click="OnPrevSlide" />
-                <Button Content="Next" Click="OnNextSlide" Background="{StaticResource PrismCyanBrush}" Foreground="#080A0F" />
-                <Button Content="Clear All" Click="OnClearAll" Background="{StaticResource TallyLiveBrush}" />
-                <Button Content="Black" Click="OnToggleBlackout" />
-                <Button Content="Logo" Click="OnToggleLogo" />
+            <Border x:Name="RightMonitorSplitter" Grid.Row="2" Margin="0,2" ToolTipService.ToolTip="Drag to resize monitor · Double-click to reset" />
+            <StackPanel Grid.Row="3" Spacing="8" Margin="0,4,0,0">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Button Content="Prev" Click="OnPrevSlide" />
+                    <Button Content="Next" Click="OnNextSlide" Background="{StaticResource PrismCyanBrush}" Foreground="#080A0F" />
+                    <Button Content="Clear All" Click="OnClearAll" Background="{StaticResource TallyLiveBrush}" />
+                    <Button Content="Black" Click="OnToggleBlackout" />
+                    <Button Content="Logo" Click="OnToggleLogo" />
+                </StackPanel>
+                <TextBlock Text="SHOW MACROS" FontSize="10" FontWeight="Bold" Foreground="#94A3B8" Margin="0,4,0,0" />
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Button Content="Worship" Click="OnMacroWorship" />
+                    <Button Content="Sermon" Click="OnMacroSermon" />
+                    <Button Content="Pre-Service" Click="OnMacroPreService" />
+                </StackPanel>
             </StackPanel>
-            <TextBlock Text="SHOW MACROS" FontSize="10" FontWeight="Bold" Foreground="#94A3B8" Margin="0,4,0,0" />
-            <StackPanel Orientation="Horizontal" Spacing="6">
-                <Button Content="Worship" Click="OnMacroWorship" />
-                <Button Content="Sermon" Click="OnMacroSermon" />
-                <Button Content="Pre-Service" Click="OnMacroPreService" />
-            </StackPanel>
-        </StackPanel>
+        </Grid>
+
+        <!-- Horizontal Splitter: Main Workspace / Bottom Dock -->
+        <Border x:Name="BottomSplitter" Grid.Row="1" Grid.ColumnSpan="5" ToolTipService.ToolTip="Drag to resize dock · Double-click to reset" />
 
         <!-- Bottom Scripture Dock (Drag-and-Drop onto Playlist) -->
-        <Grid Grid.Row="1" Grid.ColumnSpan="3" Background="{StaticResource BoothPanelBrush}" Padding="10" RowSpacing="6">
+        <Grid Grid.Row="2" Grid.ColumnSpan="5" Background="{StaticResource BoothPanelBrush}" Padding="10" RowSpacing="6">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />

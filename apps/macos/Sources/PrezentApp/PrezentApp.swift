@@ -216,6 +216,13 @@ struct PrezentMacApp: App {
 
                 Divider()
 
+                Button("Reset Panel Sizes") {
+                    PrezentPanelLayoutPrefs.shared.resetAll()
+                }
+                .keyboardShortcut("0", modifiers: [.command, .option])
+
+                Divider()
+
                 Menu("Appearance") {
                     Button("Booth Dark") { store.setAppearanceMode(.dark) }
                     Button("Light Mode") { store.setAppearanceMode(.light) }

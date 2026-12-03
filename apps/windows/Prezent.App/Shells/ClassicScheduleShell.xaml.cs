@@ -29,6 +29,13 @@ public sealed partial class ClassicScheduleShell : UserControl
         _vm.PropertyChanged += (_, _) => UpdateMonitors();
         UpdateMonitors();
         UpdateScriptureHint();
+
+        // Wire interactive splitters so every Classic section is cleanly resizable
+        PanelSplitterHelper.AttachColumnSplitter(ScheduleSplitter, ScheduleCol, 160, 460, 240, inverted: false, referenceFrame: ClassicRootGrid);
+        PanelSplitterHelper.AttachColumnSplitter(DeckSplitter, PreviewCol, 240, 900, 420, inverted: false, referenceFrame: ClassicRootGrid);
+        PanelSplitterHelper.AttachRowSplitter(PreviewMonitorSplitter, PreviewMonitorRow, 96, 380, 170, inverted: false, referenceFrame: ClassicRootGrid);
+        PanelSplitterHelper.AttachRowSplitter(LiveMonitorSplitter, LiveMonitorRow, 96, 380, 170, inverted: false, referenceFrame: ClassicRootGrid);
+        PanelSplitterHelper.AttachRowSplitter(BottomSplitter, BottomResourceRow, 104, 420, 155, inverted: true, referenceFrame: ClassicRootGrid);
     }
 
     private string ActiveBibleAbbrev =>
