@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Quit handling. SwiftUI never runs EngineStore.deinit at process exit, so without this a running
 /// program recording was left unfinalised and the audience output vanished without a question.
@@ -12,12 +13,48 @@ final class PrezentAppDelegate: NSObject, NSApplicationDelegate {
     private var powerOffObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // When launched as a bare SwiftPM binary (`swift run` / `.build/debug/PrezentApp`), macOS
+        // defaults the process to `.prohibited` (hidden, no Dock icon, no menu bar) and shows a
+        // generic `exec` icon. Promote to a regular foreground app and set the Prezent Dock icon.
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if Bundle.main.bundleURL.pathExtension != "app", let icon = Self.makeDevelopmentDockIcon() {
+            NSApp.applicationIconImage = icon
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where window.canBecomeMain {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+
         // Second signal for "the system is asking us to quit" (see quitWasRequestedBySystem).
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.systemPowerOffRequestedAt = Date() }
         }
+    }
+
+    private static func makeDevelopmentDockIcon() -> NSImage? {
+        // Prefer the official generated .icns when launched from a repo checkout; otherwise render
+        // the vector PrezentPrismMark directly so the Dock icon never falls back to `exec`.
+        if var dir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            for _ in 0..<8 {
+                let candidate = dir.appendingPathComponent("assets/brand/generated/macos/Prezent.icns")
+                if let icns = NSImage(contentsOf: candidate) {
+                    return icns
+                }
+                let parent = dir.deletingLastPathComponent()
+                if parent.path == dir.path { break }
+                dir = parent
+            }
+        }
+        let renderer = ImageRenderer(content: PrezentPrismMark(size: 512, showContainer: true))
+        renderer.scale = 2.0
+        return renderer.nsImage
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
