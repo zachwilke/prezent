@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -314,10 +315,31 @@ public:
     // Schedule / Playlist operations
     std::string get_default_schedule_id() const;
     bool schedule_exists(const std::string& schedule_id) const;
+    std::optional<std::pair<std::string, std::string>> get_schedule_metadata(const std::string& schedule_id) const;
+    bool update_schedule_metadata(const std::string& schedule_id, const std::string& name, const std::string& service_date);
     std::vector<ScheduleEntry> list_schedule_entries(const std::string& schedule_id) const;
     bool add_item_to_schedule(const std::string& schedule_id, const std::string& item_id, int32_t insert_index) override;
     bool reorder_schedule_item(const std::string& schedule_id, int32_t from_index, int32_t to_index);
     bool remove_schedule_item(const std::string& schedule_id, int32_t index);
+    bool clear_schedule(const std::string& schedule_id);
+    bool item_exists_with_slides(const std::string& item_id) const;
+
+    // Fast hot SQLite backup & validated atomic live restore (SQLite online backup API)
+    struct BackupStats {
+        int32_t items_count = 0;
+        int32_t schedules_count = 0;
+        int32_t screens_count = 0;
+        int32_t themes_count = 0;
+        int32_t macros_count = 0;
+    };
+    BackupStats query_backup_stats() const;
+    bool snapshot_to_file(const std::string& dest_sqlite_path, std::string* out_error = nullptr) const;
+    bool restore_from_validated_file(const std::string& src_sqlite_path, std::string* out_error = nullptr);
+    void remap_missing_slide_media_paths(const std::unordered_map<std::string, std::string>& old_to_new);
+    static bool validate_backup_sqlite_file(
+        const std::string& src_sqlite_path,
+        BackupStats* out_stats = nullptr,
+        std::string* out_error = nullptr);
 
     // Library / Songs / Slides CRUD
     std::vector<LibraryItemRecord> search_library_items(std::string_view query, int32_t max_results) const;

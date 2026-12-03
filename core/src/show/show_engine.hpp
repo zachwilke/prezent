@@ -2,6 +2,7 @@
 
 #include "broadcast/decklink_engine.hpp"
 #include "broadcast/ndi_dynamic.hpp"
+#include "bundle/backup_and_schedule.hpp"
 #include "bundle/pztpkg.hpp"
 #include "db/database.hpp"
 #include "ecosystem/byok_bible.hpp"
@@ -69,6 +70,13 @@ public:
     PrezentStatus add_item_to_schedule(const std::string& item_id, int32_t insert_index);
     PrezentStatus reorder_schedule_item(int32_t from_index, int32_t to_index);
     PrezentStatus remove_schedule_item(int32_t index);
+    PrezentStatus clear_schedule();
+
+    // ABI v12: Full-Configuration Backups (.pztbackup) & Portable Schedule Files (.pztsched / .pztpkg)
+    bundle::BackupReport create_backup(const std::string& dest_backup_path, const std::string& ui_prefs_json, bool include_media) const;
+    bundle::BackupReport restore_backup(const std::string& src_backup_path, const std::string& media_extract_dir, std::string* out_ui_prefs_json);
+    bundle::ScheduleFileReport save_schedule_file(const std::string& dest_path, const std::string& schedule_name_override, bool include_media) const;
+    bundle::ScheduleFileReport load_schedule_file(const std::string& src_path, const std::string& media_extract_dir, bool replace_existing);
 
     std::vector<db::LibraryItemRecord> search_library_items(std::string_view query, int32_t max_items) const;
     std::optional<std::string> create_song_from_text(
@@ -261,6 +269,7 @@ private:
     bool sync_props_to_db_locked();
     void ensure_render_cache_locked() const;
     void invalidate_render_cache_locked();
+    void reload_runtime_state_from_db_locked();
     std::string item_title_locked(const std::string& item_id) const;
     bool has_deferred_writes_locked() const;
     void flush_deferred_writes_locked();

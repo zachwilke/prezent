@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Prezent.App.Controls;
 using Prezent.App.Screens;
 using Prezent.App.Shells;
 using Prezent.CoreInterop;
@@ -18,6 +19,17 @@ namespace Prezent.App;
 public sealed partial class MainWindow : Window
 {
     private sealed record AppearancePrefs(string Mode, double DimLevel, bool WarmFilter, bool? PreventSleepWhileOpen = null, AudienceDisplayChoice? AudienceDisplay = null);
+    private sealed record BackupPreferencesPayload(
+        string Platform,
+        string Mode,
+        double DimLevel,
+        bool WarmFilter,
+        bool PreventSleepWhileOpen,
+        AudienceDisplayChoice? AudienceDisplay,
+        bool ShowHouseOfWorship,
+        bool AdvanceScheduleAfterGoLive,
+        string CcliLicenseNumber,
+        string RtmpUrl);
 
     private readonly EngineViewModel _vm;
     private ProStudioShell? _studioShell;
@@ -36,10 +48,16 @@ public sealed partial class MainWindow : Window
     private bool _frameArmed;   // a frame tick is pending; tracked here rather than read back from the one-shot timer
     private bool _showHouseOfWorship = true;
     private bool _advanceScheduleAfterGoLive;
+    private bool _backupIncludeMedia;
     private string _ccliLicenseNumber = "";
     private string _rtmpUrl = "rtmp://a.rtmp.youtube.com/live2";
     private AudienceDisplayChoice? _audienceDisplay;   // null = Automatic (the first external display)
     private Action? _refreshDisplayPicker;             // set while Settings is showing the screen positioning studio
+    private Action? _refreshPhoneRemoteFlyout;         // updates the top-bar QR remote flyout
+    private Action? _refreshPhoneRemoteSettings;       // set while Settings > Audio & Network is open
+    private FirewallDiagnosis _firewallDiagnosis = FirewallDiagnosis.Unchecked;
+    private bool _checkingFirewall;
+    private bool _fixingFirewall;
     private readonly ScreenIdentifyOverlayManager _identifyManager = new();
     private int _watchTicks;
 
@@ -67,6 +85,8 @@ public sealed partial class MainWindow : Window
         ApplyWorkspaceMode(_vm.WorkspaceMode);
         ApplyAppearanceVisuals();
         UpdateGpuBadge();
+        PhoneRemoteFlyoutHost.Children.Add(BuildPhoneRemoteQrPanel(compact: true, out _refreshPhoneRemoteFlyout));
+        UpdatePhoneRemoteToolbarBadge();
 
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         _vm.RefreshStatus();
@@ -289,12 +309,36 @@ public sealed partial class MainWindow : Window
         _vm.SetWorkspaceMode(mode);
         if (mode == PrezentWorkspaceMode.Classic)
         {
-            _classicShell ??= new ClassicScheduleShell(_vm) { AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive };
+            if (_classicShell is null)
+            {
+                _classicShell = new ClassicScheduleShell(_vm)
+                {
+                    AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive,
+                    SaveScheduleRequested = () => RunGuarded("save schedule", SaveCurrentScheduleOrPromptAsync),
+                    SaveScheduleAsRequested = () => RunGuarded("save schedule as", SaveScheduleAsAsync),
+                    ExportScheduleBundleRequested = () => RunGuarded("export schedule bundle", ExportScheduleBundleAsync),
+                    OpenScheduleRequested = () => RunGuarded("open schedule", OpenScheduleFileAsync),
+                    ImportScheduleRequested = () => RunGuarded("import schedule", ImportScheduleFileAsync),
+                    ClearScheduleRequested = ClearActiveSchedule
+                };
+            }
+            else
+            {
+                _classicShell.AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive;
+            }
             WorkspaceShellHost.Content = _classicShell;
         }
         else
         {
-            _studioShell ??= new ProStudioShell(_vm);
+            _studioShell ??= new ProStudioShell(_vm)
+            {
+                SaveScheduleRequested = () => RunGuarded("save schedule", SaveCurrentScheduleOrPromptAsync),
+                SaveScheduleAsRequested = () => RunGuarded("save schedule as", SaveScheduleAsAsync),
+                ExportScheduleBundleRequested = () => RunGuarded("export schedule bundle", ExportScheduleBundleAsync),
+                OpenScheduleRequested = () => RunGuarded("open schedule", OpenScheduleFileAsync),
+                ImportScheduleRequested = () => RunGuarded("import schedule", ImportScheduleFileAsync),
+                ClearScheduleRequested = ClearActiveSchedule
+            };
             WorkspaceShellHost.Content = _studioShell;
         }
     }
@@ -560,6 +604,7 @@ public sealed partial class MainWindow : Window
         {
             _vm.StopStageServer();
             _stageServerPort = 0;
+            _firewallDiagnosis = FirewallDiagnosis.Unchecked;
         }
         else
         {
@@ -568,26 +613,713 @@ public sealed partial class MainWindow : Window
             {
                 ShowNotice("The LAN stage & remote server could not start. Another program may be using port 50050.");
             }
+            else
+            {
+                RunGuarded("firewall inspect", RefreshFirewallStatusAsync);
+            }
+        }
+        UpdateFirewallWarningBar();
+        UpdatePhoneRemoteToolbarBadge();
+        _refreshPhoneRemoteFlyout?.Invoke();
+        _refreshPhoneRemoteSettings?.Invoke();
+    }
+
+    private async Task RefreshFirewallStatusAsync()
+    {
+        if (_stageServerPort == 0 || _closed)
+        {
+            _firewallDiagnosis = FirewallDiagnosis.Unchecked;
+            UpdateFirewallWarningBar();
+            UpdatePhoneRemoteToolbarBadge();
+            _refreshPhoneRemoteFlyout?.Invoke();
+            _refreshPhoneRemoteSettings?.Invoke();
+            return;
+        }
+        if (_checkingFirewall) return;
+        _checkingFirewall = true;
+        _refreshPhoneRemoteFlyout?.Invoke();
+        _refreshPhoneRemoteSettings?.Invoke();
+        try
+        {
+            var host = LocalNetworkAddress();
+            var port = _stageServerPort;
+            var diag = await WindowsFirewallService.InspectAsync(host, port);
+            if (_closed || _stageServerPort != port) return;
+            _firewallDiagnosis = diag;
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("firewall inspect", ex);
+        }
+        finally
+        {
+            _checkingFirewall = false;
+            if (!_closed)
+            {
+                UpdateFirewallWarningBar();
+                UpdatePhoneRemoteToolbarBadge();
+                _refreshPhoneRemoteFlyout?.Invoke();
+                _refreshPhoneRemoteSettings?.Invoke();
+            }
         }
     }
 
-    // A bundle with media can be gigabytes: the archive is written on a background thread.
-    private async void OnExportBundle(object sender, RoutedEventArgs e)
+    private async Task FixFirewallForPhoneRemoteAsync()
+    {
+        if (_stageServerPort == 0 || _fixingFirewall || _closed) return;
+        _fixingFirewall = true;
+        UpdateFirewallWarningBar();
+        _refreshPhoneRemoteFlyout?.Invoke();
+        _refreshPhoneRemoteSettings?.Invoke();
+        try
+        {
+            var result = await WindowsFirewallService.ApplyFixWithUacAsync(_firewallDiagnosis);
+            if (_closed) return;
+            switch (result.Outcome)
+            {
+                case FirewallFixOutcomeKind.Applied:
+                    ShowNotice("Updated Windows Defender Firewall to allow Prezent Phone Remote.");
+                    break;
+                case FirewallFixOutcomeKind.Cancelled:
+                    ShowNotice("Windows Firewall update cancelled.");
+                    break;
+                default:
+                    ShowNotice($"Could not update Windows Firewall automatically: {result.Message}");
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("firewall fix", ex);
+            ShowNotice($"Could not update Windows Firewall automatically: {ex.Message}");
+        }
+        finally
+        {
+            _fixingFirewall = false;
+            if (!_closed)
+            {
+                await RefreshFirewallStatusAsync();
+            }
+        }
+    }
+
+    private void UpdateFirewallWarningBar()
+    {
+        bool show = _stageServerPort != 0 && _firewallDiagnosis.IsBlocking;
+        if (!show)
+        {
+            FirewallWarningBar.IsOpen = false;
+            FirewallWarningBar.ActionButton = null;
+            return;
+        }
+        FirewallWarningBar.Title = "Windows Firewall Blocking Phone Remote";
+        FirewallWarningBar.Message = _firewallDiagnosis.Summary;
+        var fixBtn = new Button
+        {
+            Content = _fixingFirewall
+                ? "Updating Firewall…"
+                : (_firewallDiagnosis.CanAutoFix ? _firewallDiagnosis.FixButtonTitle : "Open Windows Firewall…"),
+            IsEnabled = !_fixingFirewall
+        };
+        fixBtn.Click += (_, _) =>
+        {
+            if (_firewallDiagnosis.CanAutoFix)
+                RunGuarded("firewall fix", FixFirewallForPhoneRemoteAsync);
+            else
+                WindowsFirewallService.OpenWindowsFirewallSettings();
+        };
+        FirewallWarningBar.ActionButton = fixBtn;
+        FirewallWarningBar.IsOpen = true;
+    }
+
+    private void OnOpenPhoneRemoteSettings(object sender, RoutedEventArgs e) => RunGuarded("settings", () => ShowSettingsDialogAsync(2));
+
+    private void UpdatePhoneRemoteToolbarBadge()
+    {
+        bool running = _stageServerPort != 0;
+        bool blocked = running && _firewallDiagnosis.IsBlocking;
+        PhoneRemoteLabel.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        PhoneRemoteLabel.Text = blocked ? "Blocked" : "Remote";
+        PhoneRemoteGlyph.Foreground = blocked
+            ? new SolidColorBrush(ColorHelper.FromArgb(255, 245, 158, 11))
+            : (running ? new SolidColorBrush(ColorHelper.FromArgb(255, 16, 185, 129)) : null);
+        ToolTipService.SetToolTip(
+            PhoneRemoteButton,
+            blocked
+                ? "Phone Remote is running but blocked by Windows Firewall — Click to allow"
+                : (running
+                    ? $"Phone Remote Active (Port {_stageServerPort}) — Click to show QR code"
+                    : "Phone Remote (Off by Default) — Scan QR code from your phone over Wi-Fi"));
+    }
+
+    private UIElement BuildPhoneRemoteQrPanel(bool compact, out Action refresh)
+    {
+        var cyanBr = Application.Current.Resources.TryGetValue("PrismCyanBrush", out var cy) && cy is Brush cyanBrush ? cyanBrush : null;
+        var elevatedBr = Application.Current.Resources.TryGetValue("BoothElevatedBrush", out var eb) && eb is Brush elevBrush ? elevBrush : null;
+        var borderBr = Application.Current.Resources.TryGetValue("BoothBorderBrush", out var bb) && bb is Brush borderBrush ? borderBrush : null;
+
+        bool showStageTarget = false;
+
+        var statusDot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center };
+        var statusLabel = new TextBlock { FontSize = 11.5, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), Opacity = 0.85, VerticalAlignment = VerticalAlignment.Center };
+        var statusRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        statusRow.Children.Add(statusDot);
+        statusRow.Children.Add(statusLabel);
+
+        var titleStack = new StackPanel { Spacing = 2 };
+        titleStack.Children.Add(new TextBlock { Text = "Phone Remote (Local Wi-Fi)", FontSize = 13.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        titleStack.Children.Add(statusRow);
+
+        var toggleBtn = new Button { VerticalAlignment = VerticalAlignment.Center };
+        var headerGrid = new Grid { ColumnSpacing = 10 };
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(titleStack, 0);
+        Grid.SetColumn(toggleBtn, 1);
+        headerGrid.Children.Add(titleStack);
+        headerGrid.Children.Add(toggleBtn);
+
+        var offDesc = new TextBlock
+        {
+            Text = "Turn on to host a touch remote website directly from this PC over your local Wi-Fi network. Scan the QR code with any iPhone, Android phone, or tablet to control slides, schedule items, blackout, looks, timers, and alerts. Protected by a unique 128-bit access code.",
+            FontSize = 12,
+            Opacity = 0.82,
+            TextWrapping = TextWrapping.Wrap
+        };
+
+        var remoteModeBtn = new Button { Content = "Phone Remote" };
+        var stageModeBtn = new Button { Content = "Stage Display" };
+        var modeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        modeRow.Children.Add(remoteModeBtn);
+        modeRow.Children.Add(stageModeBtn);
+
+        var qrControl = new QrCodeControl(compact ? 184 : 164);
+        var instructionsText = new TextBlock { FontSize = 11.5, Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
+        var urlBox = new TextBox { IsReadOnly = true, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), FontSize = 11 };
+
+        var copyBtn = new Button { Content = "Copy Link" };
+        var regenBtn = new Button { Content = "New Access Code" };
+        var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        actionRow.Children.Add(copyBtn);
+        actionRow.Children.Add(regenBtn);
+
+        var securityNote = new TextBlock
+        {
+            Text = "Local HTTP over Wi-Fi only — rotate the access code anytime to disconnect previously paired phones.",
+            FontSize = 10.5,
+            Opacity = 0.68,
+            TextWrapping = TextWrapping.Wrap
+        };
+
+        var detailsStack = new StackPanel { Spacing = 8 };
+        detailsStack.Children.Add(instructionsText);
+        detailsStack.Children.Add(urlBox);
+        detailsStack.Children.Add(actionRow);
+        detailsStack.Children.Add(securityNote);
+
+        UIElement activeContent;
+        if (compact)
+        {
+            var col = new StackPanel { Spacing = 10 };
+            col.Children.Add(qrControl);
+            col.Children.Add(detailsStack);
+            activeContent = col;
+        }
+        else
+        {
+            var rowGrid = new Grid { ColumnSpacing = 16 };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Grid.SetColumn(qrControl, 0);
+            Grid.SetColumn(detailsStack, 1);
+            rowGrid.Children.Add(qrControl);
+            rowGrid.Children.Add(detailsStack);
+            activeContent = rowGrid;
+        }
+
+        // Inline Firewall Status / Fix Card (visible while Phone Remote is enabled)
+        var fwBannerTitle = new TextBlock { FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var fwBannerDetail = new TextBlock { FontSize = 11, Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
+        var fwFixBtn = new Button
+        {
+            Background = new SolidColorBrush(ColorHelper.FromArgb(255, 245, 158, 11)),
+            Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 11, 15, 25))
+        };
+        var fwSettingsBtn = new Button { Content = "Firewall Settings" };
+        var fwRecheckBtn = new Button { Content = "Re-check" };
+        var fwActionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        fwActionRow.Children.Add(fwFixBtn);
+        fwActionRow.Children.Add(fwSettingsBtn);
+        fwActionRow.Children.Add(fwRecheckBtn);
+
+        var fwCardStack = new StackPanel { Spacing = 6 };
+        fwCardStack.Children.Add(fwBannerTitle);
+        fwCardStack.Children.Add(fwBannerDetail);
+        fwCardStack.Children.Add(fwActionRow);
+
+        var fwStatusBorder = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 8, 10, 8),
+            Visibility = Visibility.Collapsed,
+            Child = fwCardStack
+        };
+
+        fwFixBtn.Click += (_, _) => RunGuarded("firewall fix", FixFirewallForPhoneRemoteAsync);
+        fwSettingsBtn.Click += (_, _) => WindowsFirewallService.OpenWindowsFirewallSettings();
+        fwRecheckBtn.Click += (_, _) => RunGuarded("firewall inspect", RefreshFirewallStatusAsync);
+
+        var activeWrap = new StackPanel { Spacing = 10 };
+        activeWrap.Children.Add(modeRow);
+        activeWrap.Children.Add(fwStatusBorder);
+        activeWrap.Children.Add(activeContent);
+
+        void RefreshLocal()
+        {
+            bool running = _stageServerPort != 0;
+            statusDot.Background = new SolidColorBrush(running
+                ? ColorHelper.FromArgb(255, 16, 185, 129)
+                : ColorHelper.FromArgb(255, 148, 163, 184));
+            statusLabel.Text = running ? $"Active on port {_stageServerPort}" : "Off by default";
+            toggleBtn.Content = running ? "Turn Off" : "Enable";
+            toggleBtn.Background = running
+                ? new SolidColorBrush(ColorHelper.FromArgb(255, 220, 38, 38))
+                : cyanBr;
+            toggleBtn.Foreground = new SolidColorBrush(running
+                ? Colors.White
+                : ColorHelper.FromArgb(255, 8, 10, 15));
+
+            offDesc.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
+            activeWrap.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+
+            if (!running)
+            {
+                qrControl.SetPayload(null);
+                fwStatusBorder.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            if (_firewallDiagnosis.IsBlocking)
+            {
+                fwStatusBorder.Visibility = Visibility.Visible;
+                fwStatusBorder.Background = new SolidColorBrush(ColorHelper.FromArgb(32, 245, 158, 11));
+                fwStatusBorder.BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(140, 245, 158, 11));
+                fwBannerTitle.Text = "Windows Firewall Blocking Phone Remote";
+                fwBannerTitle.Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 251, 191, 36));
+                fwBannerDetail.Text = _firewallDiagnosis.Detail;
+                fwBannerDetail.Visibility = Visibility.Visible;
+                fwFixBtn.Content = _fixingFirewall ? "Updating Firewall…" : _firewallDiagnosis.FixButtonTitle;
+                fwFixBtn.IsEnabled = !_fixingFirewall;
+                fwFixBtn.Visibility = _firewallDiagnosis.CanAutoFix ? Visibility.Visible : Visibility.Collapsed;
+                fwSettingsBtn.Visibility = Visibility.Visible;
+                fwRecheckBtn.IsEnabled = !_checkingFirewall;
+            }
+            else if (_firewallDiagnosis.IsAllowed)
+            {
+                fwStatusBorder.Visibility = Visibility.Visible;
+                fwStatusBorder.Background = new SolidColorBrush(ColorHelper.FromArgb(24, 16, 185, 129));
+                fwStatusBorder.BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(90, 16, 185, 129));
+                fwBannerTitle.Text = _firewallDiagnosis.Summary;
+                fwBannerTitle.Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 52, 211, 153));
+                fwBannerDetail.Visibility = Visibility.Collapsed;
+                fwFixBtn.Visibility = Visibility.Collapsed;
+                fwSettingsBtn.Visibility = Visibility.Collapsed;
+                fwRecheckBtn.IsEnabled = !_checkingFirewall;
+            }
+            else if (_checkingFirewall)
+            {
+                fwStatusBorder.Visibility = Visibility.Visible;
+                fwStatusBorder.Background = elevatedBr;
+                fwStatusBorder.BorderBrush = borderBr;
+                fwBannerTitle.Text = "Checking Windows Defender Firewall…";
+                fwBannerTitle.Foreground = null;
+                fwBannerDetail.Visibility = Visibility.Collapsed;
+                fwFixBtn.Visibility = Visibility.Collapsed;
+                fwSettingsBtn.Visibility = Visibility.Collapsed;
+                fwRecheckBtn.IsEnabled = false;
+            }
+            else
+            {
+                fwStatusBorder.Visibility = Visibility.Collapsed;
+            }
+
+            var host = LocalNetworkAddress();
+            var url = showStageTarget
+                ? $"http://{host}:{_stageServerPort}/stage"
+                : _vm.BuildRemoteUrl(host, _stageServerPort);
+            urlBox.Text = url;
+            qrControl.SetPayload(url);
+            instructionsText.Text = showStageTarget
+                ? "Scan on a stage tablet or phone to open the live confidence display (current slide, next slide, timer & notes)."
+                : "Point your phone's camera at this QR code while on the same Wi-Fi network to open the touch remote control.";
+
+            remoteModeBtn.Background = !showStageTarget ? cyanBr : null;
+            remoteModeBtn.Foreground = !showStageTarget ? new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15)) : null;
+            stageModeBtn.Background = showStageTarget ? cyanBr : null;
+            stageModeBtn.Foreground = showStageTarget ? new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15)) : null;
+            regenBtn.Visibility = showStageTarget ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        toggleBtn.Click += (_, _) => OnToggleStageServer(this, new RoutedEventArgs());
+        remoteModeBtn.Click += (_, _) => { showStageTarget = false; RefreshLocal(); };
+        stageModeBtn.Click += (_, _) => { showStageTarget = true; RefreshLocal(); };
+        copyBtn.Click += (_, _) =>
+        {
+            if (string.IsNullOrEmpty(urlBox.Text)) return;
+            try
+            {
+                var dp = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
+                dp.SetText(urlBox.Text);
+                global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dp);
+                copyBtn.Content = "Copied!";
+            }
+            catch { }
+        };
+        regenBtn.Click += (_, _) =>
+        {
+            _vm.RegenerateRemoteAccessToken();
+            _refreshPhoneRemoteFlyout?.Invoke();
+            _refreshPhoneRemoteSettings?.Invoke();
+            RefreshLocal();
+            ShowNotice("Generated a new Phone Remote access code — previously paired phones must scan the updated QR code.");
+        };
+
+        RefreshLocal();
+        refresh = RefreshLocal;
+
+        var rootStack = new StackPanel { Spacing = 10 };
+        rootStack.Children.Add(headerGrid);
+        rootStack.Children.Add(offDesc);
+        rootStack.Children.Add(activeWrap);
+
+        if (compact) return rootStack;
+        return new Border
+        {
+            Background = elevatedBr,
+            BorderBrush = borderBr,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14),
+            Child = rootStack
+        };
+    }
+
+    private string ExportWindowsUiPreferencesJson()
+    {
+        var modeStr = _vm.AppearanceMode switch
+        {
+            PrezentAppearanceMode.Light => "light",
+            PrezentAppearanceMode.LowLight => "low_light",
+            _ => "dark"
+        };
+        var payload = new BackupPreferencesPayload(
+            Platform: "windows",
+            Mode: modeStr,
+            DimLevel: _vm.LowLightDimLevel,
+            WarmFilter: _vm.LowLightWarmFilter,
+            PreventSleepWhileOpen: _vm.PreventSleepWhileOpen,
+            AudienceDisplay: _audienceDisplay,
+            ShowHouseOfWorship: _showHouseOfWorship,
+            AdvanceScheduleAfterGoLive: _advanceScheduleAfterGoLive,
+            CcliLicenseNumber: _ccliLicenseNumber,
+            RtmpUrl: _rtmpUrl);
+        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private void ApplyWindowsUiPreferencesJson(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+
+            if ((root.TryGetProperty("Mode", out var modeEl) || root.TryGetProperty("appearanceMode", out modeEl))
+                && modeEl.ValueKind == JsonValueKind.String)
+            {
+                var mode = modeEl.GetString() switch
+                {
+                    "light" => PrezentAppearanceMode.Light,
+                    "low_light" or "lowLight" => PrezentAppearanceMode.LowLight,
+                    _ => PrezentAppearanceMode.Dark
+                };
+                _vm.SetAppearanceMode(mode);
+            }
+            if ((root.TryGetProperty("DimLevel", out var dimEl) || root.TryGetProperty("lowLightDimLevel", out dimEl))
+                && dimEl.TryGetDouble(out var dimVal))
+            {
+                _vm.LowLightDimLevel = Math.Clamp(dimVal, 0.15, 0.78);
+            }
+            if ((root.TryGetProperty("WarmFilter", out var warmEl) || root.TryGetProperty("lowLightWarmFilter", out warmEl))
+                && (warmEl.ValueKind == JsonValueKind.True || warmEl.ValueKind == JsonValueKind.False))
+            {
+                _vm.LowLightWarmFilter = warmEl.GetBoolean();
+            }
+            if ((root.TryGetProperty("PreventSleepWhileOpen", out var sleepEl) || root.TryGetProperty("preventSleepWhileOpen", out sleepEl))
+                && (sleepEl.ValueKind == JsonValueKind.True || sleepEl.ValueKind == JsonValueKind.False))
+            {
+                _vm.SetPreventSleepWhileOpen(sleepEl.GetBoolean());
+            }
+            if ((root.TryGetProperty("ShowHouseOfWorship", out var howEl) || root.TryGetProperty("showHouseOfWorship", out howEl))
+                && (howEl.ValueKind == JsonValueKind.True || howEl.ValueKind == JsonValueKind.False))
+            {
+                _showHouseOfWorship = howEl.GetBoolean();
+            }
+            if ((root.TryGetProperty("AdvanceScheduleAfterGoLive", out var advEl) || root.TryGetProperty("advanceScheduleAfterGoLive", out advEl))
+                && (advEl.ValueKind == JsonValueKind.True || advEl.ValueKind == JsonValueKind.False))
+            {
+                _advanceScheduleAfterGoLive = advEl.GetBoolean();
+                if (_classicShell is not null) _classicShell.AdvanceScheduleAfterGoLive = _advanceScheduleAfterGoLive;
+            }
+            if ((root.TryGetProperty("CcliLicenseNumber", out var ccliEl) || root.TryGetProperty("ccliLicenseNumber", out ccliEl))
+                && ccliEl.ValueKind == JsonValueKind.String)
+            {
+                _ccliLicenseNumber = ccliEl.GetString() ?? "";
+            }
+            if ((root.TryGetProperty("RtmpUrl", out var rtmpEl) || root.TryGetProperty("captureRtmpUrl", out rtmpEl))
+                && rtmpEl.ValueKind == JsonValueKind.String)
+            {
+                var rtmp = rtmpEl.GetString();
+                if (!string.IsNullOrWhiteSpace(rtmp)) _rtmpUrl = rtmp;
+            }
+            if (root.TryGetProperty("AudienceDisplay", out var dispEl) && dispEl.ValueKind == JsonValueKind.Object)
+            {
+                var chosen = JsonSerializer.Deserialize<AudienceDisplayChoice>(dispEl.GetRawText());
+                _audienceDisplay = chosen is { Name.Length: > 0 } ? chosen : null;
+            }
+
+            ApplyAppearanceVisuals();
+        }
+        catch
+        {
+            // Ignore malformed or cross-platform preference keys cleanly.
+        }
+    }
+
+    private static string SanitizeFilenameStem(string raw, string fallback)
+    {
+        var trimmed = (raw ?? "").Trim();
+        foreach (var ch in Path.GetInvalidFileNameChars()) trimmed = trimmed.Replace(ch, '-');
+        return string.IsNullOrWhiteSpace(trimmed) ? fallback : trimmed;
+    }
+
+    private async Task<string?> PickSaveFileAsync(string suggestedFileName, string fileTypeLabel, string extension)
+    {
+        var picker = new global::Windows.Storage.Pickers.FileSavePicker
+        {
+            SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
+            SuggestedFileName = suggestedFileName
+        };
+        picker.FileTypeChoices.Add(fileTypeLabel, new List<string> { extension });
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+        var file = await picker.PickSaveFileAsync();
+        return file?.Path;
+    }
+
+    private async Task<string?> PickOpenFileAsync(params string[] extensions)
+    {
+        var picker = new global::Windows.Storage.Pickers.FileOpenPicker
+        {
+            SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary
+        };
+        foreach (var ext in extensions) picker.FileTypeFilter.Add(ext);
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+        var file = await picker.PickSingleFileAsync();
+        return file?.Path;
+    }
+
+    private void OnSaveScheduleFile(object sender, RoutedEventArgs e) => RunGuarded("save schedule", SaveCurrentScheduleOrPromptAsync);
+    private void OnSaveScheduleFileAs(object sender, RoutedEventArgs e) => RunGuarded("save schedule as", SaveScheduleAsAsync);
+    private void OnOpenScheduleFile(object sender, RoutedEventArgs e) => RunGuarded("open schedule", OpenScheduleFileAsync);
+    private void OnImportScheduleFile(object sender, RoutedEventArgs e) => RunGuarded("import schedule", ImportScheduleFileAsync);
+    private void OnExportBundle(object sender, RoutedEventArgs e) => RunGuarded("export schedule bundle", ExportScheduleBundleAsync);
+    private void OnClearSchedule(object sender, RoutedEventArgs e) => ClearActiveSchedule();
+    private void OnCreateBackup(object sender, RoutedEventArgs e) => RunGuarded("create backup", () => CreateFullBackupAsync(_backupIncludeMedia));
+    private void OnRestoreBackup(object sender, RoutedEventArgs e) => RunGuarded("restore backup", RestoreFullBackupFromMenuAsync);
+
+    private async Task SaveCurrentScheduleOrPromptAsync()
+    {
+        if (!string.IsNullOrEmpty(_vm.CurrentScheduleFilePath))
+        {
+            await SaveScheduleToPathAsync(_vm.CurrentScheduleFilePath, includeMedia: false);
+        }
+        else
+        {
+            await SaveScheduleAsAsync();
+        }
+    }
+
+    private async Task SaveScheduleAsAsync()
+    {
+        if (_longTaskRunning || _vm.IsBusy) return;
+        var stem = SanitizeFilenameStem(_vm.CurrentScheduleDisplayName, "SundayService");
+        var dest = await PickSaveFileAsync(stem, "Prezent Schedule (.pztsched)", ".pztsched");
+        if (string.IsNullOrEmpty(dest)) return;
+        await SaveScheduleToPathAsync(dest, includeMedia: false);
+    }
+
+    private async Task ExportScheduleBundleAsync()
+    {
+        if (_longTaskRunning || _vm.IsBusy) return;
+        var stem = SanitizeFilenameStem(_vm.CurrentScheduleDisplayName, "SundayService");
+        var dest = await PickSaveFileAsync(stem, "Prezent Portable Service Bundle (.pztpkg)", ".pztpkg");
+        if (string.IsNullOrEmpty(dest)) return;
+        await SaveScheduleToPathAsync(dest, includeMedia: true);
+    }
+
+    private async Task SaveScheduleToPathAsync(string destPath, bool includeMedia)
     {
         if (_longTaskRunning || _vm.IsBusy) return;
         _longTaskRunning = true;
         try
         {
-            var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "SundayService.pztpkg");
-            var res = await _vm.ExportPztpkgAsync(dest, includeMedia: true);
-            ShowNotice(res.Ok != 0
-                ? $"Service bundle exported to {dest}"
-                : $"The service bundle could not be exported: {res.GetMessage()}");
+            var res = await _vm.SaveScheduleFileAsync(destPath, scheduleNameOverride: null, includeMedia: includeMedia);
+            ShowNotice(res.Ok
+                ? res.Message
+                : $"Could not save schedule “{Path.GetFileName(destPath)}”: {res.Message}");
         }
         catch (Exception ex)
         {
-            CrashLog.Write("export bundle", ex);
-            ShowNotice($"The service bundle could not be exported: {ex.Message}");
+            CrashLog.Write("save schedule", ex);
+            ShowNotice($"Could not save schedule: {ex.Message}");
+        }
+        finally
+        {
+            _longTaskRunning = false;
+        }
+    }
+
+    private Task OpenScheduleFileAsync() => LoadScheduleWithPickerAsync(replaceExisting: true);
+    private Task ImportScheduleFileAsync() => LoadScheduleWithPickerAsync(replaceExisting: false);
+
+    private async Task LoadScheduleWithPickerAsync(bool replaceExisting)
+    {
+        if (_longTaskRunning || _vm.IsBusy) return;
+        var src = await PickOpenFileAsync(".pztsched", ".pztpkg");
+        if (string.IsNullOrEmpty(src)) return;
+        _longTaskRunning = true;
+        try
+        {
+            var res = await _vm.LoadScheduleFileAsync(src, replaceExisting: replaceExisting);
+            ShowNotice(res.Ok
+                ? res.Message
+                : $"Could not load schedule “{Path.GetFileName(src)}”: {res.Message}");
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("load schedule", ex);
+            ShowNotice($"Could not load schedule: {ex.Message}");
+        }
+        finally
+        {
+            _longTaskRunning = false;
+        }
+    }
+
+    private void ClearActiveSchedule()
+    {
+        if (_vm.ClearSchedule())
+        {
+            ShowNotice("Cleared active schedule.");
+        }
+    }
+
+    private async Task<BackupSummaryDto?> CreateFullBackupAsync(bool includeMedia)
+    {
+        if (_longTaskRunning || _vm.IsBusy) return null;
+        var suggested = $"Prezent_Backup_{DateTime.Now:yyyy-MM-dd}";
+        var dest = await PickSaveFileAsync(suggested, "Prezent Full Configuration Backup (.pztbackup)", ".pztbackup");
+        if (string.IsNullOrEmpty(dest)) return null;
+
+        _longTaskRunning = true;
+        try
+        {
+            var prefsJson = ExportWindowsUiPreferencesJson();
+            var res = await _vm.CreateBackupAsync(dest, prefsJson, includeMedia);
+            ShowNotice(res.Ok
+                ? $"Full configuration backup saved to {Path.GetFileName(dest)} ({res.ItemsCount} items · {res.ScreensCount} screens · {res.FormattedSize})."
+                : $"Full configuration backup failed: {res.Message}");
+            return res;
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("create backup", ex);
+            ShowNotice($"Full configuration backup failed: {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            _longTaskRunning = false;
+        }
+    }
+
+    private async Task RestoreFullBackupFromMenuAsync()
+    {
+        if (_longTaskRunning || _vm.IsBusy) return;
+        var src = await PickOpenFileAsync(".pztbackup");
+        if (string.IsNullOrEmpty(src)) return;
+
+        var info = _vm.InspectBackup(src);
+        if (!info.Ok)
+        {
+            ShowNotice($"Invalid backup file: {info.Message}");
+            return;
+        }
+
+        var fileName = Path.GetFileName(src);
+        var dateStr = string.IsNullOrWhiteSpace(info.CreatedAt)
+            ? "Unknown date"
+            : info.CreatedAt.Replace("T", " ").Replace("Z", " UTC");
+        var mediaNote = info.MediaFilesCount > 0 ? $" · {info.MediaFilesCount} media file(s)" : "";
+        var dlg = new ContentDialog
+        {
+            Title = $"Restore full configuration from “{fileName}”?",
+            Content = $"Created: {dateStr}\n" +
+                      $"Contents: {info.ItemsCount} library items · {info.SchedulesCount} schedule(s) · {info.ScreensCount} screen(s) · {info.ThemesCount} theme(s) · {info.MacrosCount} macro(s){mediaNote} ({info.FormattedSize})\n\n" +
+                      "Restoring replaces your current Prezent library, screen geometry, looks, schedules, and settings immediately.",
+            PrimaryButtonText = "Restore Backup",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close
+        };
+
+        if (await ShowDialogAsync(dlg) == ContentDialogResult.Primary)
+        {
+            await ExecuteRestoreBackupAsync(src);
+        }
+    }
+
+    private async Task<bool> ExecuteRestoreBackupAsync(string srcPath)
+    {
+        if (_longTaskRunning || _vm.IsBusy) return false;
+        _longTaskRunning = true;
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var outcome = await _vm.RestoreBackupAsync(srcPath);
+            var ms = Math.Max(1L, sw.ElapsedMilliseconds);
+            if (outcome.Summary.Ok)
+            {
+                if (!string.IsNullOrWhiteSpace(outcome.UiPreferencesJson))
+                {
+                    ApplyWindowsUiPreferencesJson(outcome.UiPreferencesJson);
+                }
+                ApplyWorkspaceMode(_vm.WorkspaceMode);
+                UpdateGpuBadge();
+                ShowNotice($"Restored backup “{Path.GetFileName(srcPath)}” in {ms} ms ({outcome.Summary.ItemsCount} items, {outcome.Summary.ScreensCount} screens).");
+                return true;
+            }
+            ShowNotice($"Could not restore backup “{Path.GetFileName(srcPath)}”: {outcome.Summary.Message}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("restore backup", ex);
+            ShowNotice($"Could not restore backup: {ex.Message}");
+            return false;
         }
         finally
         {
@@ -803,27 +1535,10 @@ public sealed partial class MainWindow : Window
         screensPanel.Children.Add(inputsCard);
         pivot.Items.Add(new PivotItem { Header = "Screens & Inputs", Content = new ScrollViewer { Content = screensPanel } });
 
-        // 3. Audio & Network
-        var stageBtn = new Button { Content = _stageServerPort != 0 ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)" };
-        // The web remote only answers requests that carry the access token, so the link is shown whole.
-        var remoteLinkBox = new TextBox { Header = "Web remote link (open on a phone or tablet on this network)", IsReadOnly = true, Width = 560 };
-        var newLinkBtn = new Button { Content = "Replace the remote link (devices using the old one are locked out)" };
-        void ShowRemoteLink() => remoteLinkBox.Text = _stageServerPort != 0
-            ? _vm.BuildRemoteUrl(LocalNetworkAddress(), _stageServerPort)
-            : "Start the server to get the link";
-        ShowRemoteLink();
-        stageBtn.Click += (_, _) =>
-        {
-            OnToggleStageServer(this, new RoutedEventArgs());
-            stageBtn.Content = _stageServerPort != 0 ? "Stop LAN Stage & Remote Server" : "Start LAN Stage & Remote Server (:50050)";
-            ShowRemoteLink();
-        };
-        newLinkBtn.Click += (_, _) =>
-        {
-            _vm.RegenerateRemoteAccessToken();
-            ShowRemoteLink();
-        };
-        var netPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
+        // 3. Audio & Network (includes Wi-Fi Phone Remote QR Code Pairing — Off by default)
+        var phoneRemoteSettingsCard = BuildPhoneRemoteQrPanel(compact: false, out var refreshNetQr);
+        var netPanel = new StackPanel { Spacing = 12, Padding = new Thickness(0, 10, 12, 10) };
+        netPanel.Children.Add(phoneRemoteSettingsCard);
         netPanel.Children.Add(new TextBlock
         {
             Text = _vm.IsAudioPlaybackSupported
@@ -831,11 +1546,8 @@ public sealed partial class MainWindow : Window
                 : EngineViewModel.AudioUnsupportedNotice,
             FontSize = 12
         });
-        netPanel.Children.Add(stageBtn);
-        netPanel.Children.Add(remoteLinkBox);
-        netPanel.Children.Add(newLinkBtn);
-        netPanel.Children.Add(new TextBlock { Text = "Endpoints: /stage (Confidence) • /remote (Web Control) • /v1/* (Companion / Stream Deck)", FontSize = 11 });
-        pivot.Items.Add(new PivotItem { Header = "Audio & Network", Content = netPanel });
+        netPanel.Children.Add(new TextBlock { Text = "Endpoints: /remote (Phone Control) • /stage (Confidence Display) • /v1/* (Companion / Stream Deck)", FontSize = 11, Opacity = 0.78 });
+        pivot.Items.Add(new PivotItem { Header = "Audio & Network", Content = new ScrollViewer { Content = netPanel } });
 
         // 4. MIDI & Blackmagic Design (ProPresenter-Compatible MIDI + DeckLink SDI Key&Fill + ATEM)
         var midiCfg = _vm.GetMidiConfig();
@@ -964,6 +1676,291 @@ public sealed partial class MainWindow : Window
         advPanel.Children.Add(new TextBlock { Text = $"Prezent v1.4 • Core ABI v{EngineViewModel.ExpectedAbiVersion} • Direct3D 11.1 + CoreMIDI/WinMM + Blackmagic DeckLink/ATEM", FontSize = 11 });
         pivot.Items.Add(new PivotItem { Header = "GPU & Video", Content = new ScrollViewer { Content = advPanel } });
 
+        // 6. Backups & Schedules (.pztbackup full config snapshots + .pztsched / .pztpkg schedule files)
+        var cardElevatedBg = Application.Current.Resources.TryGetValue("BoothElevatedBrush", out var bkEb) && bkEb is Brush bkElevBrush ? bkElevBrush : null;
+        var cardBorderBr = Application.Current.Resources.TryGetValue("BoothBorderBrush", out var bkBb) && bkBb is Brush bkBorderBrush ? bkBorderBrush : null;
+        var cardCanvasBg = Application.Current.Resources.TryGetValue("BoothCanvasBrush", out var bkCb) && bkCb is Brush bkCanvasBrush ? bkCanvasBrush : null;
+        var cyanBr = Application.Current.Resources.TryGetValue("PrismCyanBrush", out var bkCy) && bkCy is Brush bkCyanBrush ? bkCyanBrush : null;
+
+        Border MakeSettingsCard(UIElement child) => new()
+        {
+            Background = cardElevatedBg,
+            BorderBrush = cardBorderBr,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14),
+            Child = child
+        };
+
+        var inventorySummaryText = new TextBlock { FontSize = 12, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap };
+        var lastBackupStatusText = new TextBlock { FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        var schedStatusTitleText = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        var schedStatusMetaText = new TextBlock { FontSize = 11.5, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), Opacity = 0.8, TextWrapping = TextWrapping.Wrap };
+
+        void RefreshBackupAndScheduleTabUi()
+        {
+            var screensCount = _vm.ListScreens().Count;
+            inventorySummaryText.Text =
+                $"Library: {_vm.LibraryItems.Count} items   •   Schedule: {_vm.ScheduleItems.Count} items   •   Screens: {screensCount}   •   Macros: {_vm.Macros.Count}   •   CCLI: {_vm.CcliUsage.Count}";
+
+            if (!string.IsNullOrEmpty(_vm.LastBackupSummary))
+            {
+                lastBackupStatusText.Text = $"Last backup: {_vm.LastBackupSummary}";
+                lastBackupStatusText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                lastBackupStatusText.Visibility = Visibility.Collapsed;
+            }
+
+            schedStatusTitleText.Text = _vm.CurrentScheduleDisplayName;
+            schedStatusMetaText.Text = string.IsNullOrEmpty(_vm.CurrentScheduleFilePath)
+                ? $"{_vm.ScheduleItems.Count} item(s) in active schedule · unsaved"
+                : $"{_vm.ScheduleItems.Count} item(s) · {Path.GetFileName(_vm.CurrentScheduleFilePath)}";
+        }
+
+        // Inline restore confirmation panel (avoids nested ContentDialog while Settings is open)
+        string? pendingRestorePath = null;
+        var restoreConfirmTitle = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var restoreConfirmDetails = new TextBlock { FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+        var confirmRestoreBtn = new Button
+        {
+            Content = "Confirm & Restore Live",
+            Background = new SolidColorBrush(ColorHelper.FromArgb(255, 245, 158, 11)),
+            Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 11, 15, 25))
+        };
+        var cancelRestoreBtn = new Button { Content = "Cancel" };
+        var restoreConfirmActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        restoreConfirmActions.Children.Add(confirmRestoreBtn);
+        restoreConfirmActions.Children.Add(cancelRestoreBtn);
+
+        var restoreConfirmStack = new StackPanel { Spacing = 8 };
+        restoreConfirmStack.Children.Add(restoreConfirmTitle);
+        restoreConfirmStack.Children.Add(restoreConfirmDetails);
+        restoreConfirmStack.Children.Add(restoreConfirmActions);
+
+        var restoreConfirmPanel = new Border
+        {
+            Background = cardCanvasBg,
+            BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(180, 245, 158, 11)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12),
+            Visibility = Visibility.Collapsed,
+            Child = restoreConfirmStack
+        };
+
+        var includeMediaToggle = new ToggleSwitch
+        {
+            Header = "Include referenced slide media files",
+            OnContent = "Embeds background images & videos (larger archive, portable across PCs)",
+            OffContent = "Instant configuration-only snapshot (typically under 1 MB)",
+            IsOn = _backupIncludeMedia
+        };
+        includeMediaToggle.Toggled += (_, _) => _backupIncludeMedia = includeMediaToggle.IsOn;
+
+        var backupFeedbackText = new TextBlock { FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+
+        var backupNowBtn = new Button
+        {
+            Content = "Back Up Full Configuration…",
+            Background = cyanBr,
+            Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15))
+        };
+        var restorePickBtn = new Button { Content = "Restore Backup…" };
+
+        backupNowBtn.Click += async (_, _) =>
+        {
+            backupNowBtn.IsEnabled = false;
+            restorePickBtn.IsEnabled = false;
+            try
+            {
+                var res = await CreateFullBackupAsync(_backupIncludeMedia);
+                if (res is not null)
+                {
+                    backupFeedbackText.Text = res.Ok
+                        ? $"Saved backup ({res.ItemsCount} items · {res.ScreensCount} screens · {res.FormattedSize})."
+                        : $"Backup failed: {res.Message}";
+                    backupFeedbackText.Visibility = Visibility.Visible;
+                }
+                RefreshBackupAndScheduleTabUi();
+            }
+            catch (Exception ex)
+            {
+                CrashLog.Write("settings backup", ex);
+                backupFeedbackText.Text = $"Backup failed: {ex.Message}";
+                backupFeedbackText.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                backupNowBtn.IsEnabled = true;
+                restorePickBtn.IsEnabled = true;
+            }
+        };
+
+        restorePickBtn.Click += async (_, _) =>
+        {
+            try
+            {
+                var src = await PickOpenFileAsync(".pztbackup");
+                if (string.IsNullOrEmpty(src)) return;
+                var info = _vm.InspectBackup(src);
+                if (!info.Ok)
+                {
+                    pendingRestorePath = null;
+                    restoreConfirmPanel.Visibility = Visibility.Collapsed;
+                    backupFeedbackText.Text = $"Invalid backup file: {info.Message}";
+                    backupFeedbackText.Visibility = Visibility.Visible;
+                    return;
+                }
+                pendingRestorePath = src;
+                var dateStr = string.IsNullOrWhiteSpace(info.CreatedAt)
+                    ? "Unknown date"
+                    : info.CreatedAt.Replace("T", " ").Replace("Z", " UTC");
+                var mediaNote = info.MediaFilesCount > 0 ? $" · {info.MediaFilesCount} media file(s)" : "";
+                restoreConfirmTitle.Text = $"Restore full configuration from “{Path.GetFileName(src)}”?";
+                restoreConfirmDetails.Text =
+                    $"Created: {dateStr}\n" +
+                    $"Contents: {info.ItemsCount} library items · {info.SchedulesCount} schedule(s) · {info.ScreensCount} screen(s) · {info.ThemesCount} theme(s) · {info.MacrosCount} macro(s){mediaNote} ({info.FormattedSize})\n" +
+                    "Restoring replaces your current Prezent library, screen geometry, looks, schedules, and settings live without restarting.";
+                restoreConfirmPanel.Visibility = Visibility.Visible;
+                backupFeedbackText.Visibility = Visibility.Collapsed;
+            }
+            catch (Exception ex)
+            {
+                CrashLog.Write("pick restore backup", ex);
+                backupFeedbackText.Text = $"Could not open backup: {ex.Message}";
+                backupFeedbackText.Visibility = Visibility.Visible;
+            }
+        };
+
+        cancelRestoreBtn.Click += (_, _) =>
+        {
+            pendingRestorePath = null;
+            restoreConfirmPanel.Visibility = Visibility.Collapsed;
+        };
+
+        confirmRestoreBtn.Click += async (_, _) =>
+        {
+            if (string.IsNullOrEmpty(pendingRestorePath)) return;
+            var target = pendingRestorePath;
+            confirmRestoreBtn.IsEnabled = false;
+            cancelRestoreBtn.IsEnabled = false;
+            backupNowBtn.IsEnabled = false;
+            restorePickBtn.IsEnabled = false;
+            try
+            {
+                var ok = await ExecuteRestoreBackupAsync(target);
+                pendingRestorePath = null;
+                restoreConfirmPanel.Visibility = Visibility.Collapsed;
+                backupFeedbackText.Text = ok
+                    ? $"Restored “{Path.GetFileName(target)}” live."
+                    : $"Restore of “{Path.GetFileName(target)}” failed — see notice bar for details.";
+                backupFeedbackText.Visibility = Visibility.Visible;
+                screenStudio.RefreshExternalState();
+                RefreshBackupAndScheduleTabUi();
+            }
+            catch (Exception ex)
+            {
+                CrashLog.Write("confirm restore backup", ex);
+                backupFeedbackText.Text = $"Restore failed: {ex.Message}";
+                backupFeedbackText.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                confirmRestoreBtn.IsEnabled = true;
+                cancelRestoreBtn.IsEnabled = true;
+                backupNowBtn.IsEnabled = true;
+                restorePickBtn.IsEnabled = true;
+            }
+        };
+
+        var backupBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        backupBtnRow.Children.Add(backupNowBtn);
+        backupBtnRow.Children.Add(restorePickBtn);
+
+        var backupCardStack = new StackPanel { Spacing = 10 };
+        backupCardStack.Children.Add(new TextBlock { Text = "FULL CONFIGURATION BACKUP (.pztbackup)", FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Opacity = 0.8 });
+        backupCardStack.Children.Add(new TextBlock
+        {
+            Text = "Snapshot your entire Prezent configuration into a single portable archive — songs, presentations, schedules, screens & warp geometry, looks, themes, macros, timers, props, stage layouts, CCLI history, and app preferences — in milliseconds, and restore live without restarting.",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.85
+        });
+        backupCardStack.Children.Add(new Border
+        {
+            Background = cardCanvasBg,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 7, 10, 7),
+            Child = inventorySummaryText
+        });
+        backupCardStack.Children.Add(includeMediaToggle);
+        backupCardStack.Children.Add(backupBtnRow);
+        backupCardStack.Children.Add(restoreConfirmPanel);
+        backupCardStack.Children.Add(lastBackupStatusText);
+        backupCardStack.Children.Add(backupFeedbackText);
+
+        // Schedule files card
+        var saveSchedBtn = new Button
+        {
+            Content = "Save Schedule",
+            Background = cyanBr,
+            Foreground = new SolidColorBrush(ColorHelper.FromArgb(255, 8, 10, 15))
+        };
+        var saveSchedAsBtn = new Button { Content = "Save As…" };
+        var exportBundleBtn = new Button { Content = "Export Bundle (.pztpkg)…" };
+        var openSchedBtn = new Button { Content = "Open Schedule (Replace)…" };
+        var importSchedBtn = new Button { Content = "Import (Append)…" };
+        var clearSchedBtn = new Button { Content = "Clear Schedule" };
+
+        saveSchedBtn.Click += async (_, _) => { await SaveCurrentScheduleOrPromptAsync(); RefreshBackupAndScheduleTabUi(); };
+        saveSchedAsBtn.Click += async (_, _) => { await SaveScheduleAsAsync(); RefreshBackupAndScheduleTabUi(); };
+        exportBundleBtn.Click += async (_, _) => { await ExportScheduleBundleAsync(); RefreshBackupAndScheduleTabUi(); };
+        openSchedBtn.Click += async (_, _) => { await OpenScheduleFileAsync(); RefreshBackupAndScheduleTabUi(); };
+        importSchedBtn.Click += async (_, _) => { await ImportScheduleFileAsync(); RefreshBackupAndScheduleTabUi(); };
+        clearSchedBtn.Click += (_, _) => { ClearActiveSchedule(); RefreshBackupAndScheduleTabUi(); };
+
+        var schedRow1 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        schedRow1.Children.Add(saveSchedBtn);
+        schedRow1.Children.Add(saveSchedAsBtn);
+        schedRow1.Children.Add(exportBundleBtn);
+
+        var schedRow2 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        schedRow2.Children.Add(openSchedBtn);
+        schedRow2.Children.Add(importSchedBtn);
+        schedRow2.Children.Add(clearSchedBtn);
+
+        var schedSummaryBox = new StackPanel { Spacing = 2 };
+        schedSummaryBox.Children.Add(schedStatusTitleText);
+        schedSummaryBox.Children.Add(schedStatusMetaText);
+
+        var scheduleCardStack = new StackPanel { Spacing = 10 };
+        scheduleCardStack.Children.Add(new TextBlock { Text = "SCHEDULES & SERVICE FILES (.pztsched · .pztpkg)", FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Opacity = 0.8 });
+        scheduleCardStack.Children.Add(new Border
+        {
+            Background = cardCanvasBg,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 8, 10, 8),
+            Child = schedSummaryBox
+        });
+        scheduleCardStack.Children.Add(new TextBlock
+        {
+            Text = "Save lightweight .pztsched files for quick week-to-week reuse and sharing, or export a self-contained .pztpkg bundle with embedded media.",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.85
+        });
+        scheduleCardStack.Children.Add(schedRow1);
+        scheduleCardStack.Children.Add(schedRow2);
+
+        RefreshBackupAndScheduleTabUi();
+
+        var backupsPanel = new StackPanel { Spacing = 14, Padding = new Thickness(0, 10, 12, 10) };
+        backupsPanel.Children.Add(MakeSettingsCard(backupCardStack));
+        backupsPanel.Children.Add(MakeSettingsCard(scheduleCardStack));
+        pivot.Items.Add(new PivotItem { Header = "Backups & Schedules", Content = new ScrollViewer { Content = backupsPanel } });
+
         var dlg = new ContentDialog
         {
             Title = "Prezent Settings",
@@ -975,6 +1972,7 @@ public sealed partial class MainWindow : Window
         // Another dialog is up, so this one will not be shown: the hook belongs to the Settings already open.
         if (_dialogOpen) return;
         _refreshDisplayPicker = screenStudio.RefreshExternalState;
+        _refreshPhoneRemoteSettings = refreshNetQr;
         try
         {
             await ShowDialogAsync(dlg);
@@ -982,6 +1980,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             _refreshDisplayPicker = null;
+            _refreshPhoneRemoteSettings = null;
         }
     }
 
@@ -1080,7 +2079,8 @@ public sealed partial class MainWindow : Window
                    "Ctrl+Alt+1 — Configure Screens    |   Ctrl+R — Reflow / Lyric Editor\n" +
                    "Page Down — Go Live (Classic)     |   Ctrl+Shift+N — Alerts Window\n" +
                    "Ctrl+Shift+L — Toggle Low Light   |   Ctrl+, — Open Settings\n" +
-                   "Ctrl+N — New Song",
+                   "Ctrl+N — New Song                 |   Ctrl+O — Open Schedule\n" +
+                   "Ctrl+S — Save Schedule            |   Ctrl+Shift+S — Save Schedule As",
             FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
             FontSize = 12
         };

@@ -2093,6 +2093,181 @@ void test_empty_path_rejected_and_aux_state_and_prop_clear_persist() {
     }
 }
 
+void test_full_config_backup_inspect_and_live_restore() {
+    const std::string path = db_path("backup_restore.sqlite3");
+    const std::string backup_file = db_path("booth_full.pztbackup");
+    const std::string bogus_file = db_path("not_a_backup.pztbackup");
+    const std::string prefs_json = R"({"appearance":"low_light","lowLightDim":0.52,"keepAwake":true})";
+
+    PrezentEngine* e = prezent_engine_create(path.c_str());
+    EXPECT_TRUE(e != nullptr);
+    if (!e) return;
+    EXPECT_EQ(prezent_seed_demo_data(e), PREZENT_OK);
+
+    // Customize full booth configuration: song, schedule, screen warp, transition, workspace mode, stage message.
+    char song_id[64]{};
+    EXPECT_EQ(prezent_create_song_from_text(e, "Backup Anthem", "Test Author", "Line one\nLine two", song_id, sizeof(song_id)), PREZENT_OK);
+    EXPECT_EQ(prezent_add_item_to_schedule(e, song_id, 0), PREZENT_OK);
+    EXPECT_EQ(prezent_set_workspace_mode(e, PREZENT_WORKSPACE_CLASSIC), PREZENT_OK);
+    EXPECT_EQ(prezent_set_transition_duration_ms(e, 640), PREZENT_OK);
+    EXPECT_EQ(prezent_set_stage_message(e, "Communion after chorus"), PREZENT_OK);
+
+    PrezentScreenWarpConfig warp{};
+    EXPECT_EQ(prezent_get_screen_warp(e, "screen_main", &warp), PREZENT_OK);
+    warp.tl_x = 0.08f;
+    warp.tr_y = 0.04f;
+    warp.blend_left = 0.18f;
+    warp.blend_gamma = 2.6f;
+    warp.led_crop_w = 0.5f;
+    EXPECT_EQ(prezent_set_screen_warp(e, &warp), PREZENT_OK);
+
+    const int32_t expected_sched_count = prezent_get_schedule_item_count(e);
+    EXPECT_TRUE(expected_sched_count >= 4);
+
+    // 1. Create single-file full configuration backup.
+    PrezentBackupResult bres{};
+    EXPECT_EQ(prezent_create_backup(e, backup_file.c_str(), prefs_json.c_str(), false, &bres), PREZENT_OK);
+    EXPECT_EQ(bres.ok, 1);
+    EXPECT_TRUE(bres.total_bytes > 0);
+    EXPECT_TRUE(bres.items_count >= 4);
+    EXPECT_TRUE(bres.screens_count >= 3);
+    EXPECT_TRUE(std::string(bres.created_at).size() >= 19);
+
+    // 2. Inspect backup without touching the live engine.
+    PrezentBackupResult inspect{};
+    EXPECT_EQ(prezent_inspect_backup(backup_file.c_str(), &inspect), PREZENT_OK);
+    EXPECT_EQ(inspect.ok, 1);
+    EXPECT_EQ(inspect.items_count, bres.items_count);
+    EXPECT_EQ(inspect.screens_count, bres.screens_count);
+
+    // 3. Mutate the live engine drastically.
+    EXPECT_EQ(prezent_clear_schedule(e), PREZENT_OK);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), 0);
+    EXPECT_EQ(prezent_reset_screen_warp(e, "screen_main"), PREZENT_OK);
+    EXPECT_EQ(prezent_set_workspace_mode(e, PREZENT_WORKSPACE_STUDIO), PREZENT_OK);
+    EXPECT_EQ(prezent_set_transition_duration_ms(e, 100), PREZENT_OK);
+    EXPECT_EQ(prezent_set_stage_message(e, "Changed"), PREZENT_OK);
+
+    // 4. Refusing an invalid backup must leave the live engine untouched.
+    {
+        std::ofstream bad(bogus_file, std::ios::binary);
+        bad << "this is not a backup archive";
+    }
+    PrezentBackupResult bad_res{};
+    EXPECT_TRUE(prezent_restore_backup(e, bogus_file.c_str(), nullptr, nullptr, 0, &bad_res) != PREZENT_OK);
+    EXPECT_EQ(bad_res.ok, 0);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), 0);
+    EXPECT_EQ(prezent_get_transition_duration_ms(e), 100u);
+
+    // 5. Live atomic restore brings everything + UI preferences back immediately without restart.
+    char restored_prefs[1024]{};
+    PrezentBackupResult rres{};
+    EXPECT_EQ(prezent_restore_backup(e, backup_file.c_str(), nullptr, restored_prefs, sizeof(restored_prefs), &rres), PREZENT_OK);
+    EXPECT_EQ(rres.ok, 1);
+    EXPECT_EQ(std::string(restored_prefs), prefs_json);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), expected_sched_count);
+    EXPECT_EQ(prezent_get_workspace_mode(e), PREZENT_WORKSPACE_CLASSIC);
+    EXPECT_EQ(prezent_get_transition_duration_ms(e), 640u);
+
+    PrezentScreenWarpConfig restored_warp{};
+    EXPECT_EQ(prezent_get_screen_warp(e, "screen_main", &restored_warp), PREZENT_OK);
+    EXPECT_TRUE(std::abs(restored_warp.tl_x - 0.08f) < 0.001f);
+    EXPECT_TRUE(std::abs(restored_warp.blend_left - 0.18f) < 0.001f);
+    EXPECT_TRUE(std::abs(restored_warp.blend_gamma - 2.6f) < 0.001f);
+    EXPECT_TRUE(std::abs(restored_warp.led_crop_w - 0.5f) < 0.001f);
+
+    PrezentStageSnapshot stage{};
+    EXPECT_EQ(prezent_get_stage_snapshot(e, &stage), PREZENT_OK);
+    EXPECT_EQ(std::string(stage.stage_message), "Communion after chorus");
+    prezent_engine_destroy(e);
+
+    // 6. Re-opening from disk confirms restored WAL database persisted cleanly.
+    PrezentEngine* reopened = prezent_engine_create(path.c_str());
+    EXPECT_TRUE(reopened != nullptr);
+    if (!reopened) return;
+    EXPECT_EQ(prezent_get_schedule_item_count(reopened), expected_sched_count);
+    EXPECT_EQ(prezent_get_transition_duration_ms(reopened), 640u);
+    PrezentScreenWarpConfig disk_warp{};
+    EXPECT_EQ(prezent_get_screen_warp(reopened, "screen_main", &disk_warp), PREZENT_OK);
+    EXPECT_TRUE(std::abs(disk_warp.tl_x - 0.08f) < 0.001f);
+    prezent_engine_destroy(reopened);
+}
+
+void test_schedule_file_save_open_import_and_dedup() {
+    const std::string sched_path = db_path("sunday_morning.pztsched");
+    const std::string pkg_path = db_path("sunday_bundle.pztpkg");
+
+    PrezentEngine* e = prezent_engine_create(":memory:");
+    EXPECT_TRUE(e != nullptr);
+    if (!e) return;
+    EXPECT_EQ(prezent_seed_demo_data(e), PREZENT_OK);
+
+    char custom_id[64]{};
+    EXPECT_EQ(prezent_create_song_from_text(e, "Living Hope", "Phil Wickham", "How great the chasm\n\nHallelujah praise the One", custom_id, sizeof(custom_id)), PREZENT_OK);
+    EXPECT_EQ(prezent_add_item_to_schedule(e, custom_id, -1), PREZENT_OK);
+    const int32_t orig_sched = prezent_get_schedule_item_count(e);
+    EXPECT_EQ(orig_sched, 4);
+
+    PrezentLibraryItemSummary lib_buf[64]{};
+    const int32_t lib_before = prezent_search_library_items(e, "", lib_buf, 64);
+
+    // 1. Save lightweight .pztsched schedule file.
+    PrezentScheduleFileResult sres{};
+    EXPECT_EQ(prezent_save_schedule_file(e, sched_path.c_str(), "Easter Morning", false, &sres), PREZENT_OK);
+    EXPECT_EQ(sres.ok, 1);
+    EXPECT_EQ(sres.items_count, orig_sched);
+    EXPECT_TRUE(sres.slides_count >= 6);
+    EXPECT_EQ(std::string(sres.schedule_name), "Easter Morning");
+
+    // 2. Clear schedule, then Open (replace) from .pztsched — must restore exact items without duplicating library songs!
+    EXPECT_EQ(prezent_clear_schedule(e), PREZENT_OK);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), 0);
+
+    PrezentScheduleFileResult open_res{};
+    EXPECT_EQ(prezent_load_schedule_file(e, sched_path.c_str(), nullptr, true, &open_res), PREZENT_OK);
+    EXPECT_EQ(open_res.ok, 1);
+    EXPECT_EQ(open_res.replaced_existing, 1);
+    EXPECT_EQ(open_res.items_count, orig_sched);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), orig_sched);
+    EXPECT_EQ(prezent_search_library_items(e, "", lib_buf, 64), lib_before);
+
+    // 3. Import (append) adds all items without replacing existing entries.
+    PrezentScheduleFileResult imp_res{};
+    EXPECT_EQ(prezent_load_schedule_file(e, sched_path.c_str(), nullptr, false, &imp_res), PREZENT_OK);
+    EXPECT_EQ(imp_res.ok, 1);
+    EXPECT_EQ(imp_res.replaced_existing, 0);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), orig_sched * 2);
+
+    // 4. Open .pztsched into a completely fresh empty library — imports items automatically!
+    PrezentEngine* clean = prezent_engine_create(":memory:");
+    EXPECT_TRUE(clean != nullptr);
+    if (clean) {
+        EXPECT_EQ(prezent_get_schedule_item_count(clean), 0);
+        PrezentScheduleFileResult fresh_res{};
+        EXPECT_EQ(prezent_load_schedule_file(clean, sched_path.c_str(), nullptr, true, &fresh_res), PREZENT_OK);
+        EXPECT_EQ(fresh_res.ok, 1);
+        EXPECT_EQ(fresh_res.items_count, orig_sched);
+        EXPECT_EQ(prezent_get_schedule_item_count(clean), orig_sched);
+        prezent_engine_destroy(clean);
+    }
+
+    // 5. Save & Open portable .pztpkg schedule bundle through the same unified schedule file API.
+    EXPECT_EQ(prezent_clear_schedule(e), PREZENT_OK);
+    EXPECT_EQ(prezent_load_schedule_file(e, sched_path.c_str(), nullptr, true, &open_res), PREZENT_OK);
+    PrezentScheduleFileResult pkg_save{};
+    EXPECT_EQ(prezent_save_schedule_file(e, pkg_path.c_str(), "Sunday Bundle", false, &pkg_save), PREZENT_OK);
+    EXPECT_EQ(pkg_save.ok, 1);
+    EXPECT_EQ(pkg_save.items_count, orig_sched);
+
+    PrezentScheduleFileResult pkg_load{};
+    EXPECT_EQ(prezent_load_schedule_file(e, pkg_path.c_str(), nullptr, true, &pkg_load), PREZENT_OK);
+    EXPECT_EQ(pkg_load.ok, 1);
+    EXPECT_EQ(pkg_load.replaced_existing, 1);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), orig_sched);
+
+    prezent_engine_destroy(e);
+}
+
 } // namespace
 
 int main() {
@@ -2141,6 +2316,8 @@ int main() {
     test_essential_rows_never_touch_an_existing_library();
     test_demo_data_is_unchanged_by_the_essential_rows();
     test_empty_path_rejected_and_aux_state_and_prop_clear_persist();
+    test_full_config_backup_inspect_and_live_restore();
+    test_schedule_file_save_open_import_and_dedup();
 
     fs::remove_all(g_dir, ec);
     return PREZENT_TEST_MAIN_RESULT();

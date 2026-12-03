@@ -3635,4 +3635,297 @@ bool Database::set_setting(std::string_view key, std::string_view value) {
     return ok;
 }
 
+std::optional<std::pair<std::string, std::string>> Database::get_schedule_metadata(const std::string& schedule_id) const {
+    if (!db_ || schedule_id.empty()) return std::nullopt;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT name, service_date FROM schedules WHERE id = ?1 LIMIT 1;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return std::nullopt;
+    }
+    sqlite3_bind_text(stmt, 1, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+    std::optional<std::pair<std::string, std::string>> out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        out = std::make_pair(col_text(stmt, 0), col_text(stmt, 1));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool Database::update_schedule_metadata(const std::string& schedule_id, const std::string& name, const std::string& service_date) {
+    if (!db_ || schedule_id.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE schedules SET name = ?1, service_date = ?2, updated_at = datetime('now') WHERE id = ?3;", &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, service_date.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool Database::clear_schedule(const std::string& schedule_id) {
+    if (!db_ || schedule_id.empty()) return false;
+    Transaction txn(*this);
+    if (!txn) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("DELETE FROM schedule_items WHERE schedule_id = ?1;", &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, schedule_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = step_done(stmt);
+    sqlite3_finalize(stmt);
+    return ok && txn.commit();
+}
+
+bool Database::item_exists_with_slides(const std::string& item_id) const {
+    if (!db_ || item_id.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT 1 FROM items i WHERE i.id = ?1 "
+        "AND EXISTS (SELECT 1 FROM slides s WHERE s.item_id = i.id) LIMIT 1;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, item_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool found = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+namespace {
+
+int32_t count_table_rows(sqlite3* db, const char* table) {
+    if (!db) return 0;
+    const std::string sql = std::string("SELECT COUNT(*) FROM ") + table + ";";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return 0;
+    int32_t count = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        count = static_cast<int32_t>(sqlite3_column_int64(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    return count;
+}
+
+Database::BackupStats query_stats_on(sqlite3* db) {
+    Database::BackupStats stats;
+    if (!db) return stats;
+    stats.items_count = count_table_rows(db, "items");
+    stats.schedules_count = count_table_rows(db, "schedules");
+    stats.screens_count = count_table_rows(db, "screens");
+    stats.themes_count = count_table_rows(db, "themes");
+    stats.macros_count = count_table_rows(db, "macros");
+    return stats;
+}
+
+} // namespace
+
+Database::BackupStats Database::query_backup_stats() const {
+    return query_stats_on(db_);
+}
+
+bool Database::snapshot_to_file(const std::string& dest_sqlite_path, std::string* out_error) const {
+    namespace fs = std::filesystem;
+    const auto fail = [&](std::string msg) {
+        if (out_error) *out_error = std::move(msg);
+        return false;
+    };
+    if (!db_ || dest_sqlite_path.empty()) return fail("Database is not open or destination path is empty.");
+
+    std::error_code ec;
+    fs::remove(utf8_path(dest_sqlite_path), ec);
+    fs::remove(utf8_path(dest_sqlite_path + "-wal"), ec);
+    fs::remove(utf8_path(dest_sqlite_path + "-shm"), ec);
+
+    sqlite3* dest = nullptr;
+    const int open_rc = sqlite3_open_v2(
+        dest_sqlite_path.c_str(),
+        &dest,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        nullptr);
+    if (open_rc != SQLITE_OK || !dest) {
+        std::string err = dest ? sqlite3_errmsg(dest) : sqlite3_errstr(open_rc);
+        if (dest) sqlite3_close_v2(dest);
+        return fail("Could not create temporary backup snapshot: " + err);
+    }
+
+    // Single-file DELETE journal + synchronous=OFF on the temporary snapshot keeps page copy blazingly fast
+    // and guarantees no -wal/-shm sidecars are left behind when the file is packed into .pztbackup.
+    sqlite3_exec(dest, "PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY;", nullptr, nullptr, nullptr);
+
+    sqlite3_backup* bk = sqlite3_backup_init(dest, "main", db_, "main");
+    if (!bk) {
+        std::string err = sqlite3_errmsg(dest);
+        sqlite3_close_v2(dest);
+        fs::remove(utf8_path(dest_sqlite_path), ec);
+        return fail("Failed to initialize SQLite backup: " + err);
+    }
+
+    const int step_rc = sqlite3_backup_step(bk, -1);
+    const int fin_rc = sqlite3_backup_finish(bk);
+    const bool ok = (step_rc == SQLITE_DONE && fin_rc == SQLITE_OK);
+    std::string err = ok ? "" : std::string(sqlite3_errmsg(dest));
+    if (ok) {
+        // sqlite3_backup copies raw header pages (including WAL mode flags 2,2) from the live DB;
+        // switch the standalone snapshot back to DELETE mode AFTER copying so it opens read-only
+        // anywhere with zero -wal/-shm sidecar files!
+        sqlite3_exec(dest, "PRAGMA journal_mode=DELETE;", nullptr, nullptr, nullptr);
+    }
+    sqlite3_close_v2(dest);
+    fs::remove(utf8_path(dest_sqlite_path + "-wal"), ec);
+    fs::remove(utf8_path(dest_sqlite_path + "-shm"), ec);
+    if (!ok) {
+        fs::remove(utf8_path(dest_sqlite_path), ec);
+        return fail("SQLite backup failed: " + err);
+    }
+    return true;
+}
+
+bool Database::validate_backup_sqlite_file(
+    const std::string& src_sqlite_path,
+    BackupStats* out_stats,
+    std::string* out_error) {
+    const auto fail = [&](std::string msg) {
+        if (out_error) *out_error = std::move(msg);
+        return false;
+    };
+    if (src_sqlite_path.empty()) return fail("Backup snapshot path is empty.");
+
+    sqlite3* src = nullptr;
+    const int open_rc = sqlite3_open_v2(src_sqlite_path.c_str(), &src, SQLITE_OPEN_READONLY, nullptr);
+    if (open_rc != SQLITE_OK || !src) {
+        std::string err = src ? sqlite3_errmsg(src) : sqlite3_errstr(open_rc);
+        if (src) sqlite3_close_v2(src);
+        return fail("Backup contains an unreadable SQLite database: " + err);
+    }
+
+    // Prevent untrusted/hostile SQLite triggers or extensions from running during validation.
+    sqlite3_db_config(src, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+    sqlite3_db_config(src, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr);
+    sqlite3_db_config(src, SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr);
+
+    int32_t user_ver = 0;
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(src, "PRAGMA user_version;", -1, &stmt, nullptr) != SQLITE_OK) {
+            std::string err = sqlite3_errmsg(src);
+            sqlite3_close_v2(src);
+            return fail("Backup database header is corrupt: " + err);
+        }
+        if (sqlite3_step(stmt) == SQLITE_ROW) user_ver = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    if (user_ver > kSchemaVersion) {
+        sqlite3_close_v2(src);
+        return fail("This backup was created by a newer version of Prezent (schema v" +
+                    std::to_string(user_ver) + "). Update Prezent before restoring it.");
+    }
+
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(src, "PRAGMA quick_check(1);", -1, &stmt, nullptr) != SQLITE_OK) {
+            std::string err = sqlite3_errmsg(src);
+            sqlite3_close_v2(src);
+            return fail("Backup integrity check failed: " + err);
+        }
+        std::string check_res;
+        if (sqlite3_step(stmt) == SQLITE_ROW) check_res = col_text(stmt, 0);
+        sqlite3_finalize(stmt);
+        if (check_res != "ok") {
+            sqlite3_close_v2(src);
+            return fail("Backup database failed integrity check (" + check_res + ").");
+        }
+    }
+
+    static constexpr const char* kCoreTables[] = {"items", "slides", "schedules", "schedule_items", "screens", "screen_warps"};
+    for (const char* tbl : kCoreTables) {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(src, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1;", -1, &stmt, nullptr) != SQLITE_OK) {
+            sqlite3_close_v2(src);
+            return fail("Backup database schema could not be inspected.");
+        }
+        sqlite3_bind_text(stmt, 1, tbl, -1, SQLITE_STATIC);
+        const bool exists = (sqlite3_step(stmt) == SQLITE_ROW);
+        sqlite3_finalize(stmt);
+        if (!exists) {
+            sqlite3_close_v2(src);
+            return fail(std::string("Backup database is missing required table '") + tbl + "'.");
+        }
+    }
+
+    if (out_stats) *out_stats = query_stats_on(src);
+    sqlite3_close_v2(src);
+    return true;
+}
+
+bool Database::restore_from_validated_file(const std::string& src_sqlite_path, std::string* out_error) {
+    const auto fail = [&](std::string msg) {
+        if (out_error) *out_error = std::move(msg);
+        return false;
+    };
+    if (!db_) return fail("Live library is not open.");
+    if (is_read_only()) return fail("Cannot restore a backup into a read-only library.");
+
+    if (!validate_backup_sqlite_file(src_sqlite_path, nullptr, out_error)) {
+        return false;
+    }
+
+    sqlite3* src = nullptr;
+    const int open_rc = sqlite3_open_v2(src_sqlite_path.c_str(), &src, SQLITE_OPEN_READONLY, nullptr);
+    if (open_rc != SQLITE_OK || !src) {
+        std::string err = src ? sqlite3_errmsg(src) : sqlite3_errstr(open_rc);
+        if (src) sqlite3_close_v2(src);
+        return fail("Could not open validated backup snapshot: " + err);
+    }
+
+    // Atomically replace the entire live SQLite database using SQLite's online backup API while preserving
+    // the live connection handle and exclusive instance lock.
+    sqlite3_backup* bk = sqlite3_backup_init(db_, "main", src, "main");
+    if (!bk) {
+        std::string err = sqlite3_errmsg(db_);
+        sqlite3_close_v2(src);
+        return fail("Could not start live database restore: " + err);
+    }
+
+    const int step_rc = sqlite3_backup_step(bk, -1);
+    const int fin_rc = sqlite3_backup_finish(bk);
+    sqlite3_close_v2(src);
+
+    if (step_rc != SQLITE_DONE || fin_rc != SQLITE_OK) {
+        note_write_result(fin_rc != SQLITE_OK ? fin_rc : step_rc);
+        return fail(std::string("Failed to restore database pages: ") + sqlite3_errmsg(db_));
+    }
+
+    // Re-apply durability / WAL / foreign-key pragmas and ensure schema upgrades & essential rows exist.
+    exec_sql("PRAGMA foreign_keys=ON;");
+    if (!in_memory_) {
+        exec_sql("PRAGMA journal_mode=WAL;");
+        exec_sql(kDurabilityPragmas);
+    }
+    if (!init_schema()) {
+        return fail("Restored backup could not be upgraded to the current schema.");
+    }
+    ++slides_generation_;
+    return true;
+}
+
+void Database::remap_missing_slide_media_paths(const std::unordered_map<std::string, std::string>& old_to_new) {
+    namespace fs = std::filesystem;
+    if (!db_ || old_to_new.empty()) return;
+    Transaction txn(*this);
+    if (!txn) return;
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepare_write("UPDATE slides SET background_media_path = ?1 WHERE background_media_path = ?2;", &stmt)) return;
+    for (const auto& [orig, extracted] : old_to_new) {
+        if (orig.empty() || extracted.empty()) continue;
+        std::error_code ec;
+        if (fs::is_regular_file(utf8_path(orig), ec) && !ec) continue;  // original still exists on this machine
+        sqlite3_reset(stmt);
+        sqlite3_bind_text(stmt, 1, extracted.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, orig.c_str(), -1, SQLITE_TRANSIENT);
+        step_done(stmt);
+    }
+    sqlite3_finalize(stmt);
+    txn.commit();
+}
+
 } // namespace prezent::db

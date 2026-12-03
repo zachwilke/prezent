@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define PREZENT_ABI_VERSION 11
+#define PREZENT_ABI_VERSION 12
 
 typedef struct PrezentEngine PrezentEngine;
 
@@ -1066,6 +1066,77 @@ PREZENT_API uint32_t prezent_get_transition_duration_ms(
  * Stage Display showing current & next slides. */
 PREZENT_API PrezentStatus prezent_set_stage_only_mode(PrezentEngine* engine, bool enabled);
 PREZENT_API bool prezent_get_stage_only_mode(const PrezentEngine* engine);
+
+/* ---- ABI v12: Fast Full-Configuration Backups (.pztbackup) & Portable Schedule Files (.pztsched) ---- */
+
+typedef struct PrezentBackupResult {
+    uint8_t ok;
+    uint8_t includes_media;
+    uint8_t reserved[2];
+    int32_t items_count;
+    int32_t schedules_count;
+    int32_t screens_count;
+    int32_t themes_count;
+    int32_t macros_count;
+    int32_t media_files_count;
+    uint64_t total_bytes;
+    char created_at[64];
+    char message[256];
+} PrezentBackupResult;
+
+/* Creates a fast, transactionally consistent single-file .pztbackup archive containing a hot SQLite
+ * snapshot of the entire Prezent database, optional UI preferences JSON, and optional media files. */
+PREZENT_API PrezentStatus prezent_create_backup(
+    const PrezentEngine* engine,
+    const char* dest_backup_path,
+    const char* ui_prefs_json,
+    bool include_media,
+    PrezentBackupResult* out_result);
+
+/* Validates a .pztbackup archive and reads its summary metadata without altering the live library. */
+PREZENT_API PrezentStatus prezent_inspect_backup(
+    const char* src_backup_path,
+    PrezentBackupResult* out_result);
+
+/* Validates and atomically restores a .pztbackup archive into the live running engine.
+ * On failure the live library is left untouched. Copies any embedded UI preferences JSON if requested. */
+PREZENT_API PrezentStatus prezent_restore_backup(
+    PrezentEngine* engine,
+    const char* src_backup_path,
+    const char* media_extract_dir,
+    char* out_ui_prefs_json,
+    size_t ui_prefs_cap,
+    PrezentBackupResult* out_result);
+
+typedef struct PrezentScheduleFileResult {
+    uint8_t ok;
+    uint8_t replaced_existing;
+    uint8_t reserved[2];
+    int32_t items_count;
+    int32_t slides_count;
+    int32_t media_files_count;
+    char schedule_name[128];
+    char message[256];
+} PrezentScheduleFileResult;
+
+/* Saves or exports the active schedule to a lightweight .pztsched file (or .pztpkg bundle if path ends with .pztpkg). */
+PREZENT_API PrezentStatus prezent_save_schedule_file(
+    const PrezentEngine* engine,
+    const char* dest_path,
+    const char* schedule_name_override,
+    bool include_media,
+    PrezentScheduleFileResult* out_result);
+
+/* Opens (replace_existing = true) or imports/appends (replace_existing = false) a .pztsched or .pztpkg schedule file. */
+PREZENT_API PrezentStatus prezent_load_schedule_file(
+    PrezentEngine* engine,
+    const char* src_path,
+    const char* media_extract_dir,
+    bool replace_existing,
+    PrezentScheduleFileResult* out_result);
+
+/* Removes all entries from the active schedule without deleting items from the library. */
+PREZENT_API PrezentStatus prezent_clear_schedule(PrezentEngine* engine);
 
 #ifdef __cplusplus
 }

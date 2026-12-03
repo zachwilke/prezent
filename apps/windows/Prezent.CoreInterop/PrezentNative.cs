@@ -803,6 +803,43 @@ public unsafe struct PrezentRenderDisplayInfo
     public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
+// ABI v12: Fast Full-Configuration Backups (.pztbackup) & Portable Schedule Files (.pztsched)
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentBackupResult
+{
+    public byte Ok;
+    public byte IncludesMedia;
+    public fixed byte Reserved[2];
+    public int ItemsCount;
+    public int SchedulesCount;
+    public int ScreensCount;
+    public int ThemesCount;
+    public int MacrosCount;
+    public int MediaFilesCount;
+    public ulong TotalBytes;
+    public fixed byte CreatedAt[64];
+    public fixed byte Message[256];
+
+    public string GetCreatedAt() { fixed (byte* p = CreatedAt) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentScheduleFileResult
+{
+    public byte Ok;
+    public byte ReplacedExisting;
+    public fixed byte Reserved[2];
+    public int ItemsCount;
+    public int SlidesCount;
+    public int MediaFilesCount;
+    public fixed byte ScheduleName[128];
+    public fixed byte Message[256];
+
+    public string GetScheduleName() { fixed (byte* p = ScheduleName) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
 public static partial class PrezentNative
 {
     private const string CoreLib = "prezent_core";
@@ -1301,6 +1338,48 @@ public static partial class PrezentNative
 
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_recording_path")]
     public static unsafe partial PrezentStatus RenderGetRecordingPath(nint renderer, byte* outPath, nuint pathCap);
+
+    // ABI v12: Fast Full-Configuration Backups (.pztbackup) & Portable Schedule Files (.pztsched)
+    [LibraryImport(CoreLib, EntryPoint = "prezent_create_backup", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus CreateBackup(
+        nint engine,
+        string destBackupPath,
+        string? uiPrefsJson,
+        [MarshalAs(UnmanagedType.I1)] bool includeMedia,
+        out PrezentBackupResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_inspect_backup", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus InspectBackup(
+        string srcBackupPath,
+        out PrezentBackupResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_restore_backup", StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial PrezentStatus RestoreBackup(
+        nint engine,
+        string srcBackupPath,
+        string? mediaExtractDir,
+        byte* outUiPrefsJson,
+        nuint uiPrefsCap,
+        out PrezentBackupResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_save_schedule_file", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SaveScheduleFile(
+        nint engine,
+        string destPath,
+        string? scheduleNameOverride,
+        [MarshalAs(UnmanagedType.I1)] bool includeMedia,
+        out PrezentScheduleFileResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_load_schedule_file", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus LoadScheduleFile(
+        nint engine,
+        string srcPath,
+        string? mediaExtractDir,
+        [MarshalAs(UnmanagedType.I1)] bool replaceExisting,
+        out PrezentScheduleFileResult outResult);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_clear_schedule")]
+    public static partial PrezentStatus ClearSchedule(nint engine);
 
     public static unsafe string GetLastCreateErrorMessage()
     {

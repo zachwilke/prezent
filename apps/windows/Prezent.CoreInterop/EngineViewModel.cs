@@ -143,10 +143,37 @@ public sealed record AudienceDisplayChoice(string Name, int Width, int Height, b
     }
 }
 
+public sealed record BackupSummaryDto(
+    bool Ok,
+    bool IncludesMedia,
+    int ItemsCount,
+    int SchedulesCount,
+    int ScreensCount,
+    int ThemesCount,
+    int MacrosCount,
+    int MediaFilesCount,
+    ulong TotalBytes,
+    string CreatedAt,
+    string Message)
+{
+    public string FormattedSize => EngineViewModel.FormatByteSize(TotalBytes);
+}
+
+public sealed record BackupRestoreOutcome(BackupSummaryDto Summary, string UiPreferencesJson);
+
+public sealed record ScheduleFileResultDto(
+    bool Ok,
+    bool ReplacedExisting,
+    int ItemsCount,
+    int SlidesCount,
+    int MediaFilesCount,
+    string ScheduleName,
+    string Message);
+
 public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 {
     /// <summary>The C ABI this assembly's struct layouts and signatures were written against.</summary>
-    public const uint ExpectedAbiVersion = 11;
+    public const uint ExpectedAbiVersion = 12;
 
     // What the renderer on this machine really implements (prezent_render_get_capabilities). Anything
     // it lacks is refused here, visibly, instead of setting core state that nothing acts on. Until a
@@ -197,6 +224,34 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         get => _selectedBibleTranslation;
         set { if (_selectedBibleTranslation != value) { _selectedBibleTranslation = value; OnPropertyChanged(); } }
+    }
+
+    private string _currentScheduleFilePath = "";
+    public string CurrentScheduleFilePath
+    {
+        get => _currentScheduleFilePath;
+        set { if (_currentScheduleFilePath != value) { _currentScheduleFilePath = value; OnPropertyChanged(); } }
+    }
+
+    private string _currentScheduleDisplayName = "Current Service";
+    public string CurrentScheduleDisplayName
+    {
+        get => _currentScheduleDisplayName;
+        set { if (_currentScheduleDisplayName != value) { _currentScheduleDisplayName = value; OnPropertyChanged(); } }
+    }
+
+    private string _lastBackupSummary = "";
+    public string LastBackupSummary
+    {
+        get => _lastBackupSummary;
+        private set { if (_lastBackupSummary != value) { _lastBackupSummary = value; OnPropertyChanged(); } }
+    }
+
+    private string _lastBackupPath = "";
+    public string LastBackupPath
+    {
+        get => _lastBackupPath;
+        private set { if (_lastBackupPath != value) { _lastBackupPath = value; OnPropertyChanged(); } }
     }
 
     private PrezentWorkspaceMode _workspaceMode = PrezentWorkspaceMode.Studio;
@@ -764,6 +819,18 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
                 return res.Ok != 0 ? "bundle" : null;
             }
 
+            case ".pztsched":
+            {
+                var res = LoadScheduleFile(filePath, replaceExisting: false);
+                return res.Ok ? "schedule" : null;
+            }
+
+            case ".pztbackup":
+            {
+                Notice = $"To restore configuration backup “{Path.GetFileName(filePath)}”, use File → Restore Configuration Backup… or Settings → Backups & Schedules.";
+                return null;
+            }
+
             case ".usfm" or ".osis" or ".zefania":
             {
                 var res = ImportBible(filePath);
@@ -805,7 +872,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_disposed) return null;
         var ext = string.IsNullOrWhiteSpace(filePath) ? "" : Path.GetExtension(filePath).ToLowerInvariant();
-        if (ext is not (".pztpkg" or ".pptx" or ".usfm" or ".osis" or ".zefania"))
+        if (ext is not (".pztpkg" or ".pztsched" or ".pptx" or ".usfm" or ".osis" or ".zefania"))
             return HandleDroppedFile(filePath, preferAudioBus, insertScheduleAt);
 
         var name = Path.GetFileName(filePath);
@@ -813,6 +880,12 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         {
             Notice = $"Prezent is still busy with another import or export. Drop {name} again when it has finished.";
             return null;
+        }
+        if (ext == ".pztsched")
+        {
+            var res = await LoadScheduleFileAsync(filePath, replaceExisting: false);
+            if (!_disposed) Notice = res.Ok ? res.Message : $"{name} could not be imported: {res.Message}";
+            return res.Ok ? "schedule" : null;
         }
         if (ext == ".pztpkg")
         {
@@ -1916,6 +1989,214 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public Task<bool> ExportCcliReportAsync(string destPath, string format = "csv") =>
         RunNativeAsync(core => PrezentNative.ExportCcliReport(core, destPath, format) == PrezentStatus.Ok);
+
+    // ABI v12: Fast Full-Configuration Backups (.pztbackup) & Portable Schedule Files (.pztsched / .pztpkg)
+    private static BackupSummaryDto MapBackupResult(PrezentBackupResult r) => new(
+        r.Ok != 0,
+        r.IncludesMedia != 0,
+        r.ItemsCount,
+        r.SchedulesCount,
+        r.ScreensCount,
+        r.ThemesCount,
+        r.MacrosCount,
+        r.MediaFilesCount,
+        r.TotalBytes,
+        r.GetCreatedAt(),
+        r.GetMessage());
+
+    private static ScheduleFileResultDto MapScheduleFileResult(PrezentScheduleFileResult r) => new(
+        r.Ok != 0,
+        r.ReplacedExisting != 0,
+        r.ItemsCount,
+        r.SlidesCount,
+        r.MediaFilesCount,
+        r.GetScheduleName(),
+        r.GetMessage());
+
+    public static string FormatByteSize(ulong bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        double v = bytes;
+        int idx = 0;
+        while (v >= 1024.0 && idx < units.Length - 1) { v /= 1024.0; idx++; }
+        return idx == 0 ? $"{bytes} B" : $"{v:0.##} {units[idx]}";
+    }
+
+    public BackupSummaryDto InspectBackup(string srcBackupPath)
+    {
+        PrezentNative.InspectBackup(srcBackupPath, out var r);
+        return MapBackupResult(r);
+    }
+
+    public BackupSummaryDto CreateBackup(string destBackupPath, string? uiPrefsJson = null, bool includeMedia = false)
+    {
+        PrezentNative.CreateBackup(_core, destBackupPath, uiPrefsJson, includeMedia, out var r);
+        var summary = MapBackupResult(r);
+        if (summary.Ok)
+        {
+            LastBackupPath = destBackupPath;
+            LastBackupSummary = $"{Path.GetFileName(destBackupPath)} ({summary.ItemsCount} items · {summary.ScreensCount} screens · {summary.FormattedSize})";
+        }
+        return summary;
+    }
+
+    public async Task<BackupSummaryDto> CreateBackupAsync(string destBackupPath, string? uiPrefsJson = null, bool includeMedia = false)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var raw = await RunNativeAsync(core =>
+        {
+            PrezentNative.CreateBackup(core, destBackupPath, uiPrefsJson, includeMedia, out var r);
+            return r;
+        });
+        var summary = MapBackupResult(raw);
+        if (!_disposed && summary.Ok)
+        {
+            LastBackupPath = destBackupPath;
+            var ms = Math.Max(1L, sw.ElapsedMilliseconds);
+            LastBackupSummary = $"{Path.GetFileName(destBackupPath)} ({summary.ItemsCount} items · {summary.ScreensCount} screens · {summary.FormattedSize} · {ms} ms)";
+        }
+        return summary;
+    }
+
+    public unsafe BackupRestoreOutcome RestoreBackup(string srcBackupPath, string? mediaExtractDir = null)
+    {
+        var extractDir = string.IsNullOrWhiteSpace(mediaExtractDir) ? GetMediaStorageDir() : mediaExtractDir;
+        var prefsBuf = new byte[256 * 1024];
+        PrezentBackupResult raw;
+        string prefsJson;
+        fixed (byte* p = prefsBuf)
+        {
+            PrezentNative.RestoreBackup(_core, srcBackupPath, extractDir, p, (nuint)prefsBuf.Length, out raw);
+            prefsJson = Marshal.PtrToStringUTF8((nint)p) ?? "";
+        }
+        var summary = MapBackupResult(raw);
+        if (summary.Ok)
+        {
+            ApplyPostRestoreReload();
+        }
+        return new BackupRestoreOutcome(summary, prefsJson);
+    }
+
+    public async Task<BackupRestoreOutcome> RestoreBackupAsync(string srcBackupPath, string? mediaExtractDir = null)
+    {
+        var extractDir = string.IsNullOrWhiteSpace(mediaExtractDir) ? GetMediaStorageDir() : mediaExtractDir;
+        var (raw, prefsJson) = await RunNativeAsync(core =>
+        {
+            var prefsBuf = new byte[256 * 1024];
+            unsafe
+            {
+                fixed (byte* p = prefsBuf)
+                {
+                    PrezentNative.RestoreBackup(core, srcBackupPath, extractDir, p, (nuint)prefsBuf.Length, out var r);
+                    return (r, Marshal.PtrToStringUTF8((nint)p) ?? "");
+                }
+            }
+        });
+        var summary = MapBackupResult(raw);
+        if (!_disposed && summary.Ok)
+        {
+            ApplyPostRestoreReload();
+        }
+        return new BackupRestoreOutcome(summary, prefsJson);
+    }
+
+    private void ApplyPostRestoreReload()
+    {
+        CurrentScheduleFilePath = "";
+        CurrentScheduleDisplayName = "Current Service";
+        SelectedItemId = "";
+        SelectedSlides.Clear();
+        RefreshAll();
+        RefreshCcliUsage();
+        RefreshStatus();
+        PresentGpuFrame();
+    }
+
+    public ScheduleFileResultDto SaveScheduleFile(string destPath, string? scheduleNameOverride = null, bool includeMedia = false)
+    {
+        var nameToUse = string.IsNullOrWhiteSpace(scheduleNameOverride)
+            ? Path.GetFileNameWithoutExtension(destPath)
+            : scheduleNameOverride;
+        PrezentNative.SaveScheduleFile(_core, destPath, nameToUse, includeMedia, out var raw);
+        var res = MapScheduleFileResult(raw);
+        if (res.Ok && !destPath.EndsWith(".pztpkg", StringComparison.OrdinalIgnoreCase))
+        {
+            CurrentScheduleFilePath = destPath;
+            if (!string.IsNullOrWhiteSpace(res.ScheduleName)) CurrentScheduleDisplayName = res.ScheduleName;
+        }
+        return res;
+    }
+
+    public async Task<ScheduleFileResultDto> SaveScheduleFileAsync(string destPath, string? scheduleNameOverride = null, bool includeMedia = false)
+    {
+        var nameToUse = string.IsNullOrWhiteSpace(scheduleNameOverride)
+            ? Path.GetFileNameWithoutExtension(destPath)
+            : scheduleNameOverride;
+        var raw = await RunNativeAsync(core =>
+        {
+            PrezentNative.SaveScheduleFile(core, destPath, nameToUse, includeMedia, out var r);
+            return r;
+        });
+        var res = MapScheduleFileResult(raw);
+        if (!_disposed && res.Ok && !destPath.EndsWith(".pztpkg", StringComparison.OrdinalIgnoreCase))
+        {
+            CurrentScheduleFilePath = destPath;
+            if (!string.IsNullOrWhiteSpace(res.ScheduleName)) CurrentScheduleDisplayName = res.ScheduleName;
+        }
+        return res;
+    }
+
+    public ScheduleFileResultDto LoadScheduleFile(string srcPath, bool replaceExisting, string? mediaExtractDir = null)
+    {
+        var extractDir = string.IsNullOrWhiteSpace(mediaExtractDir) ? GetMediaStorageDir() : mediaExtractDir;
+        PrezentNative.LoadScheduleFile(_core, srcPath, extractDir, replaceExisting, out var raw);
+        var res = MapScheduleFileResult(raw);
+        if (res.Ok) ApplyPostScheduleLoad(srcPath, replaceExisting, res);
+        return res;
+    }
+
+    public async Task<ScheduleFileResultDto> LoadScheduleFileAsync(string srcPath, bool replaceExisting, string? mediaExtractDir = null)
+    {
+        var extractDir = string.IsNullOrWhiteSpace(mediaExtractDir) ? GetMediaStorageDir() : mediaExtractDir;
+        var raw = await RunNativeAsync(core =>
+        {
+            PrezentNative.LoadScheduleFile(core, srcPath, extractDir, replaceExisting, out var r);
+            return r;
+        });
+        var res = MapScheduleFileResult(raw);
+        if (!_disposed && res.Ok) ApplyPostScheduleLoad(srcPath, replaceExisting, res);
+        return res;
+    }
+
+    private void ApplyPostScheduleLoad(string srcPath, bool replaceExisting, ScheduleFileResultDto res)
+    {
+        if (replaceExisting && srcPath.EndsWith(".pztsched", StringComparison.OrdinalIgnoreCase))
+        {
+            CurrentScheduleFilePath = srcPath;
+            if (!string.IsNullOrWhiteSpace(res.ScheduleName)) CurrentScheduleDisplayName = res.ScheduleName;
+        }
+        SearchLibrary("");
+        RefreshSchedule();
+        if (ScheduleItems.Count > 0)
+        {
+            SelectScheduleItem(ScheduleItems[0].ItemId);
+        }
+        else
+        {
+            SelectedItemId = "";
+            SelectedSlides.Clear();
+        }
+    }
+
+    public bool ClearSchedule()
+    {
+        if (PrezentNative.ClearSchedule(_core) != PrezentStatus.Ok) return false;
+        CurrentScheduleFilePath = "";
+        RefreshSchedule();
+        SelectedItemId = "";
+        SelectedSlides.Clear();
+        return true;
+    }
 
     public static string FormatMediaFileSize(string filePath)
     {

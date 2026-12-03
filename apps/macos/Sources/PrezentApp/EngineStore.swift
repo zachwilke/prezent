@@ -5,6 +5,7 @@ import CPrezentEngine
 import Foundation
 import QuartzCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 public enum WorkspaceMode: Int, CaseIterable, Identifiable {
     case studio = 0   // ProPresenter-familiar
@@ -510,9 +511,20 @@ public final class EngineStore: ObservableObject {
     @Published public var showLyricEditor: Bool = false
     @Published public var showSettingsSheet: Bool = false
     @Published public var selectedSettingsTab: PrezentSettingsTab = .general
+    @Published public var currentScheduleFilePath: String = ""
+    @Published public var currentScheduleDisplayName: String = "Sunday Morning Service"
+    @Published public var lastBackupSummary: String = UserDefaults.standard.string(forKey: "prezent.backup.lastSummary") ?? "" {
+        didSet { UserDefaults.standard.set(lastBackupSummary, forKey: "prezent.backup.lastSummary") }
+    }
+    @Published public var lastBackupPath: String = UserDefaults.standard.string(forKey: "prezent.backup.lastPath") ?? "" {
+        didSet { UserDefaults.standard.set(lastBackupPath, forKey: "prezent.backup.lastPath") }
+    }
+    @Published public var backupIncludeMedia: Bool = false
+    @Published public var isBackupInProgress: Bool = false
     @Published public var showConfigureScreens: Bool = false
     @Published public var showEditLooks: Bool = false
     @Published public var showCaptureSettings: Bool = false
+    @Published public var showPhoneRemotePopover: Bool = false
     @Published public var showTestPatterns: Bool = false
     @Published public var showQuickSearch: Bool = false
     @Published public var showKeyMappings: Bool = false
@@ -838,6 +850,9 @@ public final class EngineStore: ObservableObject {
     @Published public private(set) var stageServerBusy: Bool = false
     @Published public private(set) var stageServerHost: String = ""
     @Published public private(set) var remoteAccessToken: String = ""
+    @Published public private(set) var firewallDiagnosis: MacFirewallDiagnosis = .unchecked
+    @Published public private(set) var isCheckingFirewall: Bool = false
+    @Published public private(set) var isFixingFirewall: Bool = false
 
     // Phase 3 Macros, Multi-Channel Audio & Broadcast I/O state
     @Published public var macros: [MacroModel] = []
@@ -1653,6 +1668,10 @@ public final class EngineStore: ObservableObject {
             statusBanner = "Audio track added: \(url.lastPathComponent)"
         } else if ext == "pztpkg" {
             importServiceBundle(from: url.path)
+        } else if ext == "pztsched" {
+            importScheduleFile(from: url.path)
+        } else if ext == "pztbackup" {
+            promptRestoreBackup(preselectedPath: url.path)
         } else if bibleExts.contains(ext) {
             importBibleFile(path: url.path)
         } else {
@@ -2440,6 +2459,7 @@ public final class EngineStore: ObservableObject {
                     self.stageServerRunning = false
                     self.isStageOutputEnabled = false
                     self.stageServerPort = 0
+                    self.firewallDiagnosis = .unchecked
                 } else {
                     self.operatorNotice = "The LAN stage / remote server could not be stopped."
                 }
@@ -2449,12 +2469,60 @@ public final class EngineStore: ObservableObject {
                 self.stageServerPort = result.port
                 self.stageServerHost = result.host
                 self.remoteAccessToken = result.token
+                self.refreshFirewallStatus()
             } else {
                 self.stageServerRunning = false
                 self.isStageOutputEnabled = false
+                self.firewallDiagnosis = .unchecked
                 self.operatorNotice = "The LAN stage / remote server could not be started (is the port in use by another copy of Prezent?)."
             }
         }
+    }
+
+    public func refreshFirewallStatus() {
+        guard stageServerRunning else {
+            firewallDiagnosis = .unchecked
+            return
+        }
+        guard !isCheckingFirewall else { return }
+        let host = stageServerHost
+        let port = stageServerPort
+        isCheckingFirewall = true
+        Task { @MainActor [weak self] in
+            let diag = await LocalFirewallManager.inspect(lanHost: host, port: port)
+            guard let self else { return }
+            self.isCheckingFirewall = false
+            guard self.stageServerRunning else {
+                self.firewallDiagnosis = .unchecked
+                return
+            }
+            self.firewallDiagnosis = diag
+        }
+    }
+
+    public func fixFirewallForPhoneRemote() {
+        guard stageServerRunning, !isFixingFirewall else { return }
+        let diag = firewallDiagnosis
+        isFixingFirewall = true
+        Task { @MainActor [weak self] in
+            let result = await LocalFirewallManager.applyFix(for: diag)
+            guard let self else { return }
+            self.isFixingFirewall = false
+            switch result {
+            case .applied:
+                self.statusBanner = "Updated macOS Firewall to allow Prezent Phone Remote."
+                self.refreshFirewallStatus()
+            case .cancelled:
+                self.statusBanner = "macOS Firewall update cancelled."
+            case .failed(let msg):
+                self.operatorNotice = "Could not update macOS Firewall automatically: \(msg)"
+                self.refreshFirewallStatus()
+            }
+        }
+    }
+
+    public func openSystemFirewallSettings() {
+        LocalFirewallManager.openSystemFirewallSettings()
     }
 
     public var stageDisplayURL: String {
@@ -2723,6 +2791,499 @@ public final class EngineStore: ObservableObject {
                 self.refreshSchedule()
             }
         }
+    }
+
+    // MARK: - Full Configuration Backups (.pztbackup) & Portable Schedule Files (.pztsched / .pztpkg)
+
+    public struct BackupSummaryModel: Equatable, Sendable {
+        public let ok: Bool
+        public let includesMedia: Bool
+        public let itemsCount: Int
+        public let schedulesCount: Int
+        public let screensCount: Int
+        public let themesCount: Int
+        public let macrosCount: Int
+        public let mediaFilesCount: Int
+        public let totalBytes: UInt64
+        public let createdAt: String
+        public let message: String
+
+        public var formattedSize: String {
+            ByteCountFormatter.string(fromByteCount: Int64(min(totalBytes, UInt64(Int64.max))), countStyle: .file)
+        }
+    }
+
+    private struct BackupUiPreferencesPayload: Codable {
+        var platform: String = "macos"
+        var appearanceMode: String?
+        var lowLightDimLevel: Double?
+        var lowLightWarmFilter: Bool?
+        var preventSleepWhileOpen: Bool?
+        var slideTransitionMs: Int?
+        var advanceScheduleAfterGoLive: Bool?
+        var showLiveScreenOnStartup: Bool?
+        var lockBackgroundDuringTransition: Bool?
+        var normalizeTextSizeAcrossSlides: Bool?
+        var autoCapitalizeFirstWord: Bool?
+        var autoCapitalizeWorshipWords: String?
+        var showVerseChorusLabelOnScreen: Bool?
+        var showHouseOfWorship: Bool?
+        var enableCopyrightDisplay: Bool?
+        var ccliLicenseNumber: String?
+        var copyrightSlideTarget: String?
+        var bibleAbbreviateBookNames: Bool?
+        var bibleShowCompletePassage: Bool?
+        var bibleShowReferenceOnly: Bool?
+        var bibleMinFontSize: Int?
+        var bibleShowVerseNumbers: Bool?
+        var bibleBreakOnNewVerse: Bool?
+        var bibleReferenceMode: String?
+        var bibleParallelTranslation: String?
+        var bgScalingMode: String?
+        var fgScalingMode: String?
+        var defaultImageLayer: String?
+        var defaultVideoPlayback: String?
+        var defaultAudioPlayback: String?
+        var manageMediaAutomatically: Bool?
+        var audioChannelCount: Int?
+        var audioMainOutputDelayMs: Int?
+        var audioSdiNdiEnabled: Bool?
+        var audioInspectorListenOnMain: Bool?
+        var audioInputMode: String?
+        var audioInputDelayMs: Int?
+        var alphaKeyMode: String?
+        var pcoClientId: String?
+        var captureRtmpUrl: String?
+        var audienceDisplayID: UInt32?
+        var groupLabels: [GroupLabelModel]?
+        var keyMappings: [KeyMappingEntry]?
+    }
+
+    public func exportUiPreferencesJson() -> String {
+        let payload = BackupUiPreferencesPayload(
+            platform: "macos",
+            appearanceMode: appearanceMode.rawValue,
+            lowLightDimLevel: lowLightDimLevel,
+            lowLightWarmFilter: lowLightWarmFilter,
+            preventSleepWhileOpen: preventSleepWhileOpen,
+            slideTransitionMs: slideTransitionMs,
+            advanceScheduleAfterGoLive: advanceScheduleAfterGoLive,
+            showLiveScreenOnStartup: showLiveScreenOnStartup,
+            lockBackgroundDuringTransition: lockBackgroundDuringTransition,
+            normalizeTextSizeAcrossSlides: normalizeTextSizeAcrossSlides,
+            autoCapitalizeFirstWord: autoCapitalizeFirstWord,
+            autoCapitalizeWorshipWords: autoCapitalizeWorshipWords,
+            showVerseChorusLabelOnScreen: showVerseChorusLabelOnScreen,
+            showHouseOfWorship: showHouseOfWorshipIntegrations,
+            enableCopyrightDisplay: enableCopyrightDisplay,
+            ccliLicenseNumber: ccliLicenseNumber,
+            copyrightSlideTarget: copyrightSlideTarget,
+            bibleAbbreviateBookNames: bibleAbbreviateBookNames,
+            bibleShowCompletePassage: bibleShowCompletePassage,
+            bibleShowReferenceOnly: bibleShowReferenceOnly,
+            bibleMinFontSize: bibleMinFontSize,
+            bibleShowVerseNumbers: bibleShowVerseNumbers,
+            bibleBreakOnNewVerse: bibleBreakOnNewVerse,
+            bibleReferenceMode: bibleReferenceMode,
+            bibleParallelTranslation: bibleParallelTranslation,
+            bgScalingMode: bgScalingMode,
+            fgScalingMode: fgScalingMode,
+            defaultImageLayer: defaultImageLayer,
+            defaultVideoPlayback: defaultVideoPlayback,
+            defaultAudioPlayback: defaultAudioPlayback,
+            manageMediaAutomatically: manageMediaAutomatically,
+            audioChannelCount: audioChannelCount,
+            audioMainOutputDelayMs: audioMainOutputDelayMs,
+            audioSdiNdiEnabled: audioSdiNdiEnabled,
+            audioInspectorListenOnMain: audioInspectorListenOnMain,
+            audioInputMode: audioInputMode,
+            audioInputDelayMs: audioInputDelayMs,
+            alphaKeyMode: alphaKeyMode,
+            pcoClientId: pcoClientId,
+            captureRtmpUrl: captureRtmpUrl,
+            audienceDisplayID: audienceDisplayID,
+            groupLabels: groupLabels,
+            keyMappings: keyMappings
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(payload),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
+    public func applyUiPreferencesJson(_ json: String) {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let p = try? JSONDecoder().decode(BackupUiPreferencesPayload.self, from: data) else {
+            return
+        }
+        if let m = p.appearanceMode, let mode = PrezentAppearanceMode(rawValue: m) { setAppearanceMode(mode) }
+        if let v = p.lowLightDimLevel { lowLightDimLevel = min(max(v, 0.15), 0.78) }
+        if let v = p.lowLightWarmFilter { lowLightWarmFilter = v }
+        if let v = p.preventSleepWhileOpen { preventSleepWhileOpen = v }
+        if let v = p.slideTransitionMs { slideTransitionMs = min(max(v, 0), 5000) }
+        if let v = p.advanceScheduleAfterGoLive { advanceScheduleAfterGoLive = v }
+        if let v = p.showLiveScreenOnStartup { showLiveScreenOnStartup = v }
+        if let v = p.lockBackgroundDuringTransition { lockBackgroundDuringTransition = v }
+        if let v = p.normalizeTextSizeAcrossSlides { normalizeTextSizeAcrossSlides = v }
+        if let v = p.autoCapitalizeFirstWord { autoCapitalizeFirstWord = v }
+        if let v = p.autoCapitalizeWorshipWords { autoCapitalizeWorshipWords = v }
+        if let v = p.showVerseChorusLabelOnScreen { showVerseChorusLabelOnScreen = v }
+        if let v = p.showHouseOfWorship { showHouseOfWorshipIntegrations = v }
+        if let v = p.enableCopyrightDisplay { enableCopyrightDisplay = v }
+        if let v = p.ccliLicenseNumber { ccliLicenseNumber = v }
+        if let v = p.copyrightSlideTarget { copyrightSlideTarget = v }
+        if let v = p.bibleAbbreviateBookNames { bibleAbbreviateBookNames = v }
+        if let v = p.bibleShowCompletePassage { bibleShowCompletePassage = v }
+        if let v = p.bibleShowReferenceOnly { bibleShowReferenceOnly = v }
+        if let v = p.bibleMinFontSize { bibleMinFontSize = v }
+        if let v = p.bibleShowVerseNumbers { bibleShowVerseNumbers = v }
+        if let v = p.bibleBreakOnNewVerse { bibleBreakOnNewVerse = v }
+        if let v = p.bibleReferenceMode { bibleReferenceMode = v }
+        if let v = p.bibleParallelTranslation { bibleParallelTranslation = v }
+        if let v = p.bgScalingMode { bgScalingMode = v }
+        if let v = p.fgScalingMode { fgScalingMode = v }
+        if let v = p.defaultImageLayer { defaultImageLayer = v }
+        if let v = p.defaultVideoPlayback { defaultVideoPlayback = v }
+        if let v = p.defaultAudioPlayback { defaultAudioPlayback = v }
+        if let v = p.manageMediaAutomatically { manageMediaAutomatically = v }
+        if let v = p.audioChannelCount { audioChannelCount = OperatorSafety.clampedAudioChannelCount(v) }
+        if let v = p.audioMainOutputDelayMs { audioMainOutputDelayMs = v }
+        if let v = p.audioSdiNdiEnabled { audioSdiNdiEnabled = v }
+        if let v = p.audioInspectorListenOnMain { audioInspectorListenOnMain = v }
+        if let v = p.audioInputMode { audioInputMode = v }
+        if let v = p.audioInputDelayMs { audioInputDelayMs = v }
+        if let v = p.alphaKeyMode { alphaKeyMode = v }
+        if let v = p.pcoClientId { pcoClientId = v }
+        if let v = p.captureRtmpUrl { captureRtmpUrl = v }
+        if let v = p.audienceDisplayID { audienceDisplayID = v }
+        if let v = p.groupLabels, !v.isEmpty { groupLabels = v }
+        if let v = p.keyMappings, !v.isEmpty { keyMappings = v }
+    }
+
+    private func mapBackupResult(_ r: PrezentBackupResult) -> BackupSummaryModel {
+        BackupSummaryModel(
+            ok: r.ok != 0,
+            includesMedia: r.includes_media != 0,
+            itemsCount: Int(r.items_count),
+            schedulesCount: Int(r.schedules_count),
+            screensCount: Int(r.screens_count),
+            themesCount: Int(r.themes_count),
+            macrosCount: Int(r.macros_count),
+            mediaFilesCount: Int(r.media_files_count),
+            totalBytes: r.total_bytes,
+            createdAt: cTupleToString(r.created_at, capacity: 64),
+            message: cTupleToString(r.message, capacity: 256)
+        )
+    }
+
+    public func inspectBackup(at path: String) -> BackupSummaryModel {
+        var res = PrezentBackupResult()
+        _ = prezent_inspect_backup(path, &res)
+        return mapBackupResult(res)
+    }
+
+    public func createFullBackup(to path: String, includeMedia: Bool = false) {
+        guard core != nil else { return }
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        let prefsJson = exportUiPreferencesJson()
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        isBackupInProgress = true
+        beginMediaJob()
+        statusBanner = "Creating full configuration backup (\(fileName))…"
+
+        Task { @MainActor [weak self] in
+            let rawResult = await self?.runCoreJob { ptr -> PrezentBackupResult in
+                var res = PrezentBackupResult()
+                _ = prezent_create_backup(ptr, path, prefsJson, includeMedia, &res)
+                return res
+            }
+            guard let self else { return }
+            self.isBackupInProgress = false
+            self.endMediaJob()
+            guard let rawResult else { return }
+            let summary = self.mapBackupResult(rawResult)
+            let elapsedMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded()))
+            if summary.ok {
+                let desc = "\(summary.itemsCount) items · \(summary.screensCount) screens · \(summary.formattedSize) · \(elapsedMs) ms"
+                self.lastBackupPath = path
+                self.lastBackupSummary = "\(fileName) (\(desc))"
+                self.statusBanner = "Backed up full configuration to \(fileName) (\(desc))"
+                self.pendingNoticeRevealPath = path
+                self.operatorNotice = "Full configuration backup saved to \(fileName) (\(desc))."
+            } else {
+                self.statusBanner = "Backup failed: \(summary.message)"
+                self.operatorNotice = "Full configuration backup failed: \(summary.message)"
+            }
+        }
+    }
+
+    public func restoreFullBackup(from path: String) {
+        guard let core else { return }
+        var dirBuf = [CChar](repeating: 0, count: 2048)
+        let mediaDir = prezent_get_media_storage_dir(core, &dirBuf, dirBuf.count) == PREZENT_OK ? String(cString: dirBuf) : ""
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        isBackupInProgress = true
+        beginMediaJob()
+        statusBanner = "Restoring full configuration backup (\(fileName))…"
+
+        Task { @MainActor [weak self] in
+            let tuple = await self?.runCoreJob { ptr -> (PrezentBackupResult, String) in
+                var res = PrezentBackupResult()
+                var prefsBuf = [CChar](repeating: 0, count: 256 * 1024)
+                _ = prezent_restore_backup(ptr, path, mediaDir.isEmpty ? nil : mediaDir, &prefsBuf, prefsBuf.count, &res)
+                return (res, String(cString: prefsBuf))
+            }
+            guard let self else { return }
+            self.isBackupInProgress = false
+            self.endMediaJob()
+            guard let (rawRes, restoredPrefs) = tuple else { return }
+            let summary = self.mapBackupResult(rawRes)
+            let elapsedMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded()))
+            if summary.ok {
+                if !restoredPrefs.isEmpty {
+                    self.applyUiPreferencesJson(restoredPrefs)
+                }
+                self.currentScheduleFilePath = ""
+                self.currentScheduleDisplayName = "Current Service"
+                self.selectedItemId = ""
+                self.selectedSlides = []
+                self.refreshAll()
+                self.refreshScreenWarp(for: self.activePreviewScreenId)
+                self.refreshConnectedDisplays()
+                self.refreshMidi()
+                self.refreshBlackmagic()
+                self.refreshCcliUsage()
+                self.lookupScripture(allowAutoFetch: false)
+                self.presentGPUFrame()
+                self.statusBanner = "Restored backup “\(fileName)” in \(elapsedMs) ms (\(summary.itemsCount) items, \(summary.screensCount) screens)."
+                self.operatorNotice = self.statusBanner
+            } else {
+                self.statusBanner = "Backup restore failed: \(summary.message)"
+                self.operatorNotice = "Could not restore backup “\(fileName)”: \(summary.message)"
+            }
+        }
+    }
+
+    public func saveScheduleFile(to path: String, scheduleName: String? = nil, includeMedia: Bool = false) {
+        guard core != nil else { return }
+        let url = URL(fileURLWithPath: path)
+        let fileName = url.lastPathComponent
+        let nameToUse = scheduleName ?? url.deletingPathExtension().lastPathComponent
+        let isBundle = url.pathExtension.lowercased() == "pztpkg"
+        beginMediaJob()
+        statusBanner = isBundle ? "Exporting schedule bundle \(fileName)…" : "Saving schedule \(fileName)…"
+
+        Task { @MainActor [weak self] in
+            let res = await self?.runCoreJob { ptr -> PrezentScheduleFileResult in
+                var out = PrezentScheduleFileResult()
+                _ = prezent_save_schedule_file(ptr, path, nameToUse, includeMedia, &out)
+                return out
+            }
+            guard let self else { return }
+            self.endMediaJob()
+            guard let res else { return }
+            let msg = self.cTupleToString(res.message, capacity: 256)
+            if res.ok != 0 {
+                if !isBundle {
+                    self.currentScheduleFilePath = path
+                    let savedName = self.cTupleToString(res.schedule_name, capacity: 128)
+                    if !savedName.isEmpty { self.currentScheduleDisplayName = savedName }
+                }
+                self.statusBanner = msg
+                self.pendingNoticeRevealPath = path
+                self.operatorNotice = msg
+            } else {
+                self.statusBanner = "Save schedule failed: \(msg)"
+                self.operatorNotice = "Could not save schedule “\(fileName)”: \(msg)"
+            }
+        }
+    }
+
+    public func loadScheduleFile(from path: String, replaceExisting: Bool) {
+        guard let core else { return }
+        var dirBuf = [CChar](repeating: 0, count: 2048)
+        let mediaDir = prezent_get_media_storage_dir(core, &dirBuf, dirBuf.count) == PREZENT_OK ? String(cString: dirBuf) : ""
+        let url = URL(fileURLWithPath: path)
+        let fileName = url.lastPathComponent
+        let isPztsched = url.pathExtension.lowercased() == "pztsched"
+        beginMediaJob()
+        statusBanner = (replaceExisting ? "Opening schedule " : "Importing schedule ") + fileName + "…"
+
+        Task { @MainActor [weak self] in
+            let res = await self?.runCoreJob { ptr -> PrezentScheduleFileResult in
+                var out = PrezentScheduleFileResult()
+                _ = prezent_load_schedule_file(ptr, path, mediaDir.isEmpty ? nil : mediaDir, replaceExisting, &out)
+                return out
+            }
+            guard let self else { return }
+            self.endMediaJob()
+            guard let res else { return }
+            let msg = self.cTupleToString(res.message, capacity: 256)
+            if res.ok != 0 {
+                if replaceExisting && isPztsched {
+                    self.currentScheduleFilePath = path
+                    let loadedName = self.cTupleToString(res.schedule_name, capacity: 128)
+                    if !loadedName.isEmpty { self.currentScheduleDisplayName = loadedName }
+                }
+                self.refreshLibrary()
+                self.refreshSchedule()
+                if let first = self.scheduleItems.first {
+                    self.selectScheduleItem(first.itemId)
+                }
+                self.statusBanner = msg
+            } else {
+                self.statusBanner = "Schedule load failed: \(msg)"
+                self.operatorNotice = "Could not load schedule “\(fileName)”: \(msg)"
+            }
+        }
+    }
+
+    public func openScheduleFile(from path: String) {
+        loadScheduleFile(from: path, replaceExisting: true)
+    }
+
+    public func importScheduleFile(from path: String) {
+        loadScheduleFile(from: path, replaceExisting: false)
+    }
+
+    public func clearSchedule() {
+        guard let core else { return }
+        if prezent_clear_schedule(core) == PREZENT_OK {
+            currentScheduleFilePath = ""
+            refreshSchedule()
+            selectedSlides = []
+            selectedItemId = ""
+            statusBanner = "Cleared active schedule."
+        }
+    }
+
+    // Native macOS File Dialog helpers shared by File menu, Settings → Backups, and Schedule header
+    public func saveCurrentScheduleOrPrompt() {
+        if !currentScheduleFilePath.isEmpty {
+            saveScheduleFile(to: currentScheduleFilePath, includeMedia: false)
+        } else {
+            promptSaveScheduleAs()
+        }
+    }
+
+    public func promptSaveScheduleAs() {
+        let panel = NSSavePanel()
+        panel.title = "Save Schedule"
+        panel.nameFieldStringValue = "\(sanitizedFilenameStem(currentScheduleDisplayName, fallback: "SundayService")).pztsched"
+        if let schedType = UTType(filenameExtension: "pztsched") {
+            panel.allowedContentTypes = [schedType]
+        }
+        panel.allowsOtherFileTypes = true
+        if panel.runModal() == .OK, let url = panel.url {
+            let finalPath = url.pathExtension.isEmpty ? url.path + ".pztsched" : url.path
+            saveScheduleFile(to: finalPath, includeMedia: false)
+        }
+    }
+
+    public func promptExportScheduleBundle() {
+        let panel = NSSavePanel()
+        panel.title = "Export Portable Schedule Bundle"
+        panel.nameFieldStringValue = "\(sanitizedFilenameStem(currentScheduleDisplayName, fallback: "SundayService")).pztpkg"
+        if let pkgType = UTType(filenameExtension: "pztpkg") {
+            panel.allowedContentTypes = [pkgType]
+        }
+        panel.allowsOtherFileTypes = true
+        if panel.runModal() == .OK, let url = panel.url {
+            let finalPath = url.pathExtension.isEmpty ? url.path + ".pztpkg" : url.path
+            saveScheduleFile(to: finalPath, includeMedia: true)
+        }
+    }
+
+    public func promptOpenSchedule() {
+        let panel = NSOpenPanel()
+        panel.title = "Open Schedule (Replaces Current Schedule)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        let types = ["pztsched", "pztpkg"].compactMap { UTType(filenameExtension: $0) }
+        if !types.isEmpty { panel.allowedContentTypes = types }
+        if panel.runModal() == .OK, let url = panel.url {
+            openScheduleFile(from: url.path)
+        }
+    }
+
+    public func promptImportSchedule() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Schedule (Append to Current Schedule)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        let types = ["pztsched", "pztpkg"].compactMap { UTType(filenameExtension: $0) }
+        if !types.isEmpty { panel.allowedContentTypes = types }
+        if panel.runModal() == .OK, let url = panel.url {
+            importScheduleFile(from: url.path)
+        }
+    }
+
+    public func promptCreateBackup(includeMedia: Bool? = nil) {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let panel = NSSavePanel()
+        panel.title = "Back Up Full Prezent Configuration"
+        panel.nameFieldStringValue = "Prezent_Backup_\(df.string(from: Date())).pztbackup"
+        if let bkType = UTType(filenameExtension: "pztbackup") {
+            panel.allowedContentTypes = [bkType]
+        }
+        panel.allowsOtherFileTypes = true
+        if panel.runModal() == .OK, let url = panel.url {
+            let finalPath = url.pathExtension.isEmpty ? url.path + ".pztbackup" : url.path
+            createFullBackup(to: finalPath, includeMedia: includeMedia ?? backupIncludeMedia)
+        }
+    }
+
+    public func promptRestoreBackup(preselectedPath: String? = nil) {
+        let chosenPath: String
+        if let preselectedPath {
+            chosenPath = preselectedPath
+        } else {
+            let panel = NSOpenPanel()
+            panel.title = "Select Prezent Backup (.pztbackup) to Restore"
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            if let bkType = UTType(filenameExtension: "pztbackup") {
+                panel.allowedContentTypes = [bkType]
+            }
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            chosenPath = url.path
+        }
+
+        let info = inspectBackup(at: chosenPath)
+        guard info.ok else {
+            operatorNotice = "Invalid backup file: \(info.message)"
+            return
+        }
+
+        let fileName = URL(fileURLWithPath: chosenPath).lastPathComponent
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Restore full configuration from “\(fileName)”?"
+        let dateStr = info.createdAt.isEmpty ? "Unknown date" : info.createdAt.replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "Z", with: " UTC")
+        let mediaNote = info.mediaFilesCount > 0 ? " · \(info.mediaFilesCount) media file(s)" : ""
+        alert.informativeText =
+            "Created: \(dateStr)\n" +
+            "Contents: \(info.itemsCount) library items · \(info.schedulesCount) schedule(s) · \(info.screensCount) screen(s) · \(info.themesCount) theme(s) · \(info.macrosCount) macro(s)\(mediaNote) (\(info.formattedSize))\n\n" +
+            "Restoring replaces your current Prezent library, screen geometry, looks, schedules, and settings immediately."
+        alert.addButton(withTitle: "Restore Backup")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            restoreFullBackup(from: chosenPath)
+        }
+    }
+
+    private func sanitizedFilenameStem(_ raw: String, fallback: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        return cleaned.isEmpty ? fallback : cleaned
     }
 
     public func refreshCcliUsage() {

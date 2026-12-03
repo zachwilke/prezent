@@ -941,36 +941,13 @@ public struct ProPresenterSettingsView: View {
     // MARK: - 8. Network
     private var networkTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            settingsCard("LAN Remote, Stage Display & OpenAPI", icon: "network") {
-                HStack {
-                    Circle()
-                        .fill(store.stageServerRunning ? BrandTokens.Semantic.tallyPreview.swiftUIColor : .gray)
-                        .frame(width: 8, height: 8)
-                    Text(store.stageServerRunning ? "Active on Port \(store.stageServerPort)" : "Network Server Offline")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    Spacer()
-                    BoothIconButton(
-                        systemImage: store.stageServerRunning ? "stop.fill" : "play.fill",
-                        label: store.stageServerRunning ? "Stop" : "Enable",
-                        tooltip: "Start/Stop Embedded LAN HTTP & OpenAPI Server",
-                        tint: store.stageServerRunning ? BrandTokens.Semantic.tallyLive.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                        isProminent: true,
-                        disabled: store.stageServerBusy
-                    ) {
-                        store.toggleStageServer()
-                    }
+            settingsCard("Phone Remote, Stage Display & OpenAPI (Wi-Fi QR)", icon: "qrcode") {
+                PhoneRemoteQRPanelView(store: store, isPopover: false)
+
+                if store.stageServerRunning {
+                    Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
+                    RemoteAccessLinksView(store: store, compact: true)
                 }
-
-                // LAN links other devices can actually open (not localhost), with the access code.
-                RemoteAccessLinksView(store: store)
-
-                // There is no separate password: the access code in the remote link is the protection.
-                Text(store.stageServerRunning
-                     ? "Remote control is protected by the access code in the phone-remote link above. To lock out a device, use “Generate new code”."
-                     : "Remote control is protected by an access code that is part of the phone-remote link. Enable the server to see the link and the code.")
-                    .font(.system(size: 11))
-                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             settingsCard("Network Link (Multi-Machine Sync)", icon: "point.3.connected.trianglepath.dotted") {
@@ -1386,24 +1363,174 @@ public struct ProPresenterSettingsView: View {
         }
     }
 
-    // MARK: - 11. Sync (.pztpkg & Migrations)
+    // MARK: - 11. Backups & Schedules (.pztbackup, .pztsched, .pztpkg & Migrations)
     private var syncTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            settingsCard("Portable Service Bundles (.pztpkg)", icon: "shippingbox.fill") {
+            settingsCard("Full Configuration Backup (.pztbackup)", icon: "externaldrive.badge.checkmark") {
+                Text("Snapshot your entire Prezent configuration into a single portable archive — library songs, presentations, schedules, screens & warp geometry, looks, themes, macros, timers, props, stage layouts, CCLI history, and app preferences — in milliseconds, and restore live without restarting.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                // Live configuration inventory strip
                 HStack(spacing: 8) {
-                    BoothIconButton(systemImage: "square.and.arrow.up", label: "Export .pztpkg", tooltip: "Export self-contained Sunday bundle with media", tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor, isProminent: true) {
-                        let panel = NSSavePanel()
-                        panel.nameFieldStringValue = "SundayService.pztpkg"
-                        if panel.runModal() == .OK, let url = panel.url {
-                            store.exportServiceBundle(to: url.path, includeMedia: true)
+                    backupMetricPill(label: "Library", value: "\(store.libraryItems.count)")
+                    backupMetricPill(label: "Schedule", value: "\(store.scheduleItems.count)")
+                    backupMetricPill(label: "Screens", value: "\(store.screens.count)")
+                    backupMetricPill(label: "Macros", value: "\(store.macros.count)")
+                    backupMetricPill(label: "CCLI", value: "\(store.ccliEntries.count)")
+                }
+
+                Toggle(isOn: $store.backupIncludeMedia) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Include referenced slide media files")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("Leave off for instant configuration-only backups (typically under 1 MB). Turn on to embed background images and videos for moving to another machine.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                HStack(spacing: 10) {
+                    BoothIconButton(
+                        systemImage: "arrow.down.doc.fill",
+                        label: store.isBackupInProgress ? "Working…" : "Back Up Full Configuration…",
+                        tooltip: "Export full configuration snapshot as a single .pztbackup file",
+                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        isProminent: true,
+                        disabled: store.isBackupInProgress || !store.isLibraryOpen
+                    ) {
+                        store.promptCreateBackup()
+                    }
+
+                    BoothIconButton(
+                        systemImage: "arrow.counterclockwise.circle.fill",
+                        label: "Restore Backup…",
+                        tooltip: "Inspect and atomically restore a .pztbackup archive live",
+                        tint: BrandTokens.Semantic.scriptureAmber.swiftUIColor,
+                        disabled: store.isBackupInProgress || !store.isLibraryOpen
+                    ) {
+                        store.promptRestoreBackup()
+                    }
+
+                    Spacer()
+                }
+
+                if !store.lastBackupSummary.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(BrandTokens.Semantic.tallyPreview.swiftUIColor)
+                        Text("Last backup: \(store.lastBackupSummary)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        if !store.lastBackupPath.isEmpty {
+                            Button("Reveal") {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: store.lastBackupPath)])
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
                         }
                     }
-                    BoothIconButton(systemImage: "square.and.arrow.down", label: "Import .pztpkg", tooltip: "Import a portable .pztpkg service bundle") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseFiles = true
-                        if panel.runModal() == .OK, let url = panel.url {
-                            store.importServiceBundle(from: url.path)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                    .cornerRadius(6)
+                }
+            }
+
+            settingsCard("Schedules & Service Files (.pztsched · .pztpkg)", icon: "list.bullet.rectangle.portrait") {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.currentScheduleDisplayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                        Text(store.currentScheduleFilePath.isEmpty
+                             ? "\(store.scheduleItems.count) item(s) in active schedule · unsaved"
+                             : "\(store.scheduleItems.count) item(s) · \(URL(fileURLWithPath: store.currentScheduleFilePath).lastPathComponent)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    if !store.currentScheduleFilePath.isEmpty {
+                        Button("Reveal") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: store.currentScheduleFilePath)])
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+                .cornerRadius(6)
+
+                Text("Save lightweight .pztsched files for quick sharing, version control, and week-to-week reuse, or export a self-contained .pztpkg bundle with embedded media.")
+                    .font(.system(size: 11))
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    BoothIconButton(
+                        systemImage: "square.and.arrow.down",
+                        label: "Save Schedule",
+                        tooltip: "Save current schedule to .pztsched (⌘S)",
+                        tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                        isProminent: true,
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.saveCurrentScheduleOrPrompt()
+                    }
+                    BoothIconButton(
+                        systemImage: "doc.badge.arrow.up",
+                        label: "Save As…",
+                        tooltip: "Save a new .pztsched copy (⌥⌘S)",
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.promptSaveScheduleAs()
+                    }
+                    BoothIconButton(
+                        systemImage: "shippingbox.fill",
+                        label: "Export Bundle (.pztpkg)",
+                        tooltip: "Export self-contained schedule bundle with embedded media",
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.promptExportScheduleBundle()
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    BoothIconButton(
+                        systemImage: "folder",
+                        label: "Open Schedule…",
+                        tooltip: "Open a .pztsched or .pztpkg file, replacing the active schedule (⌘O)",
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.promptOpenSchedule()
+                    }
+                    BoothIconButton(
+                        systemImage: "text.badge.plus",
+                        label: "Import (Append)…",
+                        tooltip: "Append items from a .pztsched or .pztpkg file into the active schedule",
+                        disabled: !store.isLibraryOpen
+                    ) {
+                        store.promptImportSchedule()
+                    }
+                    Spacer()
+                    BoothIconButton(
+                        systemImage: "trash",
+                        label: "Clear Schedule",
+                        tooltip: "Remove all items from the active schedule",
+                        tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
+                        disabled: !store.isLibraryOpen || store.scheduleItems.isEmpty
+                    ) {
+                        store.clearSchedule()
                     }
                 }
             }
@@ -1424,6 +1551,22 @@ public struct ProPresenterSettingsView: View {
                 }
             }
         }
+    }
+
+    private func backupMetricPill(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+            Text(label)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+        .cornerRadius(6)
     }
 
     // MARK: - 12. Advanced (GPU, Live Captions, Key Mappings)
@@ -1469,7 +1612,7 @@ public struct ProPresenterSettingsView: View {
 
             settingsCard("Keyboard Shortcuts & Build Info", icon: "keyboard") {
                 HStack {
-                    Text("Prezent v1.3 · Core ABI v11 · Zero Telemetry")
+                    Text("Prezent v1.3 · Core ABI v12 · Zero Telemetry")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                     Spacer()

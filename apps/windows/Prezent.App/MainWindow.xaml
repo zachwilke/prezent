@@ -20,14 +20,35 @@
                         <KeyboardAccelerator Modifiers="Control" Key="N" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Open Schedule…" Click="OnOpenScheduleFile">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="O" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Save Schedule" Click="OnSaveScheduleFile">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control" Key="S" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Save Schedule As…" Click="OnSaveScheduleFileAs">
+                    <MenuFlyoutItem.KeyboardAccelerators>
+                        <KeyboardAccelerator Modifiers="Control,Shift" Key="S" />
+                    </MenuFlyoutItem.KeyboardAccelerators>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Import Schedule (Append)…" Click="OnImportScheduleFile" />
+                <MenuFlyoutItem Text="Export Schedule Bundle (.pztpkg)…" Click="OnExportBundle" />
+                <MenuFlyoutItem Text="Clear Active Schedule" Click="OnClearSchedule" />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Back Up Full Configuration…" Click="OnCreateBackup" />
+                <MenuFlyoutItem Text="Restore Configuration Backup…" Click="OnRestoreBackup" />
+                <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Import PowerPoint (.pptx)…" Click="OnImportPowerPoint">
                     <MenuFlyoutItem.KeyboardAccelerators>
                         <KeyboardAccelerator Modifiers="Control,Shift" Key="P" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Setup &amp; Welcome Wizard…" Click="OnOpenOnboarding" />
-                <MenuFlyoutSeparator />
-                <MenuFlyoutItem Text="Export Service Bundle (.pztpkg)…" Click="OnExportBundle" />
                 <MenuFlyoutItem Text="Export CCLI Usage Report (CSV)…" Click="OnExportCcli" />
             </MenuBarItem>
 
@@ -100,6 +121,7 @@
                         <KeyboardAccelerator Modifiers="Control" Key="Number2" />
                     </MenuFlyoutItem.KeyboardAccelerators>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Phone Remote (Wi-Fi QR Code)…" Click="OnOpenPhoneRemoteSettings" />
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="Configure Screens &amp; Edge Blend…" Click="OnOpenSettingsScreens">
                     <MenuFlyoutItem.KeyboardAccelerators>
@@ -177,6 +199,17 @@
                 <Button Click="OnOpenCaptureSettings" ToolTipService.ToolTip="Capture Settings (Disk Recording &amp; RTMP Streaming)">
                     <SymbolIcon Symbol="Camera" />
                 </Button>
+                <Button x:Name="PhoneRemoteButton" ToolTipService.ToolTip="Phone Remote (Local Wi-Fi QR Code — Off by Default)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="PhoneRemoteGlyph" Glyph="&#xED14;" FontSize="14" />
+                        <TextBlock x:Name="PhoneRemoteLabel" Text="Remote" Visibility="Collapsed" />
+                    </StackPanel>
+                    <Button.Flyout>
+                        <Flyout x:Name="PhoneRemoteFlyout">
+                            <StackPanel x:Name="PhoneRemoteFlyoutHost" Width="320" />
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
                 <Button x:Name="AudienceOutputButton" Click="OnToggleAudienceOutput" ToolTipService.ToolTip="Toggle Fullscreen Direct3D 11 Audience Output (Ctrl+1)">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <SymbolIcon Symbol="Video" />
@@ -237,6 +270,7 @@
              unplugged, GPU reset); the notice is a one-off message the operator can dismiss. -->
         <StackPanel Grid.Row="2">
             <InfoBar x:Name="StatusWarningBar" Severity="Warning" IsClosable="False" IsOpen="False" />
+            <InfoBar x:Name="FirewallWarningBar" Severity="Warning" IsClosable="False" IsOpen="False" />
             <InfoBar x:Name="NoticeBar" Severity="Informational" IsClosable="True" IsOpen="False" />
             <!-- Shown while a large import or export runs in the background (EngineViewModel.IsBusy). -->
             <ProgressBar x:Name="BusyBar" IsIndeterminate="True" Visibility="Collapsed" />

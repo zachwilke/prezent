@@ -181,44 +181,410 @@ constexpr const char* kRemoteHtml = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="theme-color" content="#0b0d12" />
 <title>Prezent Remote Control</title>
 <style>
-  :root { --bg:#0b0d12; --panel:#121620; --elev:#1a202e; --border:#252c3d; --cyan:#22d3ee; --coral:#fb923c; --live:#ef4444; --text:#f8fafc; --muted:#94a3b8; }
-  * { box-sizing:border-box; margin:0; padding:0; }
-  body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif; padding:16px; max-width:640px; margin:0 auto; }
-  h1 { font-size:18px; color:var(--cyan); margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; }
-  .live-card { background:var(--panel); border:2px solid var(--live); border-radius:12px; padding:16px; min-height:110px; margin-bottom:14px; white-space:pre-wrap; font-size:18px; font-weight:600; }
-  .nav { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:14px; }
-  button { background:var(--elev); color:var(--text); border:1px solid var(--border); border-radius:10px; padding:14px 12px; font-size:15px; font-weight:600; cursor:pointer; }
-  button:active { opacity:0.75; }
-  button.primary { background:var(--cyan); color:#080a0f; border:none; }
-  button.danger { background:var(--live); color:#fff; border:none; }
-  .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-bottom:16px; }
-  .section { font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:var(--muted); margin:12px 0 8px; font-weight:700; }
-  #banner { display:none; background:var(--live); color:#fff; border-radius:10px; padding:12px; margin-bottom:12px; font-size:14px; font-weight:700; text-align:center; }
+  :root {
+    --bg:#0b0d12;
+    --panel:#131824;
+    --elev:#1b2232;
+    --elev-hi:#242d42;
+    --border:#283146;
+    --cyan:#22d3ee;
+    --cyan-ink:#07131a;
+    --coral:#fb923c;
+    --live:#ef4444;
+    --live-fill:#dc2626;
+    --live-tint:rgba(239,68,68,0.14);
+    --ok:#10b981;
+    --amber:#f59e0b;
+    --amber-tint:rgba(245,158,11,0.15);
+    --text:#f8fafc;
+    --secondary:#cbd5e1;
+    --muted:#94a3b8;
+    --radius:12px;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+  ::selection { background:rgba(34,211,238,0.28); color:var(--text); }
+  html, body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif; min-height:100%; caret-color:var(--cyan); }
+  body { display:flex; flex-direction:column; padding-top:env(safe-area-inset-top); padding-bottom:calc(92px + env(safe-area-inset-bottom)); }
+  button, input, select { font:inherit; touch-action:manipulation; }
+  button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline:2px solid var(--cyan); outline-offset:2px; }
+  .num { font-variant-numeric:tabular-nums; }
+  .shell { width:100%; max-width:680px; margin:0 auto; padding:0 14px; }
+
+  /* Top App Bar */
+  header.topbar {
+    position:sticky; top:0; z-index:20;
+    background:rgba(11,13,18,0.94);
+    border-bottom:1px solid var(--border);
+    padding:10px 14px;
+  }
+  .topbar-inner { max-width:680px; margin:0 auto; display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .brand { display:flex; align-items:center; gap:9px; min-width:0; }
+  .brand-mark { width:26px; height:26px; border-radius:7px; background:#121620; border:1px solid var(--border); display:grid; place-items:center; flex-shrink:0; }
+  .brand-title { font-size:15px; font-weight:700; letter-spacing:-0.02em; color:var(--text); white-space:nowrap; }
+  .top-right { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+  .status-pill {
+    display:inline-flex; align-items:center; gap:6px;
+    padding:4px 9px; border-radius:999px;
+    background:var(--panel); border:1px solid var(--border);
+    font-size:12px; font-weight:600; color:var(--secondary);
+  }
+  .status-dot { width:7px; height:7px; border-radius:50%; background:var(--muted); }
+  .status-pill.ok .status-dot { background:var(--ok); }
+  .status-pill.err { border-color:rgba(239,68,68,0.55); background:var(--live-tint); color:#fecaca; }
+  .status-pill.err .status-dot { background:var(--live); }
+  .stage-link {
+    display:inline-flex; align-items:center; gap:4px;
+    padding:5px 9px; border-radius:8px;
+    background:var(--panel); border:1px solid var(--border);
+    color:var(--secondary); text-decoration:none; font-size:12px; font-weight:600;
+  }
+  .stage-link:active { background:var(--elev); }
+
+  /* Tabs */
+  nav.tabs {
+    display:grid; grid-template-columns:repeat(4,1fr); gap:6px;
+    margin:12px auto 12px; padding:4px;
+    background:var(--panel); border:1px solid var(--border); border-radius:12px;
+  }
+  nav.tabs button {
+    display:flex; align-items:center; justify-content:center; gap:6px;
+    background:transparent; color:var(--muted); border:none; border-radius:9px;
+    padding:9px 6px; font-size:12.5px; font-weight:600; cursor:pointer;
+    transition:background-color 140ms ease, color 140ms ease;
+  }
+  nav.tabs button.active { background:var(--elev-hi); color:var(--cyan); }
+
+  /* Banner / Pairing */
+  #banner {
+    display:none; margin-bottom:12px; padding:11px 13px; border-radius:var(--radius);
+    background:var(--live-tint); border:1px solid rgba(239,68,68,0.55);
+    color:#fecaca; font-size:13px; font-weight:600;
+  }
+  #authCard {
+    display:none; margin:16px 0; padding:18px; border-radius:14px;
+    background:var(--panel); border:1px solid var(--border);
+  }
+  #authCard h2 { font-size:16px; font-weight:700; margin-bottom:6px; }
+  #authCard p { font-size:13px; color:var(--secondary); line-height:1.45; margin-bottom:12px; }
+  .input-row { display:flex; gap:8px; }
+  input.field, select.field {
+    flex:1; min-width:0; background:var(--bg); color:var(--text);
+    border:1px solid var(--border); border-radius:10px;
+    padding:10px 12px; font-size:14px;
+  }
+  input.field::placeholder { color:var(--muted); }
+
+  /* Live On-Air Card */
+  .live-card {
+    background:var(--panel); border:1.5px solid var(--border); border-radius:14px;
+    padding:14px 15px; margin-bottom:14px;
+    transition:border-color 160ms ease;
+  }
+  .live-card.on-air { border-color:var(--live); }
+  .live-card.blackout { border-color:var(--amber); }
+  .live-card.logo { border-color:var(--cyan); }
+  .live-meta { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; }
+  .live-left { display:flex; align-items:center; gap:7px; min-width:0; }
+  .state-chip {
+    display:inline-flex; align-items:center; gap:5px;
+    padding:3px 9px; border-radius:999px; font-size:12px; font-weight:700; letter-spacing:0.03em;
+    background:var(--elev); color:var(--secondary); flex-shrink:0;
+  }
+  .state-chip.live { background:var(--live-fill); color:#fff; }
+  .state-chip.blackout { background:var(--amber); color:#0b0d12; }
+  .state-chip.logo { background:var(--cyan); color:var(--cyan-ink); }
+  .live-title { font-size:13px; font-weight:600; color:var(--secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .live-counter { font-size:12px; font-weight:600; color:var(--muted); flex-shrink:0; }
+  .live-text {
+    font-size:19px; font-weight:600; line-height:1.35; white-space:pre-wrap;
+    min-height:66px; color:var(--text); letter-spacing:-0.01em;
+  }
+  .live-text.empty { color:var(--muted); font-size:15px; font-weight:500; }
+  .next-strip {
+    margin-top:12px; padding-top:10px; border-top:1px solid var(--border);
+    display:flex; align-items:baseline; gap:8px; font-size:12.5px; color:var(--muted);
+  }
+  .next-tag { font-weight:700; color:var(--secondary); flex-shrink:0; font-size:12px; letter-spacing:0.04em; text-transform:uppercase; }
+  .next-body { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+
+  /* Schedule Quick Strip */
+  .section-head { display:flex; align-items:center; justify-content:space-between; margin:16px 0 8px; }
+  .section-head h2 { font-size:12px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:var(--muted); }
+  .section-head span { font-size:12px; color:var(--muted); }
+  .pill-strip { display:flex; gap:7px; overflow-x:auto; padding-bottom:6px; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+  .pill-strip::-webkit-scrollbar { height:4px; }
+  .pill-strip::-webkit-scrollbar-thumb { background:var(--border); border-radius:4px; }
+  .sched-pill {
+    flex-shrink:0; display:inline-flex; align-items:center; gap:6px;
+    padding:8px 12px; border-radius:10px;
+    background:var(--panel); border:1px solid var(--border);
+    color:var(--secondary); font-size:13px; font-weight:600; cursor:pointer;
+    max-width:220px;
+  }
+  .sched-pill span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sched-pill.selected { background:var(--elev-hi); border-color:var(--cyan); color:var(--text); }
+  .sched-pill .live-dot { width:6px; height:6px; border-radius:50%; background:var(--live); flex-shrink:0; }
+
+  /* Tap-to-fire Slide Deck */
+  .slide-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }
+  @media (min-width:560px) { .slide-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+  .slide-btn {
+    text-align:left; display:flex; flex-direction:column; gap:6px;
+    background:var(--panel); border:1.5px solid var(--border); border-radius:var(--radius);
+    padding:10px 11px; min-height:92px; color:var(--text); cursor:pointer;
+    transition:border-color 120ms ease, background-color 120ms ease, transform 80ms ease;
+  }
+  .slide-btn:active { transform:scale(0.98); background:var(--elev); }
+  .slide-btn.is-live { border-color:var(--live); background:linear-gradient(180deg, rgba(239,68,68,0.14), rgba(19,24,36,0.98)); }
+  .slide-top { display:flex; align-items:center; justify-content:space-between; gap:6px; width:100%; }
+  .slide-grp { display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:700; color:var(--secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .grp-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
+  .slide-idx { font-size:12px; font-weight:700; color:var(--muted); flex-shrink:0; }
+  .slide-btn.is-live .slide-idx { color:#fca5a5; }
+  .slide-snippet {
+    font-size:13px; line-height:1.34; color:var(--text);
+    display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;
+    white-space:pre-line;
+  }
+
+  /* Full Schedule List */
+  .sched-list { display:flex; flex-direction:column; gap:8px; }
+  .sched-row {
+    display:flex; align-items:center; gap:10px;
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:10px 12px;
+  }
+  .sched-row.is-live { border-color:var(--live); }
+  .sched-row-main { flex:1; min-width:0; background:none; border:none; color:inherit; text-align:left; cursor:pointer; padding:2px 0; }
+  .sched-row-title { font-size:14.5px; font-weight:600; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sched-row-sub { font-size:12px; color:var(--muted); margin-top:2px; }
+  .btn {
+    display:inline-flex; align-items:center; justify-content:center; gap:7px;
+    background:var(--elev); color:var(--text); border:1px solid var(--border);
+    border-radius:10px; padding:11px 13px; font-size:13.5px; font-weight:600; cursor:pointer;
+    transition:background-color 120ms ease, border-color 120ms ease, transform 80ms ease;
+  }
+  .btn:active { transform:scale(0.98); background:var(--elev-hi); }
+  .btn.primary { background:var(--cyan); color:var(--cyan-ink); border-color:var(--cyan); }
+  .btn.danger { background:var(--live-fill); color:#fff; border-color:var(--live-fill); }
+  .btn.amber { background:var(--amber); color:#0b0d12; border-color:var(--amber); }
+  .btn.active-toggle { background:rgba(34,211,238,0.16); border-color:var(--cyan); color:var(--cyan); }
+  .btn.active-amber { background:var(--amber-tint); border-color:var(--amber); color:#fde68a; }
+  .btn.sm { padding:8px 11px; font-size:12.5px; border-radius:9px; }
+
+  .grid-2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .grid-3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+
+  /* Cards for Stage/Timers */
+  .panel-box {
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:13px; margin-bottom:10px;
+  }
+  .timer-row { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
+  .timer-name { font-size:13.5px; font-weight:600; color:var(--text); }
+  .timer-val { font-size:24px; font-weight:700; color:var(--amber); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+  .timer-val.overrun { color:var(--live); }
+  .empty-note { font-size:13px; color:var(--muted); padding:14px; text-align:center; background:var(--panel); border:1px dashed var(--border); border-radius:var(--radius); }
+  .tab-pane { display:none; }
+  .tab-pane.active { display:block; }
+
+  /* Sticky Bottom Thumb Transport */
+  footer.dock {
+    position:fixed; left:0; right:0; bottom:0; z-index:30;
+    background:rgba(11,13,18,0.96);
+    border-top:1px solid var(--border);
+    padding:10px 14px calc(10px + env(safe-area-inset-bottom));
+  }
+  .dock-inner { max-width:680px; margin:0 auto; display:grid; grid-template-columns:1fr auto 1.35fr; gap:9px; }
+  .dock .btn { padding:14px 14px; font-size:15px; border-radius:12px; }
+  .dock .btn.blackout-dock { min-width:84px; padding:14px 12px; font-size:13px; }
+  svg.ico { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; flex-shrink:0; }
 </style>
 </head>
 <body>
-  <h1><span>PREZENT • REMOTE</span><a href="/stage" style="color:var(--coral);font-size:12px;text-decoration:none;">Stage View →</a></h1>
-  <div id="banner"></div>
-  <div id="liveText" class="live-card">Loading live status...</div>
-  <div class="nav">
-    <button onclick="post('/v1/slide/previous')">← Previous</button>
-    <button class="primary" onclick="post('/v1/slide/next')">Next Slide →</button>
-  </div>
-  <div class="section">Quick Clear</div>
-  <div class="grid">
-    <button class="danger" onclick="post('/v1/clear/all')">Clear All</button>
-    <button onclick="post('/v1/clear/slide')">Clear Slide</button>
-    <button onclick="post('/v1/clear/media')">Clear Media</button>
-    <button onclick="post('/v1/clear/messages')">Clear Alert</button>
-  </div>
-  <div class="section">Macros</div>
-  <div id="macros" class="grid"></div>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 512 512">
+            <path d="M164 114H314V170H220V398L164 444Z" fill="#22D3EE"/>
+            <path d="M412 138V278L310 348H224L280 300L354 246V170Z" fill="#FB923C"/>
+            <polygon points="98,48 314,48 314,106 154,106" fill="#FFFFFF"/>
+            <polygon points="98,62 154,118 154,292 98,334" fill="#FFFFFF"/>
+            <path d="M98 350L336 172V232L154 368V414L98 460Z" fill="#E0F7FA"/>
+          </svg>
+        </div>
+        <div class="brand-title">Prezent Remote</div>
+      </div>
+      <div class="top-right">
+        <div id="connPill" class="status-pill"><span class="status-dot"></span><span id="connLabel" class="num">Connecting</span></div>
+        <a class="stage-link" href="/stage">Stage</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="banner" role="alert"></div>
+
+    <section id="authCard">
+      <h2>Connect to Prezent</h2>
+      <p>Scan the QR code in Prezent (Toolbar QR button or Settings → Network) or paste the access code below.</p>
+      <div class="input-row">
+        <input id="tokenInput" class="field" type="password" placeholder="Paste access code" autocomplete="off" />
+        <button id="tokenSaveBtn" class="btn primary">Connect</button>
+      </div>
+    </section>
+
+    <div id="appRoot">
+      <nav class="tabs" role="tablist" aria-label="Remote Control Views">
+        <button class="active" data-tab="show" role="tab" aria-selected="true">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+          Show
+        </button>
+        <button data-tab="schedule" role="tab" aria-selected="false">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          Schedule
+        </button>
+        <button data-tab="controls" role="tab" aria-selected="false">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
+          Controls
+        </button>
+        <button data-tab="stage" role="tab" aria-selected="false">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2h6"/></svg>
+          Stage
+        </button>
+      </nav>
+
+      <!-- SHOW TAB -->
+      <section id="pane-show" class="tab-pane active">
+        <div id="liveCard" class="live-card">
+          <div class="live-meta">
+            <div class="live-left">
+              <span id="stateChip" class="state-chip">CLEAR</span>
+              <span id="liveTitle" class="live-title">Waiting for show…</span>
+            </div>
+            <span id="liveCounter" class="live-counter num"></span>
+          </div>
+          <div id="liveText" class="live-text empty">Output clear — tap any slide below to go live.</div>
+          <div id="nextStrip" class="next-strip" style="display:none;">
+            <span class="next-tag">Next</span>
+            <span id="nextBody" class="next-body"></span>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>Service Schedule</h2>
+          <span id="schedCountLabel" class="num"></span>
+        </div>
+        <div id="schedStrip" class="pill-strip"></div>
+
+        <div class="section-head">
+          <h2 id="deckHeading">Slides</h2>
+          <span id="deckCountLabel" class="num">Tap any slide to fire live</span>
+        </div>
+        <div id="slideGrid" class="slide-grid"></div>
+      </section>
+
+      <!-- SCHEDULE TAB -->
+      <section id="pane-schedule" class="tab-pane">
+        <div class="section-head" style="margin-top:4px;">
+          <h2>Active Service Playlist</h2>
+          <span id="schedTabCount" class="num"></span>
+        </div>
+        <div id="schedList" class="sched-list"></div>
+      </section>
+
+      <!-- CONTROLS TAB -->
+      <section id="pane-controls" class="tab-pane">
+        <div class="section-head" style="margin-top:4px;"><h2>Output State</h2></div>
+        <div class="grid-3">
+          <button id="btnBlackout" class="btn" onclick="act('/v1/blackout/toggle')">Blackout</button>
+          <button id="btnLogo" class="btn" onclick="act('/v1/logo/toggle')">Logo</button>
+          <button id="btnStageOnly" class="btn" onclick="act('/v1/stage_only/toggle')">Stage Only</button>
+        </div>
+
+        <div class="section-head"><h2>Clear Layers</h2></div>
+        <div class="grid-2">
+          <button class="btn danger" onclick="act('/v1/clear/all')">Clear All</button>
+          <button class="btn" onclick="act('/v1/clear/slide')">Clear Slide</button>
+          <button class="btn" onclick="act('/v1/clear/media')">Clear Media</button>
+          <button class="btn" onclick="act('/v1/clear/props')">Clear Props</button>
+          <button class="btn" onclick="act('/v1/clear/messages')">Clear Alert</button>
+          <button class="btn" onclick="act('/v1/go_live')">Go Live Preview</button>
+        </div>
+
+        <div class="section-head"><h2>Audience Looks</h2></div>
+        <div id="looksBox" class="grid-2"></div>
+
+        <div class="section-head"><h2>Macros</h2></div>
+        <div id="macrosBox" class="grid-2"></div>
+
+        <div class="section-head"><h2>Props</h2></div>
+        <div id="propsBox" class="grid-2"></div>
+      </section>
+
+      <!-- STAGE TAB -->
+      <section id="pane-stage" class="tab-pane">
+        <div class="section-head" style="margin-top:4px;">
+          <h2>Timers</h2>
+          <span id="clockLabel" class="num">--:--</span>
+        </div>
+        <div id="timersBox"></div>
+
+        <div class="section-head"><h2>Stage Confidence Message</h2></div>
+        <div class="panel-box">
+          <div id="curStageMsg" style="font-size:12.5px;color:var(--amber);margin-bottom:8px;display:none;"></div>
+          <div class="input-row" style="margin-bottom:8px;">
+            <input id="stageMsgInput" class="field" type="text" placeholder="Private message for stage display…" maxlength="240" />
+          </div>
+          <div class="grid-2">
+            <button class="btn amber" onclick="sendStageMsg()">Send to Stage</button>
+            <button class="btn" onclick="clearStageMsg()">Clear Stage Message</button>
+          </div>
+        </div>
+
+        <div class="section-head"><h2>Live Audience Alert / Nursery Code</h2></div>
+        <div class="panel-box">
+          <div id="curAlertMsg" style="font-size:12.5px;color:var(--cyan);margin-bottom:8px;display:none;"></div>
+          <div class="input-row" style="margin-bottom:8px;">
+            <input id="alertInput" class="field" type="text" placeholder="e.g. Nursery Alert #104" maxlength="240" />
+            <select id="alertDur" class="field" style="flex:0 0 86px;">
+              <option value="30">30s</option>
+              <option value="45" selected>45s</option>
+              <option value="60">60s</option>
+              <option value="0">Stay</option>
+            </select>
+          </div>
+          <div class="grid-2">
+            <button class="btn primary" onclick="sendAlert()">Show Alert</button>
+            <button class="btn" onclick="act('/v1/message/clear')">Clear Alert</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="dock">
+    <div class="dock-inner">
+      <button class="btn" onclick="act('/v1/slide/previous')" aria-label="Previous slide">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+        Prev
+      </button>
+      <button id="dockBlackout" class="btn blackout-dock" onclick="act('/v1/blackout/toggle')" aria-label="Toggle blackout">Black</button>
+      <button class="btn primary" onclick="act('/v1/slide/next')" aria-label="Next slide">
+        Next Slide
+        <svg class="ico" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+      </button>
+    </div>
+  </footer>
+
 <script>
-// The access code arrives in this page's own URL (/remote?token=...), is stored in sessionStorage,
-// scrubbed from the address bar, and sent via X-Prezent-Token header on API calls.
 const urlParams = new URLSearchParams(location.search);
 let token = urlParams.get('token') || '';
 try {
@@ -228,16 +594,36 @@ try {
 if (urlParams.has('token') && typeof history !== 'undefined' && history.replaceState) {
   try { history.replaceState(null, '', '/remote'); } catch (e) {}
 }
-const LOST = 'CONNECTION LOST • retrying…';
-const DENIED = token
-  ? 'ACCESS CODE WRONG • open the Web Remote link shown in Prezent again'
-  : 'ACCESS CODE REQUIRED • open the Web Remote link shown in Prezent';
+
+const LOST = 'CONNECTION LOST · make sure your phone is on the same Wi-Fi as Prezent';
+const DENIED_REQUIRED = 'ACCESS CODE REQUIRED · scan the QR code in Prezent or enter the code below';
+const DENIED_WRONG = 'ACCESS CODE WRONG · scan the QR code in Prezent again';
+let selectedDeckItemId = '';
+let userPinnedDeck = false;
+let lastState = null;
+let lastKeys = {};
 let lastMacrosKey = '';
-function banner(text) {
+let pollTimer = null;
+
+function setBanner(msg) {
   const b = document.getElementById('banner');
-  b.textContent = text;
-  b.style.display = text ? 'block' : 'none';
+  b.textContent = msg;
+  b.style.display = msg ? 'block' : 'none';
 }
+
+function setConn(ok, label) {
+  const pill = document.getElementById('connPill');
+  pill.className = 'status-pill ' + (ok ? 'ok' : 'err');
+  document.getElementById('connLabel').textContent = label;
+}
+
+function showAuth(show, reason) {
+  document.getElementById('authCard').style.display = show ? 'block' : 'none';
+  document.getElementById('appRoot').style.display = show ? 'none' : 'block';
+  document.querySelector('footer.dock').style.display = show ? 'none' : 'block';
+  if (reason) setBanner(reason);
+}
+
 function api(url, method) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 3000);
@@ -245,37 +631,423 @@ function api(url, method) {
   return fetch(url, { method: method || 'GET', headers, cache: 'no-store', signal: ctl.signal })
     .finally(() => clearTimeout(timer));
 }
-async function post(url) {
+
+async function act(url) {
+  if (!token) { showAuth(true, DENIED_REQUIRED); return; }
   try {
     const r = await api(url, 'POST');
-    if (r.status === 401) { banner(DENIED); return; }
-  } catch (e) { banner(LOST); return; }
-  await refresh();
+    if (r.status === 401) { showAuth(true, DENIED_WRONG); setConn(false, 'Locked'); return; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    setBanner('');
+    await refresh(true);
+  } catch (e) {
+    setConn(false, 'Offline');
+    setBanner(LOST);
+  }
 }
-async function refresh() {
-  try {
-    const [sr, mr] = await Promise.all([api('/v1/status'), api('/v1/macros')]);
-    if (sr.status === 401 || mr.status === 401) { banner(DENIED); return; }
-    if (!sr.ok || !mr.ok) throw new Error('HTTP ' + sr.status);
-    const st = await sr.json(), mc = await mr.json();
-    document.getElementById('liveText').textContent = st.live_slide_text || '(Output Clear)';
-    const macros = mc.macros || [];
-    const macrosKey = JSON.stringify(macros.map(m => [m.id, m.name]));
-    if (macrosKey !== lastMacrosKey) {
-      lastMacrosKey = macrosKey;
-      const box = document.getElementById('macros');
-      box.innerHTML = '';
-      for (const m of macros) {
-        const b = document.createElement('button');
-        b.textContent = m.name;
-        b.onclick = () => post('/v1/macro/' + encodeURIComponent(m.id) + '/trigger');
-        box.appendChild(b);
+
+async function fireSlide(itemId, idx) {
+  selectedDeckItemId = itemId;
+  userPinnedDeck = false;
+  await act('/v1/item/' + encodeURIComponent(itemId) + '/slide/' + idx + '/live');
+}
+
+function selectDeckItem(itemId, switchToShow) {
+  selectedDeckItemId = itemId;
+  userPinnedDeck = true;
+  if (switchToShow) switchTab('show');
+  refresh(true);
+}
+
+async function sendStageMsg() {
+  const input = document.getElementById('stageMsgInput');
+  const txt = input.value.trim();
+  await act('/v1/stage_message?text=' + encodeURIComponent(txt));
+  input.value = '';
+}
+
+async function clearStageMsg() {
+  document.getElementById('stageMsgInput').value = '';
+  await act('/v1/stage_message?text=');
+}
+
+async function sendAlert() {
+  const input = document.getElementById('alertInput');
+  const txt = input.value.trim();
+  if (!txt) return;
+  const sec = document.getElementById('alertDur').value || '45';
+  await act('/v1/message/fire?text=' + encodeURIComponent(txt) + '&seconds=' + encodeURIComponent(sec));
+  input.value = '';
+}
+
+function switchTab(name) {
+  document.querySelectorAll('nav.tabs button').forEach(b => {
+    const active = b.dataset.tab === name;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.tab-pane').forEach(p => {
+    p.classList.toggle('active', p.id === 'pane-' + name);
+  });
+}
+
+document.querySelectorAll('nav.tabs button').forEach(b => {
+  b.addEventListener('click', () => switchTab(b.dataset.tab));
+});
+
+document.getElementById('tokenSaveBtn').addEventListener('click', () => {
+  const val = document.getElementById('tokenInput').value.trim();
+  if (!val) return;
+  token = val;
+  try { sessionStorage.setItem('prezentToken', token); } catch (e) {}
+  document.getElementById('tokenInput').value = '';
+  showAuth(false, '');
+  refresh(true);
+});
+
+// Swipe left/right on Live Card to step slides
+(function wireSwipe() {
+  let sx = 0, sy = 0;
+  const card = document.getElementById('liveCard');
+  card.addEventListener('touchstart', e => {
+    if (!e.touches.length) return;
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+  }, { passive: true });
+  card.addEventListener('touchend', e => {
+    if (!e.changedTouches.length) return;
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      act(dx < 0 ? '/v1/slide/next' : '/v1/slide/previous');
+    }
+  }, { passive: true });
+})();
+
+// Keyboard shortcuts when opened on an iPad / laptop browser
+document.addEventListener('keydown', e => {
+  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) return;
+  if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); act('/v1/slide/next'); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); act('/v1/slide/previous'); }
+  else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); act('/v1/blackout/toggle'); }
+});
+
+function renderState(s) {
+  lastState = s;
+  const live = s.live || {};
+  const sched = s.schedule || [];
+  if (!userPinnedDeck) {
+    if (live.item_id) selectedDeckItemId = live.item_id;
+    else if (!selectedDeckItemId && s.deck_item_id) selectedDeckItemId = s.deck_item_id;
+  } else if (selectedDeckItemId && !sched.some(i => i.item_id === selectedDeckItemId) && s.deck_item_id) {
+    selectedDeckItemId = s.deck_item_id;
+    userPinnedDeck = false;
+  }
+
+  // Live Card
+  const card = document.getElementById('liveCard');
+  const chip = document.getElementById('stateChip');
+  const liveText = document.getElementById('liveText');
+  const liveTitle = document.getElementById('liveTitle');
+  const counter = document.getElementById('liveCounter');
+
+  card.className = 'live-card';
+  chip.className = 'state-chip';
+  if (live.is_blackout) {
+    card.classList.add('blackout');
+    chip.classList.add('blackout');
+    chip.textContent = 'BLACKOUT';
+  } else if (live.is_logo) {
+    card.classList.add('logo');
+    chip.classList.add('logo');
+    chip.textContent = 'LOGO';
+  } else if (live.text) {
+    card.classList.add('on-air');
+    chip.classList.add('live');
+    chip.textContent = live.group_label ? live.group_label.toUpperCase() : 'ON AIR';
+  } else {
+    chip.textContent = 'CLEAR';
+  }
+
+  liveTitle.textContent = live.item_title || (live.item_id ? live.item_id : 'No item live');
+  counter.textContent = (live.slide_index >= 0 && live.slide_count > 0)
+    ? ((live.slide_index + 1) + ' / ' + live.slide_count)
+    : '';
+
+  if (live.text) {
+    liveText.className = 'live-text';
+    liveText.textContent = live.text;
+  } else {
+    liveText.className = 'live-text empty';
+    liveText.textContent = live.is_blackout ? 'Audience output is blacked out.' : (live.is_logo ? 'Showing logo screen.' : 'Output clear — tap any slide below to go live.');
+  }
+
+  const nextStrip = document.getElementById('nextStrip');
+  if (live.next_text) {
+    nextStrip.style.display = 'flex';
+    document.getElementById('nextBody').textContent = (live.next_group ? live.next_group + ' · ' : '') + live.next_text.replace(/\s+/g, ' ');
+  } else {
+    nextStrip.style.display = 'none';
+  }
+
+  // Output toggles & dock Blackout state
+  const btnB = document.getElementById('btnBlackout');
+  const dockB = document.getElementById('dockBlackout');
+  btnB.className = live.is_blackout ? 'btn active-amber' : 'btn';
+  dockB.className = live.is_blackout ? 'btn amber blackout-dock' : 'btn blackout-dock';
+  document.getElementById('btnLogo').className = live.is_logo ? 'btn active-toggle' : 'btn';
+  document.getElementById('btnStageOnly').className = live.stage_only ? 'btn active-toggle' : 'btn';
+
+  // Schedule Strip + Schedule Tab
+  document.getElementById('schedCountLabel').textContent = sched.length + (sched.length === 1 ? ' item' : ' items');
+  document.getElementById('schedTabCount').textContent = sched.length + (sched.length === 1 ? ' item' : ' items');
+  const schedKey = JSON.stringify([sched, s.deck_item_id, live.item_id]);
+  if (lastKeys.sched !== schedKey) {
+    lastKeys.sched = schedKey;
+    const strip = document.getElementById('schedStrip');
+    const list = document.getElementById('schedList');
+    strip.innerHTML = '';
+    list.innerHTML = '';
+    if (!sched.length) {
+      strip.innerHTML = '<div class="empty-note" style="width:100%;">No items in the active schedule.</div>';
+      list.innerHTML = '<div class="empty-note">Add songs, scripture, or presentations in Prezent to see them here.</div>';
+    } else {
+      for (const item of sched) {
+        const isLiveItem = item.item_id === live.item_id;
+        const isSelected = item.item_id === s.deck_item_id;
+        const p = document.createElement('button');
+        p.className = 'sched-pill' + (isSelected ? ' selected' : '');
+        if (isLiveItem) {
+          const d = document.createElement('span');
+          d.className = 'live-dot';
+          p.appendChild(d);
+        }
+        const sp = document.createElement('span');
+        sp.textContent = item.title || 'Untitled';
+        p.appendChild(sp);
+        p.onclick = () => selectDeckItem(item.item_id, false);
+        strip.appendChild(p);
+
+        const row = document.createElement('div');
+        row.className = 'sched-row' + (isLiveItem ? ' is-live' : '');
+        const mainBtn = document.createElement('button');
+        mainBtn.className = 'sched-row-main';
+        mainBtn.onclick = () => selectDeckItem(item.item_id, true);
+        const t = document.createElement('div');
+        t.className = 'sched-row-title';
+        t.textContent = (item.index + 1) + '. ' + (item.title || 'Untitled');
+        const sub = document.createElement('div');
+        sub.className = 'sched-row-sub num';
+        sub.textContent = (item.kind ? item.kind.toUpperCase() + ' · ' : '') + item.slide_count + ' slide' + (item.slide_count === 1 ? '' : 's') + (isLiveItem ? ' · LIVE' : '');
+        mainBtn.appendChild(t);
+        mainBtn.appendChild(sub);
+        row.appendChild(mainBtn);
+
+        const goBtn = document.createElement('button');
+        goBtn.className = isLiveItem ? 'btn sm primary' : 'btn sm';
+        goBtn.textContent = 'Go';
+        goBtn.onclick = () => fireSlide(item.item_id, 0);
+        row.appendChild(goBtn);
+        list.appendChild(row);
       }
     }
-    banner('');
-  } catch (e) { banner(LOST); }
+  }
+
+  // Slide Deck Grid
+  const deckSlides = s.deck_slides || [];
+  const deckItem = sched.find(i => i.item_id === s.deck_item_id);
+  document.getElementById('deckHeading').textContent = deckItem ? deckItem.title : 'Slides';
+  const deckKey = JSON.stringify([s.deck_item_id, deckSlides, live.item_id, live.slide_index]);
+  if (lastKeys.deck !== deckKey) {
+    lastKeys.deck = deckKey;
+    const grid = document.getElementById('slideGrid');
+    grid.innerHTML = '';
+    if (!deckSlides.length) {
+      grid.innerHTML = '<div class="empty-note" style="grid-column:1/-1;">Select a schedule item above to view its slides.</div>';
+    } else {
+      for (const sl of deckSlides) {
+        const isLiveSlide = (s.deck_item_id === live.item_id && sl.index === live.slide_index);
+        const b = document.createElement('button');
+        b.className = 'slide-btn' + (isLiveSlide ? ' is-live' : '');
+        b.onclick = () => fireSlide(s.deck_item_id, sl.index);
+
+        const top = document.createElement('div');
+        top.className = 'slide-top';
+        const grp = document.createElement('span');
+        grp.className = 'slide-grp';
+        const dot = document.createElement('span');
+        dot.className = 'grp-dot';
+        dot.style.background = /^#[0-9a-fA-F]{6}$/.test(sl.group_color || '') ? sl.group_color : '#22d3ee';
+        grp.appendChild(dot);
+        grp.appendChild(document.createTextNode(sl.group_label || ('Slide ' + (sl.index + 1))));
+
+        const idx = document.createElement('span');
+        idx.className = 'slide-idx num';
+        idx.textContent = isLiveSlide ? 'LIVE' : String(sl.index + 1);
+
+        top.appendChild(grp);
+        top.appendChild(idx);
+
+        const body = document.createElement('div');
+        body.className = 'slide-snippet';
+        body.textContent = sl.text || '(Blank slide)';
+
+        b.appendChild(top);
+        b.appendChild(body);
+        grid.appendChild(b);
+      }
+    }
+  }
+
+  // Looks, Macros, Props
+  const looks = s.looks || [];
+  const looksKey = JSON.stringify(looks);
+  if (lastKeys.looks !== looksKey) {
+    lastKeys.looks = looksKey;
+    const box = document.getElementById('looksBox');
+    box.innerHTML = '';
+    for (const l of looks) {
+      const b = document.createElement('button');
+      b.className = l.is_active ? 'btn active-toggle' : 'btn';
+      b.textContent = l.name;
+      b.onclick = () => act('/v1/look/' + encodeURIComponent(l.id) + '/trigger');
+      box.appendChild(b);
+    }
+    if (!looks.length) box.innerHTML = '<div class="empty-note" style="grid-column:1/-1;">No looks configured.</div>';
+  }
+
+  const macros = s.macros || [];
+  const macrosKey = JSON.stringify(macros);
+  if (lastMacrosKey !== macrosKey) {
+    lastMacrosKey = macrosKey;
+    const box = document.getElementById('macrosBox');
+    box.innerHTML = '';
+    for (const m of macros) {
+      const b = document.createElement('button');
+      b.className = 'btn';
+      const dot = document.createElement('span');
+      dot.className = 'grp-dot';
+      dot.style.background = /^#[0-9a-fA-F]{6}$/.test(m.color || '') ? m.color : '#22d3ee';
+      b.appendChild(dot);
+      b.appendChild(document.createTextNode(m.name));
+      b.onclick = () => act('/v1/macro/' + encodeURIComponent(m.id) + '/trigger');
+      box.appendChild(b);
+    }
+    if (!macros.length) box.innerHTML = '<div class="empty-note" style="grid-column:1/-1;">No macros configured.</div>';
+  }
+
+  const props = s.props || [];
+  const propsKey = JSON.stringify(props);
+  if (lastKeys.props !== propsKey) {
+    lastKeys.props = propsKey;
+    const box = document.getElementById('propsBox');
+    box.innerHTML = '';
+    for (const pr of props) {
+      const b = document.createElement('button');
+      b.className = pr.active ? 'btn active-toggle' : 'btn';
+      b.textContent = pr.name + (pr.active ? ' · ON' : '');
+      b.onclick = () => act('/v1/prop/' + encodeURIComponent(pr.id) + '/toggle');
+      box.appendChild(b);
+    }
+    if (!props.length) box.innerHTML = '<div class="empty-note" style="grid-column:1/-1;">No props configured.</div>';
+  }
+
+  // Stage Timers & Messages
+  document.getElementById('clockLabel').textContent = s.clock || '--:--';
+  const timers = s.timers || [];
+  const timersKey = JSON.stringify(timers);
+  if (lastKeys.timers !== timersKey) {
+    lastKeys.timers = timersKey;
+    const box = document.getElementById('timersBox');
+    box.innerHTML = '';
+    if (!timers.length) {
+      box.innerHTML = '<div class="empty-note">No timers configured.</div>';
+    } else {
+      for (const t of timers) {
+        const cardEl = document.createElement('div');
+        cardEl.className = 'panel-box';
+        const row = document.createElement('div');
+        row.className = 'timer-row';
+        const nm = document.createElement('div');
+        nm.className = 'timer-name';
+        nm.textContent = t.name;
+        const val = document.createElement('div');
+        val.className = 'timer-val num' + (t.overrun ? ' overrun' : '');
+        val.textContent = t.time || '00:00';
+        row.appendChild(nm);
+        row.appendChild(val);
+
+        const ctrls = document.createElement('div');
+        ctrls.className = 'grid-3';
+        const bStart = document.createElement('button');
+        bStart.className = t.state === 'running' ? 'btn sm active-toggle' : 'btn sm';
+        bStart.textContent = 'Start';
+        bStart.onclick = () => act('/v1/timer/' + encodeURIComponent(t.id) + '/start');
+        const bPause = document.createElement('button');
+        bPause.className = t.state === 'paused' ? 'btn sm active-amber' : 'btn sm';
+        bPause.textContent = 'Pause';
+        bPause.onclick = () => act('/v1/timer/' + encodeURIComponent(t.id) + '/pause');
+        const bReset = document.createElement('button');
+        bReset.className = 'btn sm';
+        bReset.textContent = 'Reset';
+        bReset.onclick = () => act('/v1/timer/' + encodeURIComponent(t.id) + '/reset');
+        ctrls.appendChild(bStart);
+        ctrls.appendChild(bPause);
+        ctrls.appendChild(bReset);
+
+        cardEl.appendChild(row);
+        cardEl.appendChild(ctrls);
+        box.appendChild(cardEl);
+      }
+    }
+  }
+
+  const curStage = document.getElementById('curStageMsg');
+  if (s.stage_message) {
+    curStage.style.display = 'block';
+    curStage.textContent = 'Showing on stage: ' + s.stage_message;
+  } else {
+    curStage.style.display = 'none';
+  }
+  const curAlert = document.getElementById('curAlertMsg');
+  if (live.active_message) {
+    curAlert.style.display = 'block';
+    curAlert.textContent = 'Live alert: ' + live.active_message;
+  } else {
+    curAlert.style.display = 'none';
+  }
 }
-(async function loop() { await refresh(); setTimeout(loop, 800); })();
+
+async function refresh(force) {
+  if (!token) {
+    setConn(false, 'Unpaired');
+    showAuth(true, DENIED_REQUIRED);
+    return;
+  }
+  try {
+    const q = (userPinnedDeck && selectedDeckItemId) ? ('?item_id=' + encodeURIComponent(selectedDeckItemId)) : '';
+    const r = await api('/v1/state' + q, 'GET');
+    if (r.status === 401) {
+      setConn(false, 'Locked');
+      showAuth(true, DENIED_WRONG);
+      return;
+    }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const s = await r.json();
+    showAuth(false, '');
+    setConn(true, s.primary_timer && s.primary_timer !== '00:00' ? s.primary_timer : 'Connected');
+    setBanner('');
+    renderState(s);
+  } catch (e) {
+    setConn(false, 'Offline');
+    if (lastState || force) setBanner(LOST);
+  }
+}
+
+(async function loop() {
+  await refresh(false);
+  pollTimer = setTimeout(loop, 450);
+})();
 </script>
 </body>
 </html>

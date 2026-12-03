@@ -1508,4 +1508,117 @@ bool prezent_get_stage_only_mode(const PrezentEngine* engine) try {
     return engine->impl->stage_only_mode();
 } catch (...) { prezent_log_caught(__func__); return false; }
 
+static void fill_backup_result(const prezent::bundle::BackupReport& rep, PrezentBackupResult* out) {
+    if (!out) return;
+    *out = PrezentBackupResult{};
+    out->ok = rep.ok ? 1 : 0;
+    out->includes_media = rep.includes_media ? 1 : 0;
+    out->items_count = rep.items_count;
+    out->schedules_count = rep.schedules_count;
+    out->screens_count = rep.screens_count;
+    out->themes_count = rep.themes_count;
+    out->macros_count = rep.macros_count;
+    out->media_files_count = rep.media_files_count;
+    out->total_bytes = rep.total_bytes;
+    write_cstr(out->created_at, sizeof(out->created_at), rep.created_at);
+    write_cstr(out->message, sizeof(out->message), rep.message);
+}
+
+static void fill_schedule_file_result(const prezent::bundle::ScheduleFileReport& rep, PrezentScheduleFileResult* out) {
+    if (!out) return;
+    *out = PrezentScheduleFileResult{};
+    out->ok = rep.ok ? 1 : 0;
+    out->replaced_existing = rep.replaced_existing ? 1 : 0;
+    out->items_count = rep.items_count;
+    out->slides_count = rep.slides_count;
+    out->media_files_count = rep.media_files_count;
+    write_cstr(out->schedule_name, sizeof(out->schedule_name), rep.schedule_name);
+    write_cstr(out->message, sizeof(out->message), rep.message);
+}
+
+PrezentStatus prezent_create_backup(
+    const PrezentEngine* engine,
+    const char* dest_backup_path,
+    const char* ui_prefs_json,
+    bool include_media,
+    PrezentBackupResult* out_result) try {
+    if (!engine || !engine->impl || !dest_backup_path || !out_result) return PREZENT_ERR_INVALID_ARG;
+    std::string prefs;
+    if (ui_prefs_json) {
+        if (strnlen(ui_prefs_json, static_cast<size_t>(prezent::bundle::kBackupMaxPrefsBytes) + 1) > prezent::bundle::kBackupMaxPrefsBytes) {
+            return PREZENT_ERR_INVALID_ARG;
+        }
+        prefs = ui_prefs_json;
+    }
+    const auto rep = engine->impl->create_backup(dest_backup_path, prefs, include_media);
+    fill_backup_result(rep, out_result);
+    return rep.ok ? PREZENT_OK : PREZENT_ERR_IO;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_inspect_backup(
+    const char* src_backup_path,
+    PrezentBackupResult* out_result) try {
+    if (!src_backup_path || !out_result) return PREZENT_ERR_INVALID_ARG;
+    const auto rep = prezent::bundle::inspect_backup_archive(src_backup_path);
+    fill_backup_result(rep, out_result);
+    return rep.ok ? PREZENT_OK : PREZENT_ERR_PARSE;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_restore_backup(
+    PrezentEngine* engine,
+    const char* src_backup_path,
+    const char* media_extract_dir,
+    char* out_ui_prefs_json,
+    size_t ui_prefs_cap,
+    PrezentBackupResult* out_result) try {
+    if (!engine || !engine->impl || !src_backup_path || !out_result) return PREZENT_ERR_INVALID_ARG;
+    if (out_ui_prefs_json && ui_prefs_cap > 0) out_ui_prefs_json[0] = '\0';
+    std::string prefs;
+    const auto rep = engine->impl->restore_backup(
+        src_backup_path,
+        media_extract_dir ? media_extract_dir : "",
+        out_ui_prefs_json ? &prefs : nullptr);
+    fill_backup_result(rep, out_result);
+    if (rep.ok && out_ui_prefs_json && ui_prefs_cap > 0) {
+        write_cstr(out_ui_prefs_json, ui_prefs_cap, prefs);
+    }
+    return rep.ok ? PREZENT_OK : PREZENT_ERR_PARSE;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_save_schedule_file(
+    const PrezentEngine* engine,
+    const char* dest_path,
+    const char* schedule_name_override,
+    bool include_media,
+    PrezentScheduleFileResult* out_result) try {
+    if (!engine || !engine->impl || !dest_path || !out_result) return PREZENT_ERR_INVALID_ARG;
+    const auto rep = engine->impl->save_schedule_file(
+        dest_path,
+        schedule_name_override ? schedule_name_override : "",
+        include_media);
+    fill_schedule_file_result(rep, out_result);
+    return rep.ok ? PREZENT_OK : PREZENT_ERR_IO;
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_load_schedule_file(
+    PrezentEngine* engine,
+    const char* src_path,
+    const char* media_extract_dir,
+    bool replace_existing,
+    PrezentScheduleFileResult* out_result) try {
+    if (!engine || !engine->impl || !src_path || !out_result) return PREZENT_ERR_INVALID_ARG;
+    const uint32_t failures = storage_failures();
+    const auto rep = engine->impl->load_schedule_file(
+        src_path,
+        media_extract_dir ? media_extract_dir : "",
+        replace_existing);
+    fill_schedule_file_result(rep, out_result);
+    return import_status(failures, rep.ok, PREZENT_ERR_PARSE);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_clear_schedule(PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->clear_schedule();
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
 } // extern "C"

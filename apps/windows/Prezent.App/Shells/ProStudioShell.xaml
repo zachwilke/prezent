@@ -24,7 +24,39 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock Text="PLAYLIST • SUNDAY MORNING" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" Margin="0,0,0,8" />
+            <Grid Margin="0,0,0,8" ColumnSpacing="4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <TextBlock Text="PLAYLIST" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ScheduleFileBadge" FontSize="10.5" Foreground="{StaticResource PrismCyanBrush}" TextTrimming="CharacterEllipsis" MaxWidth="110" VerticalAlignment="Center" Visibility="Collapsed" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                    <Button Padding="5,3" Background="Transparent" BorderThickness="0" Click="OnSaveScheduleClick" ToolTipService.ToolTip="Save Schedule (Ctrl+S)">
+                        <SymbolIcon Symbol="Save" />
+                    </Button>
+                    <Button Padding="5,3" Background="Transparent" BorderThickness="0" Click="OnOpenScheduleClick" ToolTipService.ToolTip="Open Schedule… (Ctrl+O)">
+                        <SymbolIcon Symbol="OpenFile" />
+                    </Button>
+                    <Button Padding="5,3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="Schedule File Actions">
+                        <SymbolIcon Symbol="More" />
+                        <Button.Flyout>
+                            <MenuFlyout>
+                                <MenuFlyoutItem Text="Save Schedule" Click="OnSaveScheduleClick" />
+                                <MenuFlyoutItem Text="Save Schedule As…" Click="OnSaveScheduleAsClick" />
+                                <MenuFlyoutItem Text="Export Bundle with Media (.pztpkg)…" Click="OnExportScheduleBundleClick" />
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem Text="Open Schedule (Replace)…" Click="OnOpenScheduleClick" />
+                                <MenuFlyoutItem Text="Import Schedule (Append)…" Click="OnImportScheduleClick" />
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem Text="Clear Schedule" Click="OnClearScheduleClick" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+                </StackPanel>
+            </Grid>
             <ListView
                 x:Name="PlaylistView"
                 Grid.Row="1"

@@ -9,6 +9,7 @@ set(PREZENT_CORE_SOURCES
     src/importers/formats/ecosystem_importers.cpp
     src/bundle/mini_zip.cpp
     src/bundle/pztpkg.cpp
+    src/bundle/backup_and_schedule.cpp
     src/ecosystem/pco_sync.cpp
     src/ecosystem/byok_bible.cpp
     src/ecosystem/ccli_reporter.cpp

@@ -15,6 +15,13 @@ public sealed partial class ClassicScheduleShell : UserControl
     private readonly SolidColorBrush _dropHighlightBrush = new(ColorHelper.FromArgb(255, 34, 211, 238));
     public bool AdvanceScheduleAfterGoLive { get; set; }
 
+    public Action? SaveScheduleRequested { get; set; }
+    public Action? SaveScheduleAsRequested { get; set; }
+    public Action? ExportScheduleBundleRequested { get; set; }
+    public Action? OpenScheduleRequested { get; set; }
+    public Action? ImportScheduleRequested { get; set; }
+    public Action? ClearScheduleRequested { get; set; }
+
     public ClassicScheduleShell(EngineViewModel vm)
     {
         _vm = vm;   // before InitializeComponent: handlers wired in XAML can fire while it runs
@@ -111,7 +118,25 @@ public sealed partial class ClassicScheduleShell : UserControl
             LiveMonitorText.Text = "[LOGO ACTIVE — Showing Logo on Audience Output]";
         else
             LiveMonitorText.Text = string.IsNullOrEmpty(_vm.LiveSlideText) ? "(No slide text is live)" : _vm.LiveSlideText;
+
+        if (!string.IsNullOrEmpty(_vm.CurrentScheduleFilePath))
+        {
+            ScheduleFileBadge.Text = $"· {Path.GetFileNameWithoutExtension(_vm.CurrentScheduleFilePath)}";
+            ScheduleFileBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ScheduleFileBadge.Text = "";
+            ScheduleFileBadge.Visibility = Visibility.Collapsed;
+        }
     }
+
+    private void OnSaveScheduleClick(object sender, RoutedEventArgs e) => SaveScheduleRequested?.Invoke();
+    private void OnSaveScheduleAsClick(object sender, RoutedEventArgs e) => SaveScheduleAsRequested?.Invoke();
+    private void OnExportScheduleBundleClick(object sender, RoutedEventArgs e) => ExportScheduleBundleRequested?.Invoke();
+    private void OnOpenScheduleClick(object sender, RoutedEventArgs e) => OpenScheduleRequested?.Invoke();
+    private void OnImportScheduleClick(object sender, RoutedEventArgs e) => ImportScheduleRequested?.Invoke();
+    private void OnClearScheduleClick(object sender, RoutedEventArgs e) => ClearScheduleRequested?.Invoke();
 
     private void OnScheduleSelectionChanged(object sender, SelectionChangedEventArgs e)
     {

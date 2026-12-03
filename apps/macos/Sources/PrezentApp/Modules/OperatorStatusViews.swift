@@ -32,6 +32,23 @@ public struct OperatorStatusBanners: View {
                     background: BrandTokens.Semantic.warningOrange.swiftUIColor
                 )
             }
+            if store.stageServerRunning && store.firewallDiagnosis.isBlocking {
+                bannerRow(
+                    icon: "exclamationmark.shield.fill",
+                    text: store.firewallDiagnosis.summary,
+                    background: BrandTokens.Semantic.warningOrange.swiftUIColor,
+                    actionTitle: store.firewallDiagnosis.canAutoFix
+                        ? (store.isFixingFirewall ? "Updating Firewall…" : "Allow in Firewall…")
+                        : "Firewall Settings…",
+                    action: {
+                        if store.firewallDiagnosis.canAutoFix {
+                            store.fixFirewallForPhoneRemote()
+                        } else {
+                            store.openSystemFirewallSettings()
+                        }
+                    }
+                )
+            }
             if !store.operatorNotice.isEmpty {
                 bannerRow(
                     icon: "exclamationmark.bubble.fill",
@@ -232,6 +249,15 @@ public struct RemoteAccessLinksView: View {
                         .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
+                    if compact {
+                        BoothIconButton(
+                            systemImage: "qrcode",
+                            label: "QR",
+                            tooltip: "Show scannable Phone Remote QR code"
+                        ) {
+                            store.showPhoneRemotePopover = true
+                        }
+                    }
                     BoothIconButton(
                         systemImage: "arrow.triangle.2.circlepath",
                         label: "Generate new code",

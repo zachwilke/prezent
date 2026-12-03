@@ -98,6 +98,63 @@ bool percent_decode_path_segment(std::string_view seg, std::string& out) {
     return !out.empty();
 }
 
+// Decodes a URL query parameter value (+ -> space, %XX -> byte). Empty values are permitted.
+bool percent_decode_query_value(std::string_view raw, std::string& out, size_t max_bytes = 512) {
+    out.clear();
+    out.reserve(std::min(raw.size(), max_bytes));
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (out.size() >= max_bytes) break;
+        if (raw[i] == '+') {
+            out.push_back(' ');
+        } else if (raw[i] == '%') {
+            if (i + 2 >= raw.size()) return false;
+            const int hi = hex_nibble(raw[i + 1]);
+            const int lo = hex_nibble(raw[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            const unsigned char ch = static_cast<unsigned char>((hi << 4) | lo);
+            if (ch == 0) return false;
+            out.push_back(static_cast<char>(ch));
+            i += 2;
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return true;
+}
+
+std::optional<std::string_view> extract_query_param(std::string_view query, std::string_view key) {
+    for (std::string_view rest = query; !rest.empty();) {
+        const size_t amp = rest.find('&');
+        const std::string_view pair = rest.substr(0, amp);
+        const size_t eq = pair.find('=');
+        if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+            return pair.substr(eq + 1);
+        }
+        rest = (amp == std::string_view::npos) ? std::string_view{} : rest.substr(amp + 1);
+    }
+    return std::nullopt;
+}
+
+bool parse_nonneg_int32(std::string_view s, int32_t& out) {
+    if (s.empty() || s.size() > 9) return false;
+    int64_t val = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + (c - '0');
+    }
+    if (val > 1000000) return false;
+    out = static_cast<int32_t>(val);
+    return true;
+}
+
+const char* timer_state_name(PrezentTimerState st) {
+    switch (st) {
+        case PREZENT_TIMER_RUNNING: return "running";
+        case PREZENT_TIMER_PAUSED: return "paused";
+        default: return "stopped";
+    }
+}
+
 // A browser page on another site sends its own Origin ("scheme://host[:port]"); requests made by
 // the pages this server serves carry an Origin that names the server itself, i.e. the Host header.
 bool origin_matches_host(std::string_view origin, std::string_view host) {
@@ -200,7 +257,178 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
         json += "\"live_item_id\":\"" + StageServer::json_escape(snap.live_item_id) + "\",";
         json += "\"live_slide_index\":" + std::to_string(snap.live_slide_index) + ",";
         json += "\"live_slide_text\":\"" + StageServer::json_escape(snap.live_slide_text) + "\",";
+        json += "\"is_blackout\":" + std::string(snap.is_blackout ? "true" : "false") + ",";
+        json += "\"is_logo_active\":" + std::string(snap.is_logo_active ? "true" : "false") + ",";
+        json += "\"stage_only\":" + std::string(stage_only_mode() ? "true" : "false") + ",";
         json += "\"active_layers_mask\":" + std::to_string(snap.active_layers_mask) + "}";
+        return HttpResponse{200, "application/json; charset=utf-8", json};
+    }
+
+    // Unified low-latency phone remote state snapshot (all show controls in one request).
+    if (path == "/v1/state") {
+        if (post) return method_not_allowed(kReadOnly);
+        const PrezentRenderSnapshot snap = render_snapshot();
+        const PrezentStageSnapshot stage = stage_snapshot();
+        const int32_t sched_n = schedule_item_count();
+        std::string requested_item_id;
+        if (auto raw_id = extract_query_param(request.query, "item_id")) {
+            (void)percent_decode_query_value(*raw_id, requested_item_id, 128);
+        }
+
+        std::string active_item_id = !requested_item_id.empty()
+            ? requested_item_id
+            : (snap.live_item_id[0] != '\0' ? std::string(snap.live_item_id) : std::string{});
+        std::string live_item_title;
+
+        std::string sched_json = "[";
+        for (int32_t i = 0; i < sched_n; ++i) {
+            auto entry = schedule_item_at(i);
+            if (!entry.has_value()) continue;
+            if (sched_json.size() > 1) sched_json += ",";
+            if (active_item_id.empty()) active_item_id = entry->item_id;
+            if (entry->item_id == snap.live_item_id) live_item_title = entry->display_title;
+            const int32_t sc = item_slide_count(entry->item_id);
+            sched_json += "{\"index\":" + std::to_string(i)
+                + ",\"item_id\":\"" + StageServer::json_escape(entry->item_id)
+                + "\",\"title\":\"" + StageServer::json_escape(entry->display_title)
+                + "\",\"kind\":\"" + StageServer::json_escape(entry->entry_kind)
+                + "\",\"slide_count\":" + std::to_string(sc) + "}";
+        }
+        sched_json += "]";
+
+        std::string slides_json = "[";
+        const int32_t deck_count = active_item_id.empty() ? 0 : item_slide_count(active_item_id);
+        for (int32_t i = 0; i < deck_count; ++i) {
+            auto sl = item_slide_at(active_item_id, i);
+            if (!sl.has_value()) continue;
+            if (slides_json.size() > 1) slides_json += ",";
+            slides_json += "{\"index\":" + std::to_string(i)
+                + ",\"group_label\":\"" + StageServer::json_escape(sl->group_label)
+                + "\",\"group_color\":\"" + StageServer::json_escape(sl->group_color)
+                + "\",\"text\":\"" + StageServer::json_escape(sl->plain_text) + "\"}";
+        }
+        slides_json += "]";
+
+        const int32_t live_slide_count = snap.live_item_id[0] != '\0' ? item_slide_count(snap.live_item_id) : 0;
+
+        const auto looks = list_looks();
+        std::string looks_json = "[";
+        for (size_t i = 0; i < looks.size(); ++i) {
+            if (i > 0) looks_json += ",";
+            looks_json += "{\"id\":\"" + StageServer::json_escape(looks[i].id)
+                + "\",\"name\":\"" + StageServer::json_escape(looks[i].name)
+                + "\",\"is_active\":" + (looks[i].is_active ? "true" : "false") + "}";
+        }
+        looks_json += "]";
+
+        const auto macros = list_macros();
+        std::string macros_json = "[";
+        for (size_t i = 0; i < macros.size(); ++i) {
+            if (i > 0) macros_json += ",";
+            macros_json += "{\"id\":\"" + StageServer::json_escape(macros[i].id)
+                + "\",\"name\":\"" + StageServer::json_escape(macros[i].name)
+                + "\",\"color\":\"" + StageServer::json_escape(macros[i].color)
+                + "\",\"actions\":" + std::to_string(macros[i].actions.size()) + "}";
+        }
+        macros_json += "]";
+
+        const auto timers = list_timers();
+        std::string timers_json = "[";
+        for (size_t i = 0; i < timers.size(); ++i) {
+            if (i > 0) timers_json += ",";
+            timers_json += "{\"id\":\"" + StageServer::json_escape(timers[i].id)
+                + "\",\"name\":\"" + StageServer::json_escape(timers[i].name)
+                + "\",\"time\":\"" + StageServer::json_escape(timers[i].formatted_time)
+                + "\",\"state\":\"" + std::string(timer_state_name(timers[i].state))
+                + "\",\"overrun\":" + (timers[i].is_overrun ? "true" : "false") + "}";
+        }
+        timers_json += "]";
+
+        const auto props = list_props();
+        std::string props_json = "[";
+        for (size_t i = 0; i < props.size(); ++i) {
+            if (i > 0) props_json += ",";
+            props_json += "{\"id\":\"" + StageServer::json_escape(props[i].id)
+                + "\",\"name\":\"" + StageServer::json_escape(props[i].name)
+                + "\",\"active\":" + (props[i].is_active ? "true" : "false") + "}";
+        }
+        props_json += "]";
+
+        std::string json = "{";
+        json += "\"version\":\"" + std::string(kCoreVersion) + "\",";
+        json += "\"revision\":" + std::to_string(state_revision()) + ",";
+        json += "\"workspace_mode\":\"" + std::string(workspace_mode() == PREZENT_WORKSPACE_CLASSIC ? "classic" : "studio") + "\",";
+        json += "\"live\":{";
+        json += "\"item_id\":\"" + StageServer::json_escape(snap.live_item_id) + "\",";
+        json += "\"item_title\":\"" + StageServer::json_escape(live_item_title) + "\",";
+        json += "\"slide_index\":" + std::to_string(snap.live_slide_index) + ",";
+        json += "\"slide_count\":" + std::to_string(live_slide_count) + ",";
+        json += "\"group_label\":\"" + StageServer::json_escape(snap.live_group_label) + "\",";
+        json += "\"text\":\"" + StageServer::json_escape(snap.live_slide_text) + "\",";
+        json += "\"reference\":\"" + StageServer::json_escape(snap.live_reference) + "\",";
+        json += "\"next_group\":\"" + StageServer::json_escape(stage.next_group_label) + "\",";
+        json += "\"next_text\":\"" + StageServer::json_escape(stage.next_slide_text) + "\",";
+        json += "\"notes\":\"" + StageServer::json_escape(stage.slide_notes) + "\",";
+        json += "\"active_look_id\":\"" + StageServer::json_escape(snap.active_look_id) + "\",";
+        json += "\"active_message\":\"" + StageServer::json_escape(snap.active_message_text) + "\",";
+        json += "\"is_blackout\":" + std::string(snap.is_blackout ? "true" : "false") + ",";
+        json += "\"is_logo\":" + std::string(snap.is_logo_active ? "true" : "false") + ",";
+        json += "\"stage_only\":" + std::string(stage_only_mode() ? "true" : "false") + ",";
+        json += "\"active_layers_mask\":" + std::to_string(snap.active_layers_mask) + "},";
+        json += "\"stage_message\":\"" + StageServer::json_escape(stage.stage_message) + "\",";
+        json += "\"clock\":\"" + StageServer::json_escape(stage.system_clock) + "\",";
+        json += "\"primary_timer\":\"" + StageServer::json_escape(stage.primary_timer_text) + "\",";
+        json += "\"timer_overrun\":" + std::string(stage.timer_is_overrun ? "true" : "false") + ",";
+        json += "\"deck_item_id\":\"" + StageServer::json_escape(active_item_id) + "\",";
+        json += "\"schedule\":" + sched_json + ",";
+        json += "\"deck_slides\":" + slides_json + ",";
+        json += "\"looks\":" + looks_json + ",";
+        json += "\"macros\":" + macros_json + ",";
+        json += "\"timers\":" + timers_json + ",";
+        json += "\"props\":" + props_json + "}";
+        return HttpResponse{200, "application/json; charset=utf-8", json};
+    }
+
+    if (path == "/v1/schedule") {
+        if (post) return method_not_allowed(kReadOnly);
+        const int32_t sched_n = schedule_item_count();
+        std::string json = "{\"items\":[";
+        bool first = true;
+        for (int32_t i = 0; i < sched_n; ++i) {
+            auto entry = schedule_item_at(i);
+            if (!entry.has_value()) continue;
+            if (!first) json += ",";
+            first = false;
+            json += "{\"index\":" + std::to_string(i)
+                + ",\"item_id\":\"" + StageServer::json_escape(entry->item_id)
+                + "\",\"title\":\"" + StageServer::json_escape(entry->display_title)
+                + "\",\"kind\":\"" + StageServer::json_escape(entry->entry_kind)
+                + "\",\"slide_count\":" + std::to_string(item_slide_count(entry->item_id)) + "}";
+        }
+        json += "]}";
+        return HttpResponse{200, "application/json; charset=utf-8", json};
+    }
+
+    if (path.rfind("/v1/item/", 0) == 0 && path.ends_with("/slides") && path.size() > 16) {
+        if (post) return method_not_allowed(kReadOnly);
+        std::string item_id;
+        if (!percent_decode_path_segment(path.substr(9, path.size() - 9 - 7), item_id)) {
+            return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"invalid item id\"}"};
+        }
+        const int32_t n = item_slide_count(item_id);
+        std::string json = "{\"item_id\":\"" + StageServer::json_escape(item_id) + "\",\"slides\":[";
+        bool first = true;
+        for (int32_t i = 0; i < n; ++i) {
+            auto sl = item_slide_at(item_id, i);
+            if (!sl.has_value()) continue;
+            if (!first) json += ",";
+            first = false;
+            json += "{\"index\":" + std::to_string(i)
+                + ",\"group_label\":\"" + StageServer::json_escape(sl->group_label)
+                + "\",\"group_color\":\"" + StageServer::json_escape(sl->group_color)
+                + "\",\"text\":\"" + StageServer::json_escape(sl->plain_text) + "\"}";
+        }
+        json += "]}";
         return HttpResponse{200, "application/json; charset=utf-8", json};
     }
 
@@ -273,6 +501,81 @@ network::HttpResponse ShowEngine::dispatch_http_request(const network::HttpReque
     if (path == "/v1/clear/media") return action([&] { clear_layers(PREZENT_LAYER_MEDIA); });
     if (path == "/v1/clear/props") return action([&] { clear_layers(PREZENT_LAYER_PROPS); });
     if (path == "/v1/clear/messages") return action([&] { clear_layers(PREZENT_LAYER_MESSAGES); });
+    if (path == "/v1/blackout/on") return action([&] { set_blackout(true); });
+    if (path == "/v1/blackout/off") return action([&] { set_blackout(false); });
+    if (path == "/v1/blackout/toggle") return action([&] { set_blackout(!render_snapshot().is_blackout); });
+    if (path == "/v1/logo/on") return action([&] { set_logo(true); });
+    if (path == "/v1/logo/off") return action([&] { set_logo(false); });
+    if (path == "/v1/logo/toggle") return action([&] { set_logo(!render_snapshot().is_logo_active); });
+    if (path == "/v1/stage_only/toggle") return action([&] { set_stage_only_mode(!stage_only_mode()); });
+
+    if (path == "/v1/message/clear") return action([&] { clear_message(); });
+    if (path == "/v1/message/fire") {
+        if (!post) return method_not_allowed("POST");
+        auto raw_text = extract_query_param(request.query, "text");
+        std::string text;
+        if (!raw_text.has_value() || !percent_decode_query_value(*raw_text, text, 512) || text.empty()) {
+            return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"message text required\"}"};
+        }
+        int32_t seconds = 30;
+        if (auto raw_sec = extract_query_param(request.query, "seconds")) {
+            int32_t parsed = 30;
+            if (parse_nonneg_int32(*raw_sec, parsed)) seconds = std::min<int32_t>(parsed, 3600);
+        }
+        fire_message(text, seconds);
+        return HttpResponse{200, "application/json; charset=utf-8", "{\"ok\":true}"};
+    }
+
+    if (path == "/v1/stage_message") {
+        if (!post) return method_not_allowed("POST");
+        std::string text;
+        if (auto raw_text = extract_query_param(request.query, "text")) {
+            if (!percent_decode_query_value(*raw_text, text, 512)) {
+                return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"invalid stage message\"}"};
+            }
+        }
+        set_stage_message(text);
+        return HttpResponse{200, "application/json; charset=utf-8", "{\"ok\":true}"};
+    }
+
+    // Direct slide control: POST /v1/item/{item_id}/slide/{index}/live (or /preview)
+    if (path.rfind("/v1/item/", 0) == 0) {
+        const bool is_live = path.ends_with("/live");
+        const bool is_prev = !is_live && path.ends_with("/preview");
+        if (is_live || is_prev) {
+            if (!post) return method_not_allowed("POST");
+            const size_t suffix_len = is_live ? 5 : 8;
+            const std::string_view middle = path.substr(9, path.size() - 9 - suffix_len);
+            const size_t marker = middle.rfind("/slide/");
+            if (marker == std::string_view::npos || marker == 0) {
+                return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"invalid slide route\"}"};
+            }
+            std::string item_id;
+            int32_t slide_idx = -1;
+            if (!percent_decode_path_segment(middle.substr(0, marker), item_id) ||
+                !parse_nonneg_int32(middle.substr(marker + 7), slide_idx)) {
+                return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"invalid item or slide index\"}"};
+            }
+            const PrezentStatus rc = is_live ? fire_slide_live(item_id, slide_idx) : select_preview(item_id, slide_idx);
+            return HttpResponse{rc == PREZENT_OK ? 200 : 404, "application/json; charset=utf-8",
+                                rc == PREZENT_OK ? "{\"ok\":true}" : "{\"error\":\"slide not found\"}"};
+        }
+    }
+
+    if (path.rfind("/v1/prop/", 0) == 0 && path.size() > 16 && path.ends_with("/toggle")) {
+        if (!post) return method_not_allowed("POST");
+        std::string prop_id;
+        if (!percent_decode_path_segment(path.substr(9, path.size() - 9 - 7), prop_id)) {
+            return HttpResponse{400, "application/json; charset=utf-8", "{\"error\":\"invalid prop id\"}"};
+        }
+        const auto props = list_props();
+        const auto it = std::find_if(props.begin(), props.end(), [&](const auto& p) { return p.id == prop_id; });
+        if (it == props.end()) {
+            return HttpResponse{404, "application/json; charset=utf-8", "{\"error\":\"prop not found\"}"};
+        }
+        const bool ok = set_prop_active(prop_id, !it->is_active) == PREZENT_OK;
+        return HttpResponse{ok ? 200 : 404, "application/json; charset=utf-8", ok ? "{\"ok\":true}" : "{\"error\":\"prop update failed\"}"};
+    }
 
     if (path.rfind("/v1/macro/", 0) == 0 && path.size() > 18 && path.ends_with("/trigger")) {
         if (!post) return method_not_allowed("POST");

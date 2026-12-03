@@ -60,23 +60,50 @@ struct PrezentMacApp: App {
 
                 Divider()
 
-                Button("Export Service Bundle (.pztpkg)…") {
-                    let panel = NSSavePanel()
-                    panel.nameFieldStringValue = "SundayService.pztpkg"
-                    if panel.runModal() == .OK, let url = panel.url {
-                        store.exportServiceBundle(to: url.path, includeMedia: true)
-                    }
+                Button("Open Schedule…") {
+                    store.promptOpenSchedule()
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(!store.isLibraryOpen)
+
+                Button("Save Schedule") {
+                    store.saveCurrentScheduleOrPrompt()
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(!store.isLibraryOpen)
+
+                Button("Save Schedule As…") {
+                    store.promptSaveScheduleAs()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .option])
+                .disabled(!store.isLibraryOpen)
+
+                Button("Import Schedule (Append)…") {
+                    store.promptImportSchedule()
                 }
                 .disabled(!store.isLibraryOpen)
 
-                Button("Import Service Bundle (.pztpkg)…") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseFiles = true
-                    if panel.runModal() == .OK, let url = panel.url {
-                        store.importServiceBundle(from: url.path)
-                    }
+                Button("Export Schedule Bundle (.pztpkg)…") {
+                    store.promptExportScheduleBundle()
                 }
                 .disabled(!store.isLibraryOpen)
+
+                Button("Clear Active Schedule") {
+                    store.clearSchedule()
+                }
+                .disabled(!store.isLibraryOpen || store.scheduleItems.isEmpty)
+
+                Divider()
+
+                Button("Back Up Full Configuration…") {
+                    store.promptCreateBackup()
+                }
+                .disabled(!store.isLibraryOpen || store.isBackupInProgress)
+
+                Button("Restore Configuration Backup…") {
+                    store.promptRestoreBackup()
+                }
+                .disabled(!store.isLibraryOpen || store.isBackupInProgress)
 
                 if store.showHouseOfWorshipIntegrations {
                     Divider()
@@ -173,6 +200,11 @@ struct PrezentMacApp: App {
                     store.toggleStageOutput()
                 }
                 .keyboardShortcut("2", modifiers: .command)
+                .disabled(!store.isLibraryOpen)
+
+                Button("Phone Remote (Wi-Fi QR Code)…") {
+                    store.showPhoneRemotePopover = true
+                }
                 .disabled(!store.isLibraryOpen)
 
                 Divider()
@@ -423,6 +455,8 @@ struct PrezentMainWindowContent: View {
                     ) {
                         store.showCaptureSettings = true
                     }
+
+                    PhoneRemoteToolbarButton(store: store)
 
                     Menu {
                         Button("Configure Screens… (⌥⌘1)") { store.showConfigureScreens = true }

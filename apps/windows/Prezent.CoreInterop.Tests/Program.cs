@@ -9,7 +9,7 @@ static void AssertTrue(bool condition, string message)
     }
 }
 
-AssertTrue(PrezentNative.AbiVersion() == EngineViewModel.ExpectedAbiVersion && EngineViewModel.ExpectedAbiVersion == 11, "ABI version must equal 11");
+AssertTrue(PrezentNative.AbiVersion() == EngineViewModel.ExpectedAbiVersion && EngineViewModel.ExpectedAbiVersion == 12, "ABI version must equal 12");
 AssertTrue(PrezentNative.VersionString().StartsWith("1.3.0"), "Version string must start with 1.3.0");
 
 var plain = PrezentNative.ConvertRtfToPlainText(@"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Be Thou my Vision\par O Lord of my heart\par}");
@@ -793,4 +793,236 @@ finally
     Console.WriteLine("[C# screens] Interactive screen positioning math, warp round-trip & display arrangement tests passed");
 }
 
-Console.WriteLine("All Prezent v1.4 (ABI v11 + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");
+// ABI v12: Fast Full-Configuration Backups (.pztbackup) & Portable Schedule Files (.pztsched / .pztpkg)
+{
+    var bkDir = Path.Combine(Path.GetTempPath(), $"prezent_cs_v12_{Guid.NewGuid():N}");
+    Directory.CreateDirectory(bkDir);
+    try
+    {
+        var dbPath = Path.Combine(bkDir, "live.sqlite3");
+        var backupPath = Path.Combine(bkDir, "FullConfig.pztbackup");
+        var schedPath = Path.Combine(bkDir, "EasterMorning.pztsched");
+        var pkgPath = Path.Combine(bkDir, "EasterMorning.pztpkg");
+        var bogusBackupPath = Path.Combine(bkDir, "corrupt.pztbackup");
+
+        using var liveVm = new EngineViewModel(dbPath, enableGpuRenderer: false);
+        var customSongId = liveVm.CreateSong("Crown Him With Many Crowns", "Matthew Bridges", "Crown Him with many crowns\nThe Lamb upon His throne\n\nAwake my soul and sing\nOf Him who died for thee");
+        AssertTrue(!string.IsNullOrEmpty(customSongId), "Creating song for backup test must succeed");
+        liveVm.AddItemToSchedule(customSongId!, -1);
+        int savedScheduleCount = liveVm.ScheduleItems.Count;
+
+        var customWarp = ScreenWarpModel.Identity with { TlX = 0.08, BlendLeft = 0.14, LedCropW = 0.65 };
+        AssertTrue(liveVm.ApplyScreenWarp(customWarp, "screen_main"), "Applying warp before backup must succeed");
+
+        var prefsPayload = """{"Mode":"low_light","DimLevel":0.52,"WarmFilter":true,"CcliLicense":"7654321"}""";
+        var bk = liveVm.CreateBackup(backupPath, prefsPayload, includeMedia: false);
+        AssertTrue(bk.Ok && bk.ItemsCount >= 4 && bk.ScreensCount >= 1 && bk.TotalBytes > 0,
+            $"CreateBackup must succeed, got: {bk.Message}");
+        AssertTrue(File.Exists(backupPath), "Backup file must be created on disk");
+
+        // Inspect without mutating live state
+        var inspected = liveVm.InspectBackup(backupPath);
+        AssertTrue(inspected.Ok && inspected.ItemsCount == bk.ItemsCount && inspected.ScreensCount == bk.ScreensCount && !string.IsNullOrEmpty(inspected.CreatedAt),
+            $"InspectBackup must report matching counts & timestamp, got: {inspected.Message}");
+
+        // Save schedule (.pztsched) and export bundle (.pztpkg)
+        var savedSched = liveVm.SaveScheduleFile(schedPath, "Easter Morning", includeMedia: false);
+        AssertTrue(savedSched.Ok && savedSched.ItemsCount == savedScheduleCount && savedSched.ScheduleName == "Easter Morning",
+            $"SaveScheduleFile (.pztsched) must succeed, got: {savedSched.Message}");
+        AssertTrue(liveVm.CurrentScheduleFilePath == schedPath && liveVm.CurrentScheduleDisplayName == "Easter Morning",
+            "SaveScheduleFile must update active schedule path & display name");
+
+        var savedPkg = liveVm.SaveScheduleFile(pkgPath, "Easter Morning", includeMedia: false);
+        AssertTrue(savedPkg.Ok && savedPkg.ItemsCount == savedScheduleCount,
+            $"SaveScheduleFile (.pztpkg) must succeed, got: {savedPkg.Message}");
+
+        // Corrupt backup must fail cleanly and leave live DB completely untouched
+        File.WriteAllText(bogusBackupPath, "not a valid zip archive");
+        var badRestore = liveVm.RestoreBackup(bogusBackupPath);
+        AssertTrue(!badRestore.Summary.Ok, "Restoring a corrupt .pztbackup must fail");
+        AssertTrue(liveVm.ScheduleItems.Count == savedScheduleCount, "Failed restore must leave live schedule intact");
+
+        // Mutate live state heavily: clear schedule, reset warp
+        AssertTrue(liveVm.ClearSchedule() && liveVm.ScheduleItems.Count == 0, "ClearSchedule must empty active schedule");
+        AssertTrue(liveVm.ResetScreenWarp("screen_main") && liveVm.GetScreenWarpModel("screen_main").IsIdentity,
+            "Resetting warp before restore test must succeed");
+
+        // Open (replace) .pztsched -> restores all items + deduplicates against library
+        var opened = liveVm.LoadScheduleFile(schedPath, replaceExisting: true);
+        AssertTrue(opened.Ok && opened.ReplacedExisting && liveVm.ScheduleItems.Count == savedScheduleCount,
+            $"LoadScheduleFile (replace) must restore {savedScheduleCount} items, got {liveVm.ScheduleItems.Count}: {opened.Message}");
+
+        // Import (append) .pztsched -> doubles schedule count
+        var appended = liveVm.LoadScheduleFile(schedPath, replaceExisting: false);
+        AssertTrue(appended.Ok && !appended.ReplacedExisting && liveVm.ScheduleItems.Count == savedScheduleCount * 2,
+            $"LoadScheduleFile (append) must append items, got {liveVm.ScheduleItems.Count}");
+
+        // Dropped .pztsched file appends cleanly
+        var dropCat = liveVm.HandleDroppedFile(schedPath);
+        AssertTrue(dropCat == "schedule" && liveVm.ScheduleItems.Count == savedScheduleCount * 3,
+            "HandleDroppedFile(.pztsched) must import-append into active schedule");
+
+        // Live atomic restore of full configuration backup -> restores exact schedule, custom warp, and UI prefs JSON!
+        var restored = liveVm.RestoreBackup(backupPath);
+        AssertTrue(restored.Summary.Ok && restored.UiPreferencesJson.Contains("7654321"),
+            $"RestoreBackup must succeed and return embedded UI preferences JSON, got: {restored.Summary.Message}");
+        AssertTrue(liveVm.ScheduleItems.Count == savedScheduleCount,
+            $"RestoreBackup must restore original schedule count ({savedScheduleCount}), got {liveVm.ScheduleItems.Count}");
+        var restoredWarp = liveVm.GetScreenWarpModel("screen_main");
+        AssertTrue(Math.Abs(restoredWarp.TlX - 0.08) < 0.001 && Math.Abs(restoredWarp.BlendLeft - 0.14) < 0.001 && Math.Abs(restoredWarp.LedCropW - 0.65) < 0.001,
+            "RestoreBackup must atomically restore persisted screen geometry/warp live");
+
+        // Open .pztsched into a brand-new empty DB -> must auto-import all missing songs & slides cleanly
+        using var freshVm = new EngineViewModel(Path.Combine(bkDir, "fresh.sqlite3"), enableGpuRenderer: false);
+        var freshOpen = freshVm.LoadScheduleFile(schedPath, replaceExisting: true);
+        AssertTrue(freshOpen.Ok && freshVm.ScheduleItems.Count == savedScheduleCount && freshVm.ScheduleItems.Any(s => s.Title == "Crown Him With Many Crowns"),
+            $"Opening .pztsched on a fresh DB must recreate missing songs & slides, got: {freshOpen.Message}");
+        var freshPkg = freshVm.LoadScheduleFile(pkgPath, replaceExisting: true);
+        AssertTrue(freshPkg.Ok && freshVm.ScheduleItems.Count == savedScheduleCount,
+            $"Opening .pztpkg via LoadScheduleFile must succeed, got: {freshPkg.Message}");
+
+        Console.WriteLine("[C# v12] Full configuration backup (.pztbackup) & portable schedule (.pztsched/.pztpkg) tests passed");
+    }
+    finally
+    {
+        try { Directory.Delete(bkDir, recursive: true); } catch { }
+    }
+}
+
+// Wi-Fi Phone Remote: ISO/IEC 18004 QR Code Encoder + Expanded Phone Control HTTP Routes
+{
+    var sampleUrl = "http://192.168.1.42:50050/remote?token=0123456789abcdef0123456789abcdef";
+    var qr = QrCodeEncoder.Encode(sampleUrl);
+    AssertTrue(qr.Version == 5 && qr.Size == 37, $"Expected QR Version 5 (37x37) for 72-byte remote URL, got V{qr.Version} ({qr.Size})");
+    // Top-left 7x7 finder border & 3x3 dark center
+    AssertTrue(qr[0, 0] && qr[6, 0] && qr[0, 6] && qr[6, 6] && qr[3, 3] && !qr[1, 1] && !qr[7, 0],
+        "Top-left QR finder pattern must match ISO/IEC 18004");
+    // Fixed dark module at (8, size - 8)
+    AssertTrue(qr[8, qr.Size - 8], "QR fixed dark module at (8, size-8) must be set");
+    // Horizontal run-length decomposition must reconstruct the exact matrix
+    var runs = qr.GetHorizontalRuns();
+    AssertTrue(runs.Count > 50, "QR horizontal runs should be non-empty");
+    var rebuilt = new bool[qr.Size, qr.Size];
+    foreach (var (rx, ry, len) in runs)
+    {
+        for (int dx = 0; dx < len; dx++) rebuilt[rx + dx, ry] = true;
+    }
+    for (int y = 0; y < qr.Size; y++)
+        for (int x = 0; x < qr.Size; x++)
+            AssertTrue(rebuilt[x, y] == qr[x, y], $"Run reconstruction mismatch at ({x},{y})");
+
+    // Version 7+ (version information blocks) encoding test
+    var longUrl = "http://church-booth-workstation.local:50050/remote?token=0123456789abcdef0123456789abcdef&extra=0123456789abcdef0123456789abcdef0123456789abcdef";
+    var qrLong = QrCodeEncoder.Encode(longUrl);
+    AssertTrue(qrLong.Version >= 7 && qrLong.Size == 17 + 4 * qrLong.Version,
+        $"Long URL should encode cleanly into Version 7+, got V{qrLong.Version}");
+
+    // Expanded Phone Remote HTTP routes via DispatchHttpRequest
+    var (stCode, stBody) = vm.DispatchHttpRequest("GET", "/v1/state");
+    AssertTrue(stCode == 200 && stBody.Contains("\"schedule\"") && stBody.Contains("\"deck_slides\""),
+        $"GET /v1/state must return unified remote state: {stCode}");
+    var (fireCode, _) = vm.DispatchHttpRequest("POST", "/v1/item/item_amazing_grace/slide/1/live");
+    vm.WatchCoreState();
+    AssertTrue(fireCode == 200 && vm.LiveItemId == "item_amazing_grace" && vm.LiveSlideIndex == 1,
+        "POST /v1/item/{id}/slide/{idx}/live must fire slide live");
+    var (boCode, _) = vm.DispatchHttpRequest("POST", "/v1/blackout/toggle");
+    vm.WatchCoreState();
+    AssertTrue(boCode == 200 && vm.IsBlackout, "POST /v1/blackout/toggle must enable blackout");
+    vm.DispatchHttpRequest("POST", "/v1/blackout/off");
+    vm.WatchCoreState();
+    AssertTrue(!vm.IsBlackout, "POST /v1/blackout/off must clear blackout");
+
+    Console.WriteLine($"[C# remote] QR Code encoder (V{qr.Version} {qr.Size}x{qr.Size}, {runs.Count} vector runs) & Phone Remote HTTP API tests passed");
+}
+
+// Windows Defender Firewall detection & official netsh allow-rule builder tests
+{
+    const string exe = @"C:\Program Files\Prezent\Prezent.App.exe";
+    const string profileOn = """
+        Private Profile Settings:
+        ----------------------------------------------------------------------
+        State                                 ON
+        Firewall Policy                       BlockInbound,AllowOutbound
+        """;
+    const string profileBlockAll = """
+        Private Profile Settings:
+        ----------------------------------------------------------------------
+        State                                 ON
+        Firewall Policy                       BlockInboundAlways,AllowOutbound
+        """;
+    const string profileOff = """
+        Private Profile Settings:
+        ----------------------------------------------------------------------
+        State                                 OFF
+        Firewall Policy                       BlockInbound,AllowOutbound
+        """;
+
+    // 1. Firewall OFF -> allowed
+    var dOff = WindowsFirewallParser.Evaluate(profileOff, "", exe, "192.168.1.42", 50050, lanProbeBlocked: false);
+    AssertTrue(dOff.Kind == FirewallStatusKind.AllowedFirewallOff && !dOff.IsBlocking && dOff.IsAllowed,
+        "Firewall OFF should be diagnosed as AllowedFirewallOff");
+
+    // 2. Firewall ON with BlockInboundAlways -> BlockedAllIncoming with policy reset + allow rule fix
+    var dBlockAll = WindowsFirewallParser.Evaluate(profileBlockAll, "", exe, "192.168.1.42", 50050, lanProbeBlocked: false);
+    AssertTrue(dBlockAll.Kind == FirewallStatusKind.BlockedAllIncoming && dBlockAll.IsBlocking && dBlockAll.CanAutoFix,
+        "BlockInboundAlways must be diagnosed as BlockedAllIncoming");
+    var blockAllCmds = WindowsFirewallParser.BuildElevatedFixCommands(dBlockAll);
+    AssertTrue(blockAllCmds.Any(c => c.Contains("firewallpolicy blockinbound,allowoutbound")) &&
+               blockAllCmds.Any(c => c.Contains("action=allow") && c.Contains("localport=50050")),
+        "Fix for BlockInboundAlways must restore blockinbound policy and add scoped TCP allow rule");
+
+    // 3. Explicit hidden Windows Block rule targeting Prezent.App.exe -> BlockedAppRule & deleted in fix
+    const string rulesWithBlock = """
+        Rule Name:                            Prezent.App.exe
+        ----------------------------------------------------------------------
+        Enabled:                              Yes
+        Direction:                            In
+        Profiles:                             Private,Public
+        Program:                              C:\Program Files\Prezent\Prezent.App.exe
+        Protocol:                             Any
+        LocalPort:                            Any
+        Action:                               Block
+        """;
+    var dBlockedApp = WindowsFirewallParser.Evaluate(profileOn, rulesWithBlock, exe, "192.168.1.42", 50050, lanProbeBlocked: false);
+    AssertTrue(dBlockedApp.Kind == FirewallStatusKind.BlockedAppRule && dBlockedApp.IsBlocking && dBlockedApp.BlockingRuleNames.Contains("Prezent.App.exe"),
+        "Explicit inbound Block rule for Prezent.App.exe must be detected");
+    var appFixCmds = WindowsFirewallParser.BuildElevatedFixCommands(dBlockedApp);
+    AssertTrue(appFixCmds.Any(c => c.Contains("delete rule name=\"Prezent.App.exe\"")) &&
+               appFixCmds.Any(c => c.Contains("add rule name=\"Prezent Phone Remote\"") && c.Contains("localport=50050")),
+        "Fix for explicit block rule must delete the block rule and add scoped allow rule");
+
+    // 4. Firewall ON + no matching allow rule -> BlockedNoAllowRule
+    var dMissing = WindowsFirewallParser.Evaluate(profileOn, "", exe, "192.168.1.42", 50050, lanProbeBlocked: false);
+    AssertTrue(dMissing.Kind == FirewallStatusKind.BlockedNoAllowRule && dMissing.IsBlocking && dMissing.CanAutoFix,
+        "Missing allow rule when Firewall is ON must be diagnosed as BlockedNoAllowRule");
+
+    // 5. Firewall ON + matching enabled Allow rule -> AllowedByRule
+    const string rulesWithAllow = """
+        Rule Name:                            Prezent Phone Remote
+        ----------------------------------------------------------------------
+        Enabled:                              Yes
+        Direction:                            In
+        Profiles:                             Private,Domain,Public
+        Program:                              C:\Program Files\Prezent\Prezent.App.exe
+        Protocol:                             TCP
+        LocalPort:                            50050
+        Action:                               Allow
+        """;
+    var dAllowed = WindowsFirewallParser.Evaluate(profileOn, rulesWithAllow, exe, "192.168.1.42", 50050, lanProbeBlocked: false);
+    AssertTrue(dAllowed.Kind == FirewallStatusKind.AllowedByRule && dAllowed.IsAllowed && !dAllowed.IsBlocking,
+        "Matching active inbound TCP allow rule must be diagnosed as AllowedByRule");
+
+    // 6. Disabled allow rule does NOT count as allowed
+    var rulesDisabledAllow = rulesWithAllow.Replace("Enabled:                              Yes", "Enabled:                              No");
+    var dDisabled = WindowsFirewallParser.Evaluate(profileOn, rulesDisabledAllow, exe, "192.168.1.42", 50050, lanProbeBlocked: false);
+    AssertTrue(dDisabled.Kind == FirewallStatusKind.BlockedNoAllowRule && dDisabled.IsBlocking,
+        "Disabled allow rule must still be treated as BlockedNoAllowRule");
+
+    // 7. Port range parsing
+    AssertTrue(WindowsFirewallParser.PortMatchesSpec("80,443,50000-50100", 50050) && !WindowsFirewallParser.PortMatchesSpec("80,443", 50050),
+        "PortMatchesSpec must support exact ports, lists, and ranges");
+
+    Console.WriteLine("[C# firewall] Windows Defender Firewall rule parser & official netsh fix builder tests passed");
+}
+
+Console.WriteLine("All Prezent v1.4 (ABI v12 + Full Backups + Schedule Files + Wi-Fi Phone Remote QR + Visual PPTX + High-Hz Video + ProPresenter MIDI + Blackmagic DeckLink/ATEM + Large Media) C# tests passed!");

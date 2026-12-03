@@ -242,85 +242,7 @@ bool ShowEngine::initialize(const std::string& db_path) {
             init_error_code_ = db_.open_error_code();
             return false;
         }
-        if (auto journal = db_.load_journal()) {
-            state_ = *journal;
-            // Never trust restored integers verbatim (hand-edited or damaged journal row).
-            state_.cleared_layers_mask &= static_cast<uint32_t>(PREZENT_LAYER_ALL);
-            const auto clamp_index = [this](const std::string& item_id, int32_t index) -> int32_t {
-                if (item_id.empty() || index < 0) return -1;
-                const auto count = db_.list_item_slides(item_id).size();
-                return static_cast<size_t>(index) < count ? index : -1;
-            };
-            state_.live_slide_index = clamp_index(state_.live_item_id, state_.live_slide_index);
-            if (state_.live_slide_index < 0) state_.live_item_id.clear();
-            state_.preview_slide_index = clamp_index(state_.preview_item_id, state_.preview_slide_index);
-            if (state_.preview_slide_index < 0) state_.preview_item_id.clear();
-
-            // Output state that used to be lost by a crash: what is on screen must come back.
-            announcement_text_ = state_.announcement_text;
-            mask_enabled_ = state_.mask_enabled;
-            live_video_input_enabled_ = state_.live_video_input_enabled;
-            const int64_t now_ms = wall_clock_ms();
-            const auto now = std::chrono::steady_clock::now();
-            const int64_t expires_ms = state_.message_expires_at_ms;
-            if (expires_ms == 0 || expires_ms > now_ms) {  // an alert that expired while we were down stays gone
-                active_message_text_ = state_.active_message_text;
-                if (expires_ms != 0 && !active_message_text_.empty()) {
-                    has_message_expiry_ = true;
-                    message_expires_at_ = now + std::chrono::milliseconds(std::min(expires_ms - now_ms, kMaxRestoredTimerMs));
-                }
-            }
-            std::istringstream timer_lines(state_.timers_state);
-            for (std::string line; std::getline(timer_lines, line);) {
-                int timer_state = 0;
-                long long accumulated_ms = 0;
-                long long started_wall_ms = 0;
-                int id_offset = 0;
-                if (std::sscanf(line.c_str(), "%d %lld %lld %n", &timer_state, &accumulated_ms, &started_wall_ms, &id_offset) != 3 ||
-                    id_offset <= 0) continue;
-                const std::string timer_id = line.substr(static_cast<size_t>(id_offset));
-                if (timer_state != PREZENT_TIMER_RUNNING && timer_state != PREZENT_TIMER_PAUSED) continue;
-                if (!timer_exists_locked(timer_id)) continue;
-                RuntimeTimer rt;
-                rt.state = static_cast<PrezentTimerState>(timer_state);
-                rt.accumulated_ms = std::clamp<int64_t>(accumulated_ms, 0, kMaxRestoredTimerMs);
-                if (rt.state == PREZENT_TIMER_RUNNING) {
-                    // The countdown kept running in the room while the app was down.
-                    rt.accumulated_ms += std::clamp<int64_t>(now_ms - started_wall_ms, 0, kMaxRestoredTimerMs);
-                    rt.started_at = now;
-                }
-                runtime_timers_[timer_id] = rt;
-            }
-        } else {
-            state_.workspace_mode = PREZENT_WORKSPACE_STUDIO;
-        }
-        // A journal written while the library had no schedule yet (or pointing at a deleted schedule)
-        // falls back to the library's default schedule.
-        if (state_.active_schedule_id.empty() || !db_.schedule_exists(state_.active_schedule_id)) {
-            state_.active_schedule_id = db_.get_default_schedule_id();
-        }
-        // Restore auxiliary live settings persisted in app_settings.
-        if (auto sm = db_.get_setting(kStageMessageSetting)) stage_message_ = *sm;
-        if (auto lc = db_.get_setting(kLiveCaptionsSetting)) live_captions_enabled_ = (*lc == "1");
-        if (auto td = db_.get_setting(kTransitionMsSetting); td && !td->empty()) {
-            char* endp = nullptr;
-            const unsigned long ms = std::strtoul(td->c_str(), &endp, 10);
-            if (endp && endp != td->c_str()) transition_duration_ms_ = static_cast<uint32_t>(std::min<unsigned long>(ms, 5000ul));
-        }
-        if (auto loc = db_.get_setting(kActiveLocaleSetting); loc && !loc->empty()) {
-            active_locale_ = loc->substr(0, 15);
-        }
-        // Pre-warm the remote access token cache if one is already stored on disk (never generate
-        // lazily here so tests locking the DB before first token request still exercise retry).
-        {
-            std::string stored_token;
-            bool found = false;
-            if (db_.get_setting_checked(kRemoteTokenSetting, stored_token, found) && found && !stored_token.empty()) {
-                std::lock_guard<std::mutex> tlock(token_mu_);
-                cached_remote_token_ = std::move(stored_token);
-            }
-        }
-        ensure_render_cache_locked();
+        reload_runtime_state_from_db_locked();
         media_dir = media_dir_locked();
     }
     // Imported PPTX graphics must live next to the library, not in a temp directory the OS purges.
@@ -331,6 +253,114 @@ bool ShowEngine::initialize(const std::string& db_path) {
     });
     midi_engine_.start_os_ports();
     return true;
+}
+
+void ShowEngine::reload_runtime_state_from_db_locked() {
+    state_ = db::JournalState{};
+    announcement_text_.clear();
+    mask_enabled_ = false;
+    live_video_input_enabled_ = false;
+    active_message_text_.clear();
+    has_message_expiry_ = false;
+    runtime_timers_.clear();
+    warp_cache_.clear();
+    slide_cache_.clear();
+    slide_cache_epoch_ = 0;
+    cached_item_titles_.clear();
+    stage_message_.clear();
+    live_captions_enabled_ = false;
+    transition_duration_ms_ = 220;
+    active_locale_ = "en";
+    journal_dirty_ = false;
+    pending_ccli_.clear();
+    props_sync_pending_ = false;
+    settings_dirty_ = false;
+    unsaved_remote_token_.clear();
+
+    if (auto journal = db_.load_journal()) {
+        state_ = *journal;
+        // Never trust restored integers verbatim (hand-edited or damaged journal row).
+        state_.cleared_layers_mask &= static_cast<uint32_t>(PREZENT_LAYER_ALL);
+        const auto clamp_index = [this](const std::string& item_id, int32_t index) -> int32_t {
+            if (item_id.empty() || index < 0) return -1;
+            const auto count = db_.list_item_slides(item_id).size();
+            return static_cast<size_t>(index) < count ? index : -1;
+        };
+        state_.live_slide_index = clamp_index(state_.live_item_id, state_.live_slide_index);
+        if (state_.live_slide_index < 0) state_.live_item_id.clear();
+        state_.preview_slide_index = clamp_index(state_.preview_item_id, state_.preview_slide_index);
+        if (state_.preview_slide_index < 0) state_.preview_item_id.clear();
+
+        // Output state that used to be lost by a crash: what is on screen must come back.
+        announcement_text_ = state_.announcement_text;
+        mask_enabled_ = state_.mask_enabled;
+        live_video_input_enabled_ = state_.live_video_input_enabled;
+        const int64_t now_ms = wall_clock_ms();
+        const auto now = std::chrono::steady_clock::now();
+        const int64_t expires_ms = state_.message_expires_at_ms;
+        if (expires_ms == 0 || expires_ms > now_ms) {  // an alert that expired while we were down stays gone
+            active_message_text_ = state_.active_message_text;
+            if (expires_ms != 0 && !active_message_text_.empty()) {
+                has_message_expiry_ = true;
+                message_expires_at_ = now + std::chrono::milliseconds(std::min(expires_ms - now_ms, kMaxRestoredTimerMs));
+            }
+        }
+        std::istringstream timer_lines(state_.timers_state);
+        for (std::string line; std::getline(timer_lines, line);) {
+            int timer_state = 0;
+            long long accumulated_ms = 0;
+            long long started_wall_ms = 0;
+            int id_offset = 0;
+            if (std::sscanf(line.c_str(), "%d %lld %lld %n", &timer_state, &accumulated_ms, &started_wall_ms, &id_offset) != 3 ||
+                id_offset <= 0) continue;
+            const std::string timer_id = line.substr(static_cast<size_t>(id_offset));
+            if (timer_state != PREZENT_TIMER_RUNNING && timer_state != PREZENT_TIMER_PAUSED) continue;
+            if (!timer_exists_locked(timer_id)) continue;
+            RuntimeTimer rt;
+            rt.state = static_cast<PrezentTimerState>(timer_state);
+            rt.accumulated_ms = std::clamp<int64_t>(accumulated_ms, 0, kMaxRestoredTimerMs);
+            if (rt.state == PREZENT_TIMER_RUNNING) {
+                // The countdown kept running in the room while the app was down.
+                rt.accumulated_ms += std::clamp<int64_t>(now_ms - started_wall_ms, 0, kMaxRestoredTimerMs);
+                rt.started_at = now;
+            }
+            runtime_timers_[timer_id] = rt;
+        }
+    } else {
+        state_.workspace_mode = PREZENT_WORKSPACE_STUDIO;
+    }
+    // A journal written while the library had no schedule yet (or pointing at a deleted schedule)
+    // falls back to the library's default schedule.
+    if (state_.active_schedule_id.empty() || !db_.schedule_exists(state_.active_schedule_id)) {
+        state_.active_schedule_id = db_.get_default_schedule_id();
+    }
+    // Restore auxiliary live settings persisted in app_settings.
+    if (auto sm = db_.get_setting(kStageMessageSetting)) stage_message_ = *sm;
+    if (auto lc = db_.get_setting(kLiveCaptionsSetting)) live_captions_enabled_ = (*lc == "1");
+    if (auto td = db_.get_setting(kTransitionMsSetting); td && !td->empty()) {
+        char* endp = nullptr;
+        const unsigned long ms = std::strtoul(td->c_str(), &endp, 10);
+        if (endp && endp != td->c_str()) transition_duration_ms_ = static_cast<uint32_t>(std::min<unsigned long>(ms, 5000ul));
+    }
+    if (auto loc = db_.get_setting(kActiveLocaleSetting); loc && !loc->empty()) {
+        active_locale_ = loc->substr(0, 15);
+    }
+    // Pre-warm the remote access token cache if one is already stored on disk (never generate
+    // lazily here so tests locking the DB before first token request still exercise retry).
+    {
+        std::string stored_token;
+        bool found = false;
+        std::lock_guard<std::mutex> tlock(token_mu_);
+        if (db_.get_setting_checked(kRemoteTokenSetting, stored_token, found) && found && !stored_token.empty()) {
+            cached_remote_token_ = std::move(stored_token);
+        } else {
+            cached_remote_token_.clear();
+        }
+    }
+    invalidate_render_cache_locked();
+    ensure_render_cache_locked();
+    ++revision_;
+    ++media_revision_;
 }
 
 PrezentWorkspaceMode ShowEngine::workspace_mode() const {
@@ -1541,6 +1571,209 @@ bundle::BundleReport ShowEngine::import_pztpkg(const std::string& src_path, cons
     const std::string schedule_id = schedule_id_for_import();
     LockedImportSink sink(*this);
     return bundle::commit_unpacked_pztpkg(sink, schedule_id, unpacked);
+}
+
+PrezentStatus ShowEngine::clear_schedule() {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::string sched_id = state_.active_schedule_id.empty() ? db_.get_default_schedule_id() : state_.active_schedule_id;
+    const int32_t failures_before = db_.failed_write_count();
+    const bool ok = db_.clear_schedule(sched_id);
+    if (ok) ++revision_;
+    return write_status_locked(ok, failures_before, PREZENT_ERR_DB);
+}
+
+bundle::BackupReport ShowEngine::create_backup(
+    const std::string& dest_backup_path,
+    const std::string& ui_prefs_json,
+    bool include_media) const {
+    bundle::PreparedBackupSnapshot prep;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        prep = bundle::prepare_backup_snapshot(db_, ui_prefs_json, include_media);
+    }
+    // Pack manifest, SQLite snapshot, UI prefs, and optional media into .pztbackup OUTSIDE mu_!
+    return bundle::write_prepared_backup(prep, dest_backup_path);
+}
+
+bundle::BackupReport ShowEngine::restore_backup(
+    const std::string& src_backup_path,
+    const std::string& media_extract_dir,
+    std::string* out_ui_prefs_json) {
+    namespace fs = std::filesystem;
+    bundle::BackupReport rep;
+
+    std::string effective_media_dir = media_extract_dir;
+    if (effective_media_dir.empty()) {
+        std::lock_guard<std::mutex> lock(mu_);
+        effective_media_dir = media_dir_locked();
+    }
+
+    // Extract & validate the untrusted archive completely OUTSIDE mu_!
+    auto unpacked = bundle::unpack_and_validate_backup(src_backup_path, effective_media_dir);
+    struct TempCleanup {
+        std::string path;
+        ~TempCleanup() { bundle::cleanup_temp_sqlite(path); }
+    } guard{unpacked.temp_sqlite_path};
+
+    if (!unpacked.ok) {
+        rep.message = unpacked.error;
+        return rep;
+    }
+
+    // Canonical lock order: bible_write_mu_ -> mu_ so no detached Bible write overlaps the restore.
+    {
+        std::scoped_lock<std::mutex, std::mutex> locks(bible_write_mu_, mu_);
+        std::string restore_err;
+        if (!db_.restore_from_validated_file(unpacked.temp_sqlite_path, &restore_err)) {
+            rep.message = restore_err.empty() ? "Failed to restore backup into live database." : restore_err;
+            return rep;
+        }
+        if (!unpacked.restored_media_map.empty()) {
+            db_.remap_missing_slide_media_paths(unpacked.restored_media_map);
+        }
+        reload_runtime_state_from_db_locked();
+    }
+
+    if (out_ui_prefs_json) *out_ui_prefs_json = unpacked.ui_prefs_json;
+
+    std::error_code sz_ec;
+    rep.ok = true;
+    rep.includes_media = unpacked.includes_media;
+    rep.items_count = unpacked.stats.items_count;
+    rep.schedules_count = unpacked.stats.schedules_count;
+    rep.screens_count = unpacked.stats.screens_count;
+    rep.themes_count = unpacked.stats.themes_count;
+    rep.macros_count = unpacked.stats.macros_count;
+    rep.media_files_count = unpacked.media_files_count;
+    rep.created_at = unpacked.created_at;
+    rep.total_bytes = static_cast<uint64_t>(fs::file_size(importers::path_from_utf8(src_backup_path), sz_ec));
+    rep.message = "Restored full configuration backup (" + std::to_string(rep.items_count) + " library items, " +
+                  std::to_string(rep.schedules_count) + " schedule(s), " +
+                  std::to_string(rep.screens_count) + " screen(s)).";
+    return rep;
+}
+
+bundle::ScheduleFileReport ShowEngine::save_schedule_file(
+    const std::string& dest_path,
+    const std::string& schedule_name_override,
+    bool include_media) const {
+    if (bundle::is_zip_or_pztpkg_path(dest_path)) {
+        const auto br = export_pztpkg(dest_path, include_media);
+        bundle::ScheduleFileReport out;
+        out.ok = br.ok;
+        out.items_count = br.items_count;
+        out.slides_count = br.slides_count;
+        out.media_files_count = br.media_files_count;
+        out.schedule_name = schedule_name_override;
+        out.message = br.message;
+        return out;
+    }
+
+    bundle::PreparedScheduleFileExport prep;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const std::string sched_id = state_.active_schedule_id.empty() ? db_.get_default_schedule_id() : state_.active_schedule_id;
+        prep = bundle::prepare_schedule_file_export(db_, sched_id, schedule_name_override);
+    }
+    return bundle::write_prepared_schedule_file(prep, dest_path);
+}
+
+bundle::ScheduleFileReport ShowEngine::load_schedule_file(
+    const std::string& src_path,
+    const std::string& media_extract_dir,
+    bool replace_existing) {
+    bundle::ScheduleFileReport rep;
+    rep.replaced_existing = replace_existing;
+
+    // 1. Self-contained ZIP64 .pztpkg bundle
+    if (bundle::is_zip_or_pztpkg_path(src_path)) {
+        std::string effective_media = media_extract_dir;
+        if (effective_media.empty()) {
+            std::lock_guard<std::mutex> lock(mu_);
+            effective_media = media_dir_locked();
+        }
+        const auto unpacked = bundle::unpack_pztpkg_archive(src_path, effective_media);
+        if (!unpacked.ok) {
+            rep.message = unpacked.error;
+            return rep;
+        }
+        const std::string sched_id = schedule_id_for_import();
+        if (replace_existing) {
+            std::lock_guard<std::mutex> lock(mu_);
+            db_.clear_schedule(sched_id);
+        }
+        LockedImportSink sink(*this);
+        const auto br = bundle::commit_unpacked_pztpkg(sink, sched_id, unpacked);
+        rep.ok = br.ok;
+        rep.items_count = br.items_count;
+        rep.slides_count = br.slides_count;
+        rep.media_files_count = br.media_files_count;
+        rep.schedule_name = importers::path_to_utf8(importers::path_from_utf8(src_path).stem());
+        rep.message = br.message;
+        if (rep.ok) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++revision_;
+        }
+        return rep;
+    }
+
+    // 2. Lightweight .pztsched JSON schedule file (parsed completely OUTSIDE mu_)
+    const auto parsed = bundle::parse_schedule_file(src_path);
+    if (!parsed.ok) {
+        rep.message = parsed.error;
+        return rep;
+    }
+
+    const std::string sched_id = schedule_id_for_import();
+    rep.schedule_name = parsed.schedule_name;
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (replace_existing) {
+            if (!db_.clear_schedule(sched_id)) {
+                rep.message = "Could not clear current schedule before opening file.";
+                return rep;
+            }
+            if (!parsed.schedule_name.empty()) {
+                db_.update_schedule_metadata(sched_id, parsed.schedule_name, parsed.service_date);
+            }
+        }
+
+        for (const auto& item : parsed.items) {
+            std::string target_item_id;
+            if (!item.item_id.empty() && db_.item_exists_with_slides(item.item_id)) {
+                target_item_id = item.item_id;
+                rep.slides_count += static_cast<int32_t>(db_.list_item_slides(target_item_id).size());
+            } else if (!item.slides.empty()) {
+                const std::string lib_name = (item.kind == "scripture") ? "Scripture Readings" : "Imported Schedules";
+                if (auto created = noting_write_failure(db_, [&] {
+                        return db_.import_song_item(
+                            lib_name,
+                            item.title.empty() ? "Untitled" : item.title,
+                            item.author,
+                            item.copyright,
+                            item.ccli_number,
+                            "pztsched",
+                            item.slides);
+                    })) {
+                    target_item_id = *created;
+                    rep.slides_count += static_cast<int32_t>(item.slides.size());
+                }
+            }
+            if (!target_item_id.empty()) {
+                if (noting_write_failure(db_, [&] { return db_.add_item_to_schedule(sched_id, target_item_id, -1); })) {
+                    rep.items_count += 1;
+                }
+            }
+        }
+        ++revision_;
+    }
+
+    rep.ok = true;
+    rep.message = std::string(replace_existing ? "Opened schedule \"" : "Imported schedule \"") +
+                  rep.schedule_name + "\" (" + std::to_string(rep.items_count) + " items, " +
+                  std::to_string(rep.slides_count) + " slides).";
+    return rep;
 }
 
 std::vector<db::CcliUsageRecord> ShowEngine::list_ccli_usage() const {

@@ -275,14 +275,59 @@ public struct SchedulePlaylistPanel: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(title.uppercased())
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                if !store.currentScheduleFilePath.isEmpty {
+                    Text("· \(URL(fileURLWithPath: store.currentScheduleFilePath).deletingPathExtension().lastPathComponent)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
                 Spacer()
                 Text("\(store.scheduleItems.count)")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+
+                Button(action: { store.saveCurrentScheduleOrPrompt() }) {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                }
+                .buttonStyle(.plain)
+                .help("Save Schedule (⌘S)")
+                .disabled(!store.isLibraryOpen)
+
+                Button(action: { store.promptOpenSchedule() }) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                }
+                .buttonStyle(.plain)
+                .help("Open Schedule… (⌘O)")
+                .disabled(!store.isLibraryOpen)
+
+                Menu {
+                    Button("Save Schedule") { store.saveCurrentScheduleOrPrompt() }
+                    Button("Save Schedule As…") { store.promptSaveScheduleAs() }
+                    Button("Export Bundle with Media (.pztpkg)…") { store.promptExportScheduleBundle() }
+                    Divider()
+                    Button("Open Schedule (Replace)…") { store.promptOpenSchedule() }
+                    Button("Import Schedule (Append)…") { store.promptImportSchedule() }
+                    Divider()
+                    Button("Clear Schedule", role: .destructive) { store.clearSchedule() }
+                        .disabled(store.scheduleItems.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Schedule File Actions")
+                .disabled(!store.isLibraryOpen)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)

@@ -11,7 +11,7 @@ public enum PrezentSettingsTab: String, CaseIterable, Identifiable {
     case network      = "Network"
     case devices      = "Devices"
     case integrations = "Integrations"
-    case sync         = "Sync"
+    case sync         = "Backups"
     case advanced     = "Advanced"
 
     public var id: String { rawValue }
@@ -28,7 +28,7 @@ public enum PrezentSettingsTab: String, CaseIterable, Identifiable {
         case .network:       return "network"
         case .devices:       return "cable.connector"
         case .integrations:  return "puzzlepiece.extension.fill"
-        case .sync:          return "arrow.triangle.2.circlepath"
+        case .sync:          return "externaldrive.badge.checkmark"
         case .advanced:      return "slider.horizontal.3"
         }
     }
@@ -139,7 +139,7 @@ public struct GroupLabelModel: Identifiable, Hashable, Codable {
     ]
 }
 
-public struct KeyMappingEntry: Identifiable, Hashable {
+public struct KeyMappingEntry: Identifiable, Hashable, Codable {
     public let id: String
     public let menu: String
     public let command: String
@@ -150,6 +150,9 @@ public struct KeyMappingEntry: Identifiable, Hashable {
     public static let proPresenterDefaults: [KeyMappingEntry] = [
         KeyMappingEntry(id: "settings",     menu: "Prezent",      command: "Open Settings",                       defaultShortcut: "⌘ ,",   customShortcut: "⌘ ,"),
         KeyMappingEntry(id: "new_pres",     menu: "File",         command: "New Presentation / Song",             defaultShortcut: "⌘ N",   customShortcut: "⌘ N"),
+        KeyMappingEntry(id: "open_sched",   menu: "File",         command: "Open Schedule…",                      defaultShortcut: "⌘ O",   customShortcut: "⌘ O"),
+        KeyMappingEntry(id: "save_sched",   menu: "File",         command: "Save Schedule",                       defaultShortcut: "⌘ S",   customShortcut: "⌘ S"),
+        KeyMappingEntry(id: "save_sched_as", menu: "File",        command: "Save Schedule As…",                   defaultShortcut: "⌥ ⌘ S", customShortcut: "⌥ ⌘ S"),
         KeyMappingEntry(id: "import_file",  menu: "File",         command: "Import > File…",                      defaultShortcut: "⇧ ⌘ I", customShortcut: "⇧ ⌘ I"),
         KeyMappingEntry(id: "find",         menu: "Edit",         command: "Quick Search / Find",                 defaultShortcut: "⌘ F",   customShortcut: "⌘ F"),
         KeyMappingEntry(id: "next_slide",   menu: "Presentation", command: "Next Slide",                          defaultShortcut: "→",     customShortcut: "→"),

@@ -574,6 +574,84 @@ void test_stage_server_lifecycle_safety() {
     EXPECT_TRUE(!primary.is_running());
 }
 
+void test_phone_remote_full_control_api() {
+    PrezentEngine* engine = prezent_engine_create(":memory:");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(prezent_seed_demo_data(engine), PREZENT_OK);
+    uint16_t port = 0;
+    EXPECT_EQ(prezent_start_stage_server(engine, 0, &port), PREZENT_OK);
+    const std::string token = access_token(engine);
+    const std::string auth = "X-Prezent-Token: " + token + "\r\n";
+
+    // Unauthenticated calls to new routes must be rejected with 401.
+    EXPECT_TRUE(has_status(roundtrip(port, request("GET", "/v1/state")), "401 Unauthorized"));
+    EXPECT_TRUE(has_status(roundtrip(port, request("GET", "/v1/schedule")), "401 Unauthorized"));
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/blackout/toggle")), "401 Unauthorized"));
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/item/item_amazing_grace/slide/0/live")), "401 Unauthorized"));
+
+    // Static phone remote HTML loads without token and carries the upgraded phone remote UI.
+    const std::string remote_page = roundtrip(port, request("GET", "/remote"));
+    EXPECT_TRUE(has_status(remote_page, "200 OK"));
+    EXPECT_TRUE(body_of(remote_page).find("Prezent Remote") != std::string::npos);
+    EXPECT_TRUE(body_of(remote_page).find("/v1/state") != std::string::npos);
+
+    // Unified /v1/state and /v1/schedule return the seeded schedule and slide deck.
+    const std::string state_resp = roundtrip(port, request("GET", "/v1/state", auth));
+    EXPECT_TRUE(has_status(state_resp, "200 OK"));
+    EXPECT_TRUE(body_of(state_resp).find("item_amazing_grace") != std::string::npos);
+    EXPECT_TRUE(body_of(state_resp).find("\"deck_slides\"") != std::string::npos);
+
+    const std::string sched_resp = roundtrip(port, request("GET", "/v1/schedule", auth));
+    EXPECT_TRUE(has_status(sched_resp, "200 OK"));
+    EXPECT_TRUE(body_of(sched_resp).find("Amazing Grace") != std::string::npos);
+
+    const std::string slides_resp = roundtrip(port, request("GET", "/v1/item/item_amazing_grace/slides", auth));
+    EXPECT_TRUE(has_status(slides_resp, "200 OK"));
+    EXPECT_TRUE(body_of(slides_resp).find("Amazing grace") != std::string::npos);
+
+    // Direct 1-tap slide fire works and rejects invalid slide indices cleanly.
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/item/item_amazing_grace/slide/1/live", auth)), "200 OK"));
+    PrezentRenderSnapshot snap{};
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.live_item_id), std::string("item_amazing_grace"));
+    EXPECT_EQ(snap.live_slide_index, 1);
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/item/item_amazing_grace/slide/bad/live", auth)), "400 Bad Request"));
+
+    // Blackout, Logo, Stage-Only, Prop toggle, Live Alert & Stage Message work over HTTP.
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/blackout/toggle", auth)), "200 OK"));
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(snap.is_blackout);
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/blackout/off", auth)), "200 OK"));
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(!snap.is_blackout);
+
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/logo/toggle", auth)), "200 OK"));
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(snap.is_logo_active);
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/logo/off", auth)), "200 OK"));
+
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/stage_only/toggle", auth)), "200 OK"));
+    EXPECT_TRUE(prezent_get_stage_only_mode(engine));
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/stage_only/toggle", auth)), "200 OK"));
+    EXPECT_TRUE(!prezent_get_stage_only_mode(engine));
+
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/prop/prop_countdown/toggle", auth)), "200 OK"));
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_TRUE(std::string(snap.active_props_text).find("Service begins") != std::string::npos);
+
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/message/fire?text=Nursery+Tag+108&seconds=45", auth)), "200 OK"));
+    EXPECT_EQ(prezent_get_render_snapshot(engine, &snap), PREZENT_OK);
+    EXPECT_EQ(std::string(snap.active_message_text), std::string("Nursery Tag 108"));
+
+    EXPECT_TRUE(has_status(roundtrip(port, request("POST", "/v1/stage_message?text=Repeat%20Chorus", auth)), "200 OK"));
+    PrezentStageSnapshot stage{};
+    EXPECT_EQ(prezent_get_stage_snapshot(engine, &stage), PREZENT_OK);
+    EXPECT_EQ(std::string(stage.stage_message), std::string("Repeat Chorus"));
+
+    EXPECT_EQ(prezent_stop_stage_server(engine), PREZENT_OK);
+    prezent_engine_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -585,5 +663,6 @@ int main() {
     test_stalled_clients_do_not_starve_others();
     test_reset_before_accept_is_harmless();
     test_stage_server_lifecycle_safety();
+    test_phone_remote_full_control_api();
     return PREZENT_TEST_MAIN_RESULT();
 }
