@@ -40,7 +40,7 @@ else()
         )
         set(PREZENT_SQLITE_TARGET prezent_sqlite3)
     else()
-        message(FATAL_ERROR "SQLite3 not found. Install sqlite3 (macOS: brew install sqlite; Windows: vcpkg install sqlite3).")
+        message(FATAL_ERROR "SQLite3 not found. Install sqlite3 (macOS: brew install sqlite; Windows: vcpkg install \"sqlite3[fts5]:x64-windows\").")
     endif()
 endif()
 

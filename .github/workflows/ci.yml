@@ -75,10 +75,10 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install SQLite3, HarfBuzz & FreeType via vcpkg
+      - name: Install SQLite3 (with FTS5), HarfBuzz & FreeType via vcpkg
         shell: pwsh
         run: |
-          vcpkg install sqlite3:x64-windows harfbuzz:x64-windows freetype:x64-windows
+          vcpkg install "sqlite3[fts5]:x64-windows" harfbuzz:x64-windows freetype:x64-windows
 
       # GitHub's Windows images define VCPKG_INSTALLATION_ROOT (VCPKG_ROOT is empty there).
       - name: Configure & Build C++20 Core + Direct3D 11 / Win32 Engine

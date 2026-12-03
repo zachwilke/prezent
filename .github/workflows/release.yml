@@ -131,9 +131,9 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install SQLite3, HarfBuzz & FreeType via vcpkg
+      - name: Install SQLite3 (with FTS5), HarfBuzz & FreeType via vcpkg
         shell: pwsh
-        run: vcpkg install sqlite3:x64-windows harfbuzz:x64-windows freetype:x64-windows
+        run: vcpkg install "sqlite3[fts5]:x64-windows" harfbuzz:x64-windows freetype:x64-windows
 
       - name: Decode Windows Authenticode PFX (if configured)
         shell: pwsh

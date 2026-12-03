@@ -249,7 +249,7 @@ swift run --package-path apps/macos
 
 ```powershell
 # Install native C++ dependencies via vcpkg
-vcpkg install sqlite3:x64-windows harfbuzz:x64-windows freetype:x64-windows
+vcpkg install "sqlite3[fts5]:x64-windows" harfbuzz:x64-windows freetype:x64-windows
 
 # Clone the repository
 git clone https://github.com/zachwilke/prezent.git
