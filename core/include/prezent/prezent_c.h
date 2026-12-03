@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 #ifdef _WIN32
-  #ifdef PREZENT_CORE_EXPORTS
+  #if defined(PREZENT_CORE_STATIC)
+    #define PREZENT_API
+  #elif defined(PREZENT_CORE_EXPORTS)
     #define PREZENT_API __declspec(dllexport)
   #else
     #define PREZENT_API __declspec(dllimport)

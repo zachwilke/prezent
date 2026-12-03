@@ -2111,14 +2111,14 @@ struct PrezentRenderer {
         void run_loop() {
             const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             ComPtr<IMMDeviceEnumerator> enumerator;
-            ComPtr<IMMDevice> device;
+            ComPtr<IMMDevice> audio_device;
             ComPtr<IAudioClient> audio_client;
             ComPtr<IAudioRenderClient> render_client;
 
             WAVEFORMATEX* mix_fmt = nullptr;
             bool ok = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
-                      SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
-                      SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audio_client.GetAddressOf()))) &&
+                      SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &audio_device)) &&
+                      SUCCEEDED(audio_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audio_client.GetAddressOf()))) &&
                       SUCCEEDED(audio_client->GetMixFormat(&mix_fmt)) && mix_fmt != nullptr;
 
             UINT32 buffer_frames = 0;

@@ -18,7 +18,7 @@ if(APPLE)
 endif()
 
 if(WIN32)
-    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endif()
 
 # Locate SQLite3 (system/Homebrew on macOS, vcpkg on Windows)

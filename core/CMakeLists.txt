@@ -54,13 +54,15 @@ foreach(tgt IN ITEMS prezent_core prezent_core_static)
         target_compile_definitions(${tgt} PRIVATE PREZENT_HAS_HARFBUZZ=1)
         target_link_libraries(${tgt} PRIVATE ${PREZENT_TEXT_LIBS})
     endif()
-    target_compile_definitions(${tgt} PRIVATE PREZENT_CORE_EXPORTS)
     if(MSVC)
         target_compile_options(${tgt} PRIVATE /W4 /permissive- /utf-8)
     else()
         target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endforeach()
+
+target_compile_definitions(prezent_core PRIVATE PREZENT_CORE_EXPORTS)
+target_compile_definitions(prezent_core_static PUBLIC PREZENT_CORE_STATIC)
 
 set_target_properties(prezent_core PROPERTIES
     OUTPUT_NAME "prezent_core"
