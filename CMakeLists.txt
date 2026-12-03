@@ -17,6 +17,10 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
 # Locate SQLite3 (system/Homebrew on macOS, vcpkg on Windows)
 find_package(SQLite3 QUIET)
 if(TARGET SQLite3::SQLite3)

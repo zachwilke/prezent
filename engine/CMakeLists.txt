@@ -53,6 +53,8 @@ elseif(WIN32)
             user32
             gdi32
             ole32
+            oleaut32
+            uuid
     )
     # NOMINMAX: <windows.h> must not define min/max macros over std::min/std::max.
     target_compile_definitions(prezent_engine PRIVATE PREZENT_ENGINE_EXPORTS UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

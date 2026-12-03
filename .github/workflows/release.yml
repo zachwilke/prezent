@@ -41,28 +41,35 @@ jobs:
         run: python3 assets/brand/generate_assets.py
 
       - name: Import Apple Developer ID signing certificate (if configured)
-        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || 'prezent-temp-keychain' }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
         run: |
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" ]]; then
+            echo "Apple Developer ID signing secrets not configured — continuing with ad-hoc signing."
+            exit 0
+          fi
+          KC_PASS="${KEYCHAIN_PASSWORD:-prezent-temp-keychain}"
           CERT_PATH="$RUNNER_TEMP/prezent_signing.p12"
           echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security create-keychain -p "$KC_PASS" build.keychain
           security default-keychain -s build.keychain
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security unlock-keychain -p "$KC_PASS" build.keychain
           security import "$CERT_PATH" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" build.keychain
           rm -f "$CERT_PATH"
 
       - name: Configure Apple Notarization profile (if configured)
-        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          if [[ -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+            echo "Apple Notarization secrets not configured — skipping notarization."
+            exit 0
+          fi
           xcrun notarytool store-credentials "prezent-notary" \
             --apple-id "$APPLE_ID" \
             --team-id "$APPLE_TEAM_ID" \
@@ -129,11 +136,14 @@ jobs:
         run: vcpkg install sqlite3:x64-windows harfbuzz:x64-windows freetype:x64-windows
 
       - name: Decode Windows Authenticode PFX (if configured)
-        if: ${{ secrets.WIN_CODESIGN_PFX_BASE64 != '' }}
         shell: pwsh
         env:
           WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CODESIGN_PFX_BASE64)) {
+            Write-Host "Windows Authenticode signing secret not configured — building unsigned MSIX."
+            exit 0
+          }
           $pfxPath = Join-Path $env:RUNNER_TEMP "prezent_codesign.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CODESIGN_PFX_BASE64))
           "WIN_CODESIGN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append

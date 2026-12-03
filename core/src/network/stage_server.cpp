@@ -83,7 +83,11 @@ namespace prezent::network {
 
 namespace {
 
-constexpr const char* kStageHtml = R"HTML(<!DOCTYPE html>
+const std::string& stage_html_doc() {
+    static const std::string doc = []() {
+        std::string s;
+        s.reserve(13219);
+        s += R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -205,7 +209,8 @@ function renderChordText(container, chordpro, fallbackPlain, secondaryText, song
   const krObj = parseNote(songKey || 'C');
   const keyRoot = krObj ? krObj.val : 0;
   if (showChords && chordpro && chordpro.includes('[')) {
-    const lines = chordpro.split('\n');
+)HTML";
+        s += R"HTML(    const lines = chordpro.split('\n');
     for (const line of lines) {
       const lineDiv = document.createElement('div');
       lineDiv.className = 'chord-line';
@@ -317,6 +322,10 @@ poll();
 </body>
 </html>
 )HTML";
+        return s;
+    }();
+    return doc;
+}
 
 constexpr const char* kCaptionsHtml = R"HTML(<!DOCTYPE html>
 <html lang="en">
@@ -392,7 +401,11 @@ poll();
 </html>
 )HTML";
 
-constexpr const char* kRemoteHtml = R"HTML(<!DOCTYPE html>
+const std::string& remote_html_doc() {
+    static const std::string doc = []() {
+        std::string s;
+        s.reserve(41071);
+        s += R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -542,7 +555,8 @@ constexpr const char* kRemoteHtml = R"HTML(<!DOCTYPE html>
     color:var(--secondary); font-size:13px; font-weight:600; cursor:pointer;
     max-width:220px;
   }
-  .sched-pill span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+)HTML";
+        s += R"HTML(  .sched-pill span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .sched-pill.selected { background:var(--elev-hi); border-color:var(--cyan); color:var(--text); }
   .sched-pill .live-dot { width:6px; height:6px; border-radius:50%; background:var(--live); flex-shrink:0; }
 
@@ -676,7 +690,8 @@ constexpr const char* kRemoteHtml = R"HTML(<!DOCTYPE html>
         </button>
       </nav>
 
-      <!-- SHOW TAB -->
+)HTML";
+        s += R"HTML(      <!-- SHOW TAB -->
       <section id="pane-show" class="tab-pane active">
         <div id="liveCard" class="live-card">
           <div class="live-meta">
@@ -835,7 +850,8 @@ let userPinnedDeck = false;
 let lastState = null;
 let lastKeys = {};
 let lastMacrosKey = '';
-let pollTimer = null;
+)HTML";
+        s += R"HTML(let pollTimer = null;
 
 function setBanner(msg) {
   const b = document.getElementById('banner');
@@ -1039,7 +1055,8 @@ function renderState(s) {
       const r = n % 60;
       return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
     };
-    document.getElementById('mediaTime').textContent = fmtSec(media.position_sec) + ' / ' + fmtSec(media.duration_sec);
+)HTML";
+        s += R"HTML(    document.getElementById('mediaTime').textContent = fmtSec(media.position_sec) + ' / ' + fmtSec(media.duration_sec);
     const playBtn = document.getElementById('btnMediaPlay');
     playBtn.textContent = media.is_playing ? 'Pause' : 'Play';
     playBtn.className = media.is_playing ? 'btn sm primary' : 'btn sm amber';
@@ -1205,7 +1222,8 @@ function renderState(s) {
       const b = document.createElement('button');
       b.className = pr.active ? 'btn active-toggle' : 'btn';
       b.textContent = pr.name + (pr.active ? ' · ON' : '');
-      b.onclick = () => act('/v1/prop/' + encodeURIComponent(pr.id) + '/toggle');
+)HTML";
+        s += R"HTML(      b.onclick = () => act('/v1/prop/' + encodeURIComponent(pr.id) + '/toggle');
       box.appendChild(b);
     }
     if (!props.length) box.innerHTML = '<div class="empty-note" style="grid-column:1/-1;">No props configured.</div>';
@@ -1311,6 +1329,10 @@ async function refresh(force) {
 </body>
 </html>
 )HTML";
+        return s;
+    }();
+    return doc;
+}
 
 // Never let a peer that vanished mid-response raise SIGPIPE: the default action kills the
 // whole process. Linux and current Apple SDKs take the per-call MSG_NOSIGNAL flag; Apple/BSD
@@ -1485,8 +1507,8 @@ std::string StageServer::json_escape(std::string_view s) {
     return out;
 }
 
-const char* StageServer::stage_html() { return kStageHtml; }
-const char* StageServer::remote_html() { return kRemoteHtml; }
+const char* StageServer::stage_html() { return stage_html_doc().c_str(); }
+const char* StageServer::remote_html() { return remote_html_doc().c_str(); }
 const char* StageServer::captions_html() { return kCaptionsHtml; }
 
 StageServer::~StageServer() {
