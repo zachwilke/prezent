@@ -101,7 +101,7 @@ public struct ProPresenterSettingsView: View {
             }
         }
         .prezentAppearance(store: store)
-        .frame(minWidth: 780, minHeight: 540)
+        .frame(minWidth: 880, minHeight: 620)
         .onAppear { store.refreshCcliUsage() }
     }
 
@@ -376,7 +376,9 @@ public struct ProPresenterSettingsView: View {
     // MARK: - 2. Screens
     private var screensTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            settingsCard("Audience & Stage Screens", icon: "display.2") {
+            ScreenPositioningStudioView(store: store)
+
+            settingsCard("Screen Utilities", icon: "slider.horizontal.3") {
                 HStack(spacing: 8) {
                     BoothIconButton(
                         systemImage: "display.2",
@@ -406,27 +408,8 @@ public struct ProPresenterSettingsView: View {
                         if !isStandaloneWindow { dismiss() }
                         store.showTestPatterns = true
                     }
-                }
 
-                Divider().overlay(BrandTokens.Surface.borderSubtle.swiftUIColor)
-
-                ForEach(store.screens) { screen in
-                    HStack {
-                        Image(systemName: screen.role == "stage" ? "person.wave.2.fill" : "tv.fill")
-                            .foregroundColor(screen.role == "stage" ? BrandTokens.Semantic.scriptureAmber.swiftUIColor : BrandTokens.BrandAccents.prismCyan.swiftUIColor)
-                        Text(screen.name)
-                            .font(.system(size: 12.5, weight: .semibold))
-                        Text(screen.role.uppercased())
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
-                            .cornerRadius(4)
-                        Spacer()
-                        Text(store.screenTopology[screen.id] ?? "Single")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                    }
+                    Spacer()
                 }
             }
 

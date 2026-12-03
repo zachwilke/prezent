@@ -449,6 +449,12 @@ public final class EngineStore: ObservableObject {
     @Published public var audienceDisplayID: UInt32 = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: "prezent.screens.audienceDisplayID")) {
         didSet { UserDefaults.standard.set(Int(audienceDisplayID), forKey: "prezent.screens.audienceDisplayID") }
     }
+    /// Live list of physical displays currently connected to this Mac (updated on display plug/unplug/rearrangement).
+    @Published public private(set) var connectedDisplays: [AttachedDisplay] = []
+    @Published public private(set) var isIdentifyingScreens: Bool = false
+    private var screenParamsObserver: NSObjectProtocol?
+    private var identifyPanels: [NSPanel] = []
+    private var identifyDismissTask: Task<Void, Never>?
     private var libraryPath: String = ""
     private var usesDefaultLibrary = true
     private var isTemporarySession = false
@@ -851,6 +857,8 @@ public final class EngineStore: ObservableObject {
     @Published public var loadedPlugins: [PluginSummaryModel] = []
     @Published public var blendLeft: Double = 0.0
     @Published public var blendRight: Double = 0.0
+    @Published public var screenWarp: ScreenWarpModel = .identity
+    @Published public private(set) var screenWarpRevision: Int = 0
     @Published public var productionStatus: ProductionStatusModel = ProductionStatusModel(
         isRecording: false,
         isStreamingRtmp: false,
@@ -932,6 +940,8 @@ public final class EngineStore: ObservableObject {
                 return
             }
         }
+        refreshConnectedDisplays()
+        installDisplayParametersObserver()
         openLibrary(temporary: false, startedAt: t0)
     }
 
@@ -1110,6 +1120,7 @@ public final class EngineStore: ObservableObject {
         refreshPhase2Controls()
         refreshPhase3Controls()
         refreshPhase5Production()
+        refreshScreenWarp(for: activePreviewScreenId)
         lookupScripture()
         refreshMidi()
         refreshBlackmagic()
@@ -1187,6 +1198,11 @@ public final class EngineStore: ObservableObject {
         didShutDown = true   // from here on no new detached core job is started (runCoreJob)
         rendererRetryTask?.cancel()
         rendererRetryTask = nil
+        dismissIdentifyPanels(animated: false)
+        if let obs = screenParamsObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenParamsObserver = nil
+        }
         // A detached import / export still inside the core would be a use-after-free if the engine
         // were destroyed under it. Give it a bounded chance to finish first; the output keeps
         // presenting meanwhile because the timers and display link are still alive.
@@ -1247,6 +1263,10 @@ public final class EngineStore: ObservableObject {
     }
 
     deinit {
+        if let obs = screenParamsObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        identifyDismissTask?.cancel()
         rendererRetryTask?.cancel()
         caDisplayLink?.invalidate()
         housekeepingTimer?.invalidate()
@@ -1818,19 +1838,285 @@ public final class EngineStore: ObservableObject {
         public let id: UInt32          // CGDirectDisplayID
         public let index: Int          // position in NSScreen.screens == the renderer's display_index
         public let name: String
+        public let localizedName: String
         public let isPrimary: Bool
+        public let cgBounds: CGRect    // global top-left-origin rect in points (matches CGConfigureDisplayOrigin)
+        public let pixelWidth: Int
+        public let pixelHeight: Int
+        public let scaleFactor: CGFloat
+        public let refreshRateHz: Int
+
+        public var resolutionLabel: String {
+            "\(Int(cgBounds.width))×\(Int(cgBounds.height))"
+        }
+
+        public var specsLabel: String {
+            refreshRateHz > 0 ? "\(resolutionLabel) · \(refreshRateHz)Hz" : resolutionLabel
+        }
+
+        public static func == (lhs: AttachedDisplay, rhs: AttachedDisplay) -> Bool {
+            lhs.id == rhs.id
+                && lhs.index == rhs.index
+                && lhs.name == rhs.name
+                && lhs.localizedName == rhs.localizedName
+                && lhs.isPrimary == rhs.isPrimary
+                && lhs.cgBounds == rhs.cgBounds
+                && lhs.pixelWidth == rhs.pixelWidth
+                && lhs.pixelHeight == rhs.pixelHeight
+                && lhs.scaleFactor == rhs.scaleFactor
+                && lhs.refreshRateHz == rhs.refreshRateHz
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            hasher.combine(id)
+            hasher.combine(index)
+            hasher.combine(name)
+            hasher.combine(isPrimary)
+            hasher.combine(Int(cgBounds.origin.x.rounded()))
+            hasher.combine(Int(cgBounds.origin.y.rounded()))
+            hasher.combine(Int(cgBounds.size.width.rounded()))
+            hasher.combine(Int(cgBounds.size.height.rounded()))
+            hasher.combine(refreshRateHz)
+        }
     }
 
     /// Displays the audience output can target, in the renderer's index order (NSScreen.screens; 0 = this Mac's main display).
     public func attachedDisplays() -> [AttachedDisplay] {
-        NSScreen.screens.enumerated().map { index, screen in
+        let screens = NSScreen.screens
+        let primaryHeight = screens.first?.frame.height ?? 1080
+        return screens.enumerated().map { index, screen in
             let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            let displayID = number?.uint32Value ?? 0
+            let cgRect: CGRect
+            if displayID != 0 {
+                let raw = CGDisplayBounds(displayID)
+                cgRect = (raw.width > 0 && raw.height > 0)
+                    ? raw
+                    : CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY, width: screen.frame.width, height: screen.frame.height)
+            } else {
+                cgRect = CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY, width: screen.frame.width, height: screen.frame.height)
+            }
+            let scale = max(1.0, screen.backingScaleFactor)
+            var hz = screen.maximumFramesPerSecond
+            if displayID != 0, let mode = CGDisplayCopyDisplayMode(displayID), mode.refreshRate > 0 {
+                hz = Int(mode.refreshRate.rounded())
+            }
+            let pixelW = Int((cgRect.width * scale).rounded())
+            let pixelH = Int((cgRect.height * scale).rounded())
+            let cleanName = screen.localizedName.isEmpty ? "Display \(index + 1)" : screen.localizedName
             return AttachedDisplay(
-                id: number?.uint32Value ?? 0,
+                id: displayID,
                 index: index,
-                name: "\(screen.localizedName) (\(Int(screen.frame.width))×\(Int(screen.frame.height)))",
-                isPrimary: index == 0
+                name: "\(cleanName) (\(Int(cgRect.width))×\(Int(cgRect.height)))",
+                localizedName: cleanName,
+                isPrimary: index == 0,
+                cgBounds: cgRect,
+                pixelWidth: pixelW,
+                pixelHeight: pixelH,
+                scaleFactor: scale,
+                refreshRateHz: hz
             )
+        }
+    }
+
+    public func refreshConnectedDisplays() {
+        let updated = attachedDisplays()
+        if updated != connectedDisplays {
+            connectedDisplays = updated
+        }
+    }
+
+    private func installDisplayParametersObserver() {
+        if let existing = screenParamsObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.didShutDown else { return }
+                self.refreshConnectedDisplays()
+                self.refreshAudienceOutputStatus()
+            }
+        }
+    }
+
+    /// Assigns the target physical display for audience output.
+    /// If audience output is already open and the newly chosen display is an external screen (or automatic with an external screen available),
+    /// moves the live output there immediately without interrupting the operator's main console.
+    public func selectAudienceDisplay(_ displayID: UInt32, switchIfLive: Bool = true) {
+        let previous = audienceDisplayID
+        audienceDisplayID = displayID
+        refreshConnectedDisplays()
+
+        guard switchIfLive, isAudienceOutputOpen, renderer != nil, displayID != previous else {
+            return
+        }
+        if displayID == 0 {
+            if connectedDisplays.contains(where: { !$0.isPrimary }) {
+                openAudienceOutput(atStartup: false)
+            }
+        } else if let target = connectedDisplays.first(where: { $0.id == displayID }), !target.isPrimary {
+            openAudienceOutput(atStartup: false)
+        } else {
+            statusBanner = "Audience target set to main display. Toggle Audience (⌘1) to confirm covering this screen."
+        }
+    }
+
+    /// Applies updated global display origins to macOS via CoreGraphics display configuration.
+    @discardableResult
+    public func applyDisplayArrangement(_ originsById: [UInt32: CGPoint]) -> Bool {
+        let displays = attachedDisplays()
+        let movable = displays.filter { !$0.isPrimary && $0.id != 0 }
+        guard !movable.isEmpty else { return false }
+
+        var configRef: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
+            operatorNotice = "Could not start macOS display reconfiguration."
+            return false
+        }
+
+        var changedCount = 0
+        for display in movable {
+            guard let targetOrigin = originsById[display.id] else { continue }
+            let x = Int32(targetOrigin.x.rounded())
+            let y = Int32(targetOrigin.y.rounded())
+            if abs(CGFloat(x) - display.cgBounds.origin.x) >= 1 || abs(CGFloat(y) - display.cgBounds.origin.y) >= 1 {
+                let err = CGConfigureDisplayOrigin(config, display.id, x, y)
+                if err != .success {
+                    CGCancelDisplayConfiguration(config)
+                    operatorNotice = "macOS rejected the display coordinates (error \(err.rawValue))."
+                    return false
+                }
+                changedCount += 1
+            }
+        }
+
+        guard changedCount > 0 else {
+            CGCancelDisplayConfiguration(config)
+            return true
+        }
+
+        let finishErr = CGCompleteDisplayConfiguration(config, .permanently)
+        guard finishErr == .success else {
+            operatorNotice = "Could not apply display arrangement (error \(finishErr.rawValue))."
+            return false
+        }
+
+        refreshConnectedDisplays()
+        refreshAudienceOutputStatus()
+        statusBanner = "Updated macOS display arrangement."
+        return true
+    }
+
+    /// Displays translucent, non-activating HUD overlays centered on every physical monitor for ~2.4 seconds.
+    public func identifyPhysicalScreens() {
+        dismissIdentifyPanels(animated: false)
+        refreshConnectedDisplays()
+
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return }
+
+        let displays = connectedDisplays
+        let effectiveTargetID: UInt32 = {
+            if audienceDisplayID != 0 { return audienceDisplayID }
+            return displays.first(where: { !$0.isPrimary })?.id ?? 0
+        }()
+
+        var created: [NSPanel] = []
+        for (idx, screen) in screens.enumerated() {
+            let info = idx < displays.count ? displays[idx] : nil
+            let displayID = info?.id ?? 0
+            let isLiveHere = audienceOutputStatus.isOpen && audienceOutputStatus.displayID == displayID && displayID != 0
+            let isTargeted = (displayID != 0 && displayID == effectiveTargetID)
+
+            let roleLabel: String
+            let accent: Color
+            if isLiveHere {
+                roleLabel = "AUDIENCE LIVE"
+                accent = BrandTokens.Semantic.tallyPreview.swiftUIColor
+            } else if isTargeted {
+                roleLabel = "AUDIENCE TARGET"
+                accent = BrandTokens.BrandAccents.prismCyan.swiftUIColor
+            } else if idx == 0 {
+                roleLabel = "MAIN CONSOLE"
+                accent = BrandTokens.BrandAccents.prismIndigo.swiftUIColor
+            } else {
+                roleLabel = "EXTERNAL DISPLAY"
+                accent = BrandTokens.Semantic.scriptureAmber.swiftUIColor
+            }
+
+            let panelSize = NSSize(width: 360, height: 196)
+            let frame = NSRect(
+                x: screen.frame.midX - panelSize.width * 0.5,
+                y: screen.frame.midY - panelSize.height * 0.5,
+                width: panelSize.width,
+                height: panelSize.height
+            )
+
+            let panel = NSPanel(
+                contentRect: frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.level = .screenSaver
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.alphaValue = 0.0
+
+            let hud = ScreenIdentifyHudView(
+                displayNumber: idx + 1,
+                displayName: info?.localizedName ?? screen.localizedName,
+                specsText: info?.specsLabel ?? "\(Int(screen.frame.width))×\(Int(screen.frame.height))",
+                roleLabel: roleLabel,
+                accentColor: accent
+            )
+            panel.contentView = NSHostingView(rootView: hud)
+            panel.orderFrontRegardless()
+            created.append(panel)
+        }
+
+        identifyPanels = created
+        isIdentifyingScreens = true
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            for p in created { p.animator().alphaValue = 1.0 }
+        }
+
+        identifyDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_300_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.dismissIdentifyPanels(animated: true)
+        }
+    }
+
+    public func dismissIdentifyPanels(animated: Bool) {
+        identifyDismissTask?.cancel()
+        identifyDismissTask = nil
+        let panels = identifyPanels
+        identifyPanels = []
+        isIdentifyingScreens = false
+        guard !panels.isEmpty else { return }
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.32
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                for p in panels { p.animator().alphaValue = 0.0 }
+            }, completionHandler: {
+                Task { @MainActor in
+                    for p in panels { p.orderOut(nil) }
+                }
+            })
+        } else {
+            for p in panels { p.orderOut(nil) }
         }
     }
 
@@ -2058,6 +2344,7 @@ public final class EngineStore: ObservableObject {
         guard let core else { return }
         if prezent_set_active_preview_screen(core, screenId) == PREZENT_OK {
             activePreviewScreenId = screenId
+            refreshScreenWarp(for: screenId)
             syncSnapshot()
             presentGPUFrame()
         }
@@ -2629,24 +2916,56 @@ public final class EngineStore: ObservableObject {
     }
 
     // Phase 5: Edge Blend/Warp, Hardware Recording/RTMP, Live Captions, RTL/i18n & C ABI Plugins
-    public func applyEdgeBlend(left: Double, right: Double) {
-        guard let core else { return }
+    public func loadScreenWarp(for screenId: String) -> ScreenWarpModel {
+        guard let core else { return .identity }
         var cfg = PrezentScreenWarpConfig()
-        _ = prezent_get_screen_warp(core, activePreviewScreenId, &cfg)
-        cfg.blend_left = Float(left)
-        cfg.blend_right = Float(right)
+        guard prezent_get_screen_warp(core, screenId, &cfg) == PREZENT_OK else {
+            return .identity
+        }
+        return ScreenWarpModel(cConfig: cfg)
+    }
+
+    public func refreshScreenWarp(for screenId: String? = nil) {
+        let sid = screenId ?? activePreviewScreenId
+        let loaded = loadScreenWarp(for: sid)
+        screenWarp = loaded
+        blendLeft = loaded.blendLeft
+        blendRight = loaded.blendRight
+        screenWarpRevision &+= 1
+    }
+
+    public func applyScreenWarp(_ warp: ScreenWarpModel, for screenId: String? = nil) {
+        guard let core else { return }
+        let sid = screenId ?? activePreviewScreenId
+        let sanitized = warp.sanitized()
+        var cfg = sanitized.toCConfig(screenId: sid)
         if prezent_set_screen_warp(core, &cfg) == PREZENT_OK {
-            blendLeft = left
-            blendRight = right
+            if sid == activePreviewScreenId {
+                screenWarp = sanitized
+                blendLeft = sanitized.blendLeft
+                blendRight = sanitized.blendRight
+            }
             presentGPUFrame()
         }
     }
 
-    public func resetScreenWarp() {
+    public func applyEdgeBlend(left: Double, right: Double) {
+        var next = loadScreenWarp(for: activePreviewScreenId)
+        next.blendLeft = left
+        next.blendRight = right
+        applyScreenWarp(next, for: activePreviewScreenId)
+    }
+
+    public func resetScreenWarp(for screenId: String? = nil) {
         guard let core else { return }
-        _ = prezent_reset_screen_warp(core, activePreviewScreenId)
-        blendLeft = 0.0
-        blendRight = 0.0
+        let sid = screenId ?? activePreviewScreenId
+        _ = prezent_reset_screen_warp(core, sid)
+        if sid == activePreviewScreenId {
+            screenWarp = .identity
+            blendLeft = 0.0
+            blendRight = 0.0
+            screenWarpRevision &+= 1
+        }
         presentGPUFrame()
     }
 

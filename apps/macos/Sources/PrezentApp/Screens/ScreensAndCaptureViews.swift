@@ -96,7 +96,13 @@ public struct ConfigureScreensView: View {
                             .help("Multi-output screen topologies (Mirror, Grouped, Virtual) are not yet implemented; output runs on the single selected display below.")
                         }
 
-                        audienceDisplayCard
+                        DisplayArrangementStageView(store: store)
+
+                        OutputGeometryStageView(
+                            store: store,
+                            selectedScreenId: $selectedScreenId,
+                            showScreenPicker: false
+                        )
 
                         // Hardware / Virtual Output Card
                         VStack(alignment: .leading, spacing: 10) {
@@ -153,49 +159,6 @@ public struct ConfigureScreensView: View {
                         .padding(12)
                         .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
                         .cornerRadius(8)
-
-                        // Edge Blending & Corner-Pin Warp Card
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Label("EDGE BLENDING & CORNER-PIN WARP", systemImage: "rectangle.split.2x1.fill")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                                Spacer()
-                                BoothIconButton(systemImage: "arrow.counterclockwise", label: "Reset", tooltip: "Reset Edge Blend & Warp") {
-                                    store.resetScreenWarp()
-                                }
-                            }
-
-                            HStack(spacing: 12) {
-                                Text("Left Blend \(Int(store.blendLeft * 100))%")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .frame(width: 105, alignment: .leading)
-                                Slider(value: Binding(
-                                    get: { store.blendLeft },
-                                    set: { store.applyEdgeBlend(left: $0, right: store.blendRight) }
-                                ), in: 0...0.35)
-                            }
-
-                            HStack(spacing: 12) {
-                                Text("Right Blend \(Int(store.blendRight * 100))%")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .frame(width: 105, alignment: .leading)
-                                Slider(value: Binding(
-                                    get: { store.blendRight },
-                                    set: { store.applyEdgeBlend(left: store.blendLeft, right: $0) }
-                                ), in: 0...0.35)
-                            }
-
-                            Toggle("Cinema Mask (Layer 8)", isOn: Binding(
-                                get: { store.isMaskEnabled },
-                                set: { store.setMaskEnabled($0) }
-                            ))
-                            .toggleStyle(.switch)
-                            .font(.system(size: 12))
-                        }
-                        .padding(12)
-                        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
-                        .cornerRadius(8)
                     }
                     .padding(16)
                 }
@@ -203,69 +166,10 @@ public struct ConfigureScreensView: View {
             }
         }
         .prezentAppearance(store: store)
-        .frame(width: 800, height: 520)
+        .frame(width: 940, height: 660)
         .onAppear {
             if let first = store.screens.first { selectedScreenId = first.id }
         }
-    }
-
-    /// Which physical display the audience output opens on. The operator picks it here instead of
-    /// the renderer guessing "the second screen".
-    private var audienceDisplayCard: some View {
-        let displays = store.attachedDisplays()
-        let status = store.audienceOutputStatus
-        let statusText: String
-        let statusColor: Color
-        if !status.isOpen {
-            statusText = "Off"
-            statusColor = BrandTokens.Surface.textMuted.swiftUIColor
-        } else if !status.displayConnected {
-            statusText = "Display disconnected"
-            statusColor = BrandTokens.Semantic.tallyLive.swiftUIColor
-        } else {
-            statusText = status.displayName.isEmpty ? "Live" : "Live on \(status.displayName)"
-            statusColor = BrandTokens.Semantic.tallyPreview.swiftUIColor
-        }
-        return VStack(alignment: .leading, spacing: 10) {
-            Label("AUDIENCE OUTPUT DISPLAY", systemImage: "tv")
-                .font(.system(size: 10.5, weight: .bold))
-                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-
-            HStack {
-                Text("Show audience output on")
-                    .font(.system(size: 12))
-                Spacer()
-                Picker("", selection: $store.audienceDisplayID) {
-                    Text("Automatic (first external display)").tag(UInt32(0))
-                    ForEach(displays) { display in
-                        Text(display.isPrimary ? "\(display.name) — this Mac’s main display" : display.name)
-                            .tag(display.id)
-                    }
-                    if store.audienceDisplayID != 0, !displays.contains(where: { $0.id == store.audienceDisplayID }) {
-                        Text("Previously chosen display (not connected)").tag(store.audienceDisplayID)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 320)
-            }
-
-            HStack {
-                Text("Audience output")
-                    .font(.system(size: 12))
-                Spacer()
-                Text(statusText)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(statusColor)
-            }
-
-            Text("\(displays.count) display\(displays.count == 1 ? "" : "s") connected. A change applies the next time the audience output is turned on (⌘1).")
-                .font(.system(size: 10.5))
-                .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(12)
-        .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
-        .cornerRadius(8)
     }
 
     private func screenListRow(_ screen: ScreenModel) -> some View {
@@ -299,7 +203,6 @@ public struct EditLooksView: View {
     @ObservedObject var store: EngineStore
     @Environment(\.dismiss) private var dismiss
     @State private var selectedLookId: String = ""
-    @State private var identifyScreens: Bool = false
 
     private let layers: [(name: String, icon: String, flag: UInt32)] = [
         ("Mask",          "theatermask.and.paintbrush", UInt32(PREZENT_LAYER_MASK.rawValue)),
@@ -322,11 +225,15 @@ public struct EditLooksView: View {
                 Text("Audience Looks")
                     .font(.system(size: 15, weight: .bold))
                 Spacer()
-                Toggle("Identify Screens", isOn: $identifyScreens)
-                    .toggleStyle(.switch)
-                    .font(.system(size: 11.5))
-                    .disabled(true)
-                    .help("On-screen display identification overlay is not yet implemented.")
+                BoothIconButton(
+                    systemImage: "viewfinder",
+                    label: store.isIdentifyingScreens ? "Identifying…" : "Identify Screens",
+                    tooltip: "Flash display numbers and roles on every connected screen",
+                    tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+                    isActive: store.isIdentifyingScreens
+                ) {
+                    store.identifyPhysicalScreens()
+                }
                 BoothIconButton(systemImage: "xmark", tooltip: "Close") { dismiss() }
             }
             .padding(12)
