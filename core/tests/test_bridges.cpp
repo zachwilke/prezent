@@ -560,14 +560,14 @@ void test_caption_buffer_is_bounded() {
         }
     }
 
-    prezent::production::LiveCaptionBuffer small;
-    small.push("  hello world  ", true);
-    small.push("again", false);
-    EXPECT_EQ(small.formatted_two_line_window(), "hello world again");
-    small.push("   ", true); // whitespace-only updates are ignored
-    EXPECT_EQ(small.formatted_two_line_window(), "hello world again");
-    small.clear();
-    EXPECT_EQ(small.formatted_two_line_window(), "");
+    prezent::production::LiveCaptionBuffer compact_buf;
+    compact_buf.push("  hello world  ", true);
+    compact_buf.push("again", false);
+    EXPECT_EQ(compact_buf.formatted_two_line_window(), "hello world again");
+    compact_buf.push("   ", true); // whitespace-only updates are ignored
+    EXPECT_EQ(compact_buf.formatted_two_line_window(), "hello world again");
+    compact_buf.clear();
+    EXPECT_EQ(compact_buf.formatted_two_line_window(), "");
 }
 
 // ---------------------------------------------------------------------------------------------
