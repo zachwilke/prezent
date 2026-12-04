@@ -1276,6 +1276,50 @@ public struct OutputGeometryStageView: View {
         }
     }
 
+    // MARK: A/V Sync Test
+
+    private var avSyncCalibrationPanel: some View {
+        let avSyncScreenId = store.avSyncScreenId(preferring: selectedScreenId)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("Room audio delay")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(palette.textPrimary.swiftUIColor)
+                Slider(
+                    value: Binding(
+                        get: { Double(store.coreAudioDelayMs) },
+                        set: { store.setCoreAudioDelayMs(Int($0.rounded())) }
+                    ),
+                    in: 0...500,
+                    step: 1
+                )
+                .frame(minWidth: 160, maxWidth: 260)
+                Stepper(
+                    "\(store.coreAudioDelayMs) ms",
+                    onIncrement: { store.setCoreAudioDelayMs(store.coreAudioDelayMs + 1) },
+                    onDecrement: { store.setCoreAudioDelayMs(store.coreAudioDelayMs - 1) }
+                )
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .fixedSize()
+                Spacer(minLength: 8)
+                Text(String(format: "Device output latency %.1f ms (compensated)", store.avSyncAudioLatencyMs))
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundColor(palette.textSecondary.swiftUIColor)
+            }
+            ScreenPictureDelayControl(store: store, screenId: avSyncScreenId)
+            Text("Adjust the delay until the beep lands on the white flash (needle at 0 ms). Beep heard while the needle is left of 0 = audio early: add delay. Right of 0 = audio late: reduce delay. Judge from the audience position, or film the screen and a speaker at 120–240 fps for a precise check.")
+                .font(.system(size: 10))
+                .foregroundColor(palette.textSecondary.swiftUIColor)
+                .fixedSize(horizontal: false, vertical: true)
+            StreamAudioDelayControl(store: store)
+            Divider().overlay(palette.borderSubtle.swiftUIColor)
+            AvSyncMeasureSection(store: store, screenId: avSyncScreenId)
+        }
+        .padding(8)
+        .background(palette.surfaceCanvas.swiftUIColor)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
     // MARK: Projector Alignment & Broadcast Calibration Utility Strip
 
     private var testPatternCalibrationStrip: some View {
@@ -1389,6 +1433,8 @@ public struct OutputGeometryStageView: View {
                         Button(action: {
                             if kind == .customImage {
                                 store.promptChooseCustomTestPatternImage(screenId: targetScreenId)
+                            } else if kind == .avSync && !selected {
+                                store.requestAvSyncTest(screenId: targetScreenId)
                             } else if selected && kind != .off {
                                 store.setTestPattern(.off, screenId: targetScreenId)
                             } else {
@@ -1428,6 +1474,10 @@ public struct OutputGeometryStageView: View {
                         .help(kind.tooltip)
                     }
                 }
+            }
+
+            if store.isAvSyncTestActive {
+                avSyncCalibrationPanel
             }
         }
         .padding(.horizontal, 10)

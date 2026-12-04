@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreVideo
 import CPrezentCore
 import CPrezentEngine
@@ -38,6 +39,7 @@ public enum PrezentTestPatternKind: Int32, CaseIterable, Identifiable, Hashable 
     case grayscaleRgb = 5
     case safeAreas = 6
     case customImage = 7
+    case avSync = 8
 
     public var id: Int32 { rawValue }
 
@@ -51,6 +53,7 @@ public enum PrezentTestPatternKind: Int32, CaseIterable, Identifiable, Hashable 
         case .grayscaleRgb:  return "Color"
         case .safeAreas:     return "Safe Areas"
         case .customImage:   return "Custom…"
+        case .avSync:        return "A/V Sync"
         }
     }
 
@@ -64,6 +67,7 @@ public enum PrezentTestPatternKind: Int32, CaseIterable, Identifiable, Hashable 
         case .grayscaleRgb:  return "Grayscale & RGB Purity"
         case .safeAreas:     return "Broadcast Safe Areas"
         case .customImage:   return "Custom Calibration Image"
+        case .avSync:        return "A/V Sync (Beep + Flash)"
         }
     }
 
@@ -77,6 +81,7 @@ public enum PrezentTestPatternKind: Int32, CaseIterable, Identifiable, Hashable 
         case .grayscaleRgb:  return "paintpalette"
         case .safeAreas:     return "viewfinder"
         case .customImage:   return "photo"
+        case .avSync:        return "metronome"
         }
     }
 
@@ -90,6 +95,7 @@ public enum PrezentTestPatternKind: Int32, CaseIterable, Identifiable, Hashable 
         case .grayscaleRgb:  return "16-step luminance patches, RGBCMY purity swatches & continuous banding ramps"
         case .safeAreas:     return "93% Action / 90% Title / 80% Sanctuary safe zones, 4:3, 2.39:1 scope & lower-third guide"
         case .customImage:   return "Project a custom PNG/JPEG calibration image through this screen's live warp & blend"
+        case .avSync:        return "Once per second: a white flash on screen and a 1 kHz beep through the main audio output. Adjust the audio delay until they line up."
         }
     }
 
@@ -103,11 +109,12 @@ public enum PrezentTestPatternKind: Int32, CaseIterable, Identifiable, Hashable 
         case .grayscaleRgb:  return "grayscale_rgb_match"
         case .safeAreas:     return "broadcast_safe_areas"
         case .customImage:   return "custom_pattern"
+        case .avSync:        return "av_sync"
         }
     }
 
     public var isProcedural: Bool {
-        rawValue >= 1 && rawValue <= 6
+        (rawValue >= 1 && rawValue <= 6) || self == .avSync
     }
 }
 
@@ -787,6 +794,34 @@ public final class EngineStore: ObservableObject {
     public var hasAnyActiveTestPattern: Bool {
         globalTestPattern != .off || screenTestPatterns.values.contains(where: { $0 != .off })
     }
+
+    public var isAvSyncTestActive: Bool {
+        globalTestPattern == .avSync || screenTestPatterns.values.contains(.avSync)
+    }
+
+    /// Live readout of the A/V sync test (polled by housekeeping only while the test runs).
+    @Published public private(set) var avSyncAudioLatencyMs: Double = 0
+    @Published public private(set) var avSyncBeatCount: UInt64 = 0
+
+    /// Delay of the audio sent to NDI / streams (separate from the room speakers' coreAudioDelayMs).
+    @Published public private(set) var streamAudioDelayMs: Int = 0
+    /// Per-screen picture delay as set (show setting) and as the renderer actually applies it.
+    @Published public private(set) var screenVideoDelayMs: [String: Int] = [:]
+    @Published public private(set) var screenEffectiveVideoDelayMs: [String: Int] = [:]
+
+    // Automatic A/V sync measurement (camera + microphone at an audience seat)
+    @Published public private(set) var avSyncCameras: [AvCaptureDeviceOption] = []
+    @Published public private(set) var avSyncMicrophones: [AvCaptureDeviceOption] = []
+    @Published public var avSyncCameraId: String = ""
+    @Published public var avSyncMicrophoneId: String = ""
+    @Published public private(set) var avSyncMeasurement = AvSyncMeasurementModel()
+    /// Screen the last measurement was started on (its suggestions apply to that screen).
+    @Published public private(set) var avSyncMeasurementScreenId: String = ""
+    /// Problem before the engine could start measuring (no permission, test not showing, …).
+    @Published public private(set) var avSyncMeasurementError: String = ""
+    @Published public private(set) var avSyncCaptureAccessDenied: Bool = false
+    private var avSyncPanelsVisible: Int = 0
+    private var captureDeviceObservers: [NSObjectProtocol] = []
 
     // Reliability status the operator must always be able to see (OperatorStatusViews.swift)
     @Published public private(set) var libraryOpenFailure: LibraryOpenFailureModel?
@@ -1803,7 +1838,12 @@ public final class EngineStore: ObservableObject {
                 self.refreshAudienceOutputStatus()
                 self.refreshMediaTransportState()
                 self.pollRendererNotice()
+                self.refreshAvSyncStatus()
+                self.refreshAvSyncMeasurement()
                 self.uiTickCounter &+= 1
+                if self.uiTickCounter % 3 == 0 {
+                    self.refreshEffectiveVideoDelays()
+                }
                 if self.uiTickCounter % 3 == 0 {
                     // ~1 Hz: a recording/stream that stopped by itself must not keep showing as live.
                     self.refreshPhase5Production()
@@ -1812,6 +1852,190 @@ public final class EngineStore: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         housekeepingTimer = timer
+    }
+
+    private func refreshAvSyncStatus() {
+        guard isAvSyncTestActive, let renderer else { return }
+        var st = PrezentAvSyncStatus()
+        guard prezent_render_get_av_sync_status(renderer, &st) == PREZENT_OK, st.active != 0 else { return }
+        // Publish only on change: this runs at 3 Hz while the test is up.
+        let latency = (st.audio_latency_ms * 10).rounded() / 10
+        if avSyncAudioLatencyMs != latency { avSyncAudioLatencyMs = latency }
+        if avSyncBeatCount != st.beat_count { avSyncBeatCount = st.beat_count }
+        let delay = Int(st.delay_ms)
+        if coreAudioDelayMs != delay { coreAudioDelayMs = delay }
+    }
+
+    /// The A/V sync test beeps through the main (PA) output, so starting it is confirmed first.
+    public func requestAvSyncTest(screenId: String?) {
+        let alert = NSAlert()
+        alert.messageText = "Start the A/V sync test?"
+        alert.informativeText = "Plays a 1 kHz beep through the main audio output once per second (at a low level, controlled by the audio bus fader) and flashes the screen white in time with it. Blackout silences the beep."
+        alert.addButton(withTitle: "Start Test")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        setTestPattern(.avSync, screenId: screenId)
+    }
+
+    /// The screen the A/V sync test is showing on: `preferred` when the test is up there (or on all
+    /// screens), otherwise the first screen running it.
+    public func avSyncScreenId(preferring preferred: String) -> String {
+        if activeTestPattern(for: preferred) == .avSync { return preferred }
+        return screenTestPatterns.first(where: { $0.value == .avSync })?.key ?? preferred
+    }
+
+    // MARK: Per-screen picture delay & stream audio delay
+
+    public func videoDelayMs(for screenId: String) -> Int { screenVideoDelayMs[screenId] ?? 0 }
+    public func effectiveVideoDelayMs(for screenId: String) -> Int { screenEffectiveVideoDelayMs[screenId] ?? 0 }
+
+    /// Refresh rate of the display a screen is assigned to (0 when unknown / not assigned).
+    public func refreshRateHz(forScreen screenId: String) -> Int {
+        guard let index = screenDisplayAssignments[screenId], index >= 0 else { return 0 }
+        let displays = connectedDisplays.isEmpty ? attachedDisplays() : connectedDisplays
+        return displays.first(where: { $0.index == index })?.refreshRateHz ?? 0
+    }
+
+    public func setScreenVideoDelayMs(_ ms: Int, screenId: String) {
+        guard let core, !screenId.isEmpty else { return }
+        _ = prezent_set_screen_video_delay_ms(core, screenId, Int32(max(0, min(500, ms))))
+        let stored = Int(prezent_get_screen_video_delay_ms(core, screenId))
+        if screenVideoDelayMs[screenId] != stored { screenVideoDelayMs[screenId] = stored }
+        presentGPUFrame()
+        refreshEffectiveVideoDelays()
+    }
+
+    public func refreshScreenVideoDelays() {
+        guard let core else { return }
+        var map: [String: Int] = [:]
+        for screen in screens { map[screen.id] = Int(prezent_get_screen_video_delay_ms(core, screen.id)) }
+        if screenVideoDelayMs != map { screenVideoDelayMs = map }
+        refreshEffectiveVideoDelays()
+    }
+
+    /// ~1 Hz from housekeeping: only screens with a delay set (or still applying one) are asked.
+    private func refreshEffectiveVideoDelays() {
+        guard let renderer else { return }
+        var map = screenEffectiveVideoDelayMs
+        for (id, requested) in screenVideoDelayMs where requested > 0 || (map[id] ?? 0) > 0 {
+            map[id] = Int(prezent_render_get_effective_video_delay_ms(renderer, id))
+        }
+        if screenEffectiveVideoDelayMs != map { screenEffectiveVideoDelayMs = map }
+    }
+
+    public func setStreamAudioDelayMs(_ ms: Int) {
+        let clamped = max(0, min(500, ms))
+        streamAudioDelayMs = clamped
+        guard let core else { return }
+        _ = prezent_set_stream_audio_delay_ms(core, Int32(clamped))
+        presentGPUFrame()
+    }
+
+    // MARK: Automatic A/V sync measurement
+
+    /// The measurement panel is on screen: list devices, follow plug/unplug and poll the measurement.
+    public func avSyncPanelDidAppear() {
+        avSyncPanelsVisible += 1
+        refreshCaptureDevices()
+        refreshScreenVideoDelays()
+        refreshAvSyncMeasurement()
+        guard captureDeviceObservers.isEmpty else { return }
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            captureDeviceObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshCaptureDevices() }
+            })
+        }
+    }
+
+    public func avSyncPanelDidDisappear() {
+        avSyncPanelsVisible = max(0, avSyncPanelsVisible - 1)
+    }
+
+    public func refreshCaptureDevices() {
+        var capacity: Int32 = 32
+        var list = [PrezentCaptureDeviceInfo](repeating: PrezentCaptureDeviceInfo(), count: Int(capacity))
+        var total = prezent_render_list_capture_devices(&list, capacity)
+        if total > capacity {
+            capacity = min(total, 256)
+            list = [PrezentCaptureDeviceInfo](repeating: PrezentCaptureDeviceInfo(), count: Int(capacity))
+            total = prezent_render_list_capture_devices(&list, capacity)
+        }
+        let devices = list.prefix(Int(max(0, min(total, capacity)))).map(AvCaptureDeviceOption.init).filter { !$0.id.isEmpty }
+        let cameras = devices.filter(\.isVideo)
+        let mics = devices.filter { !$0.isVideo }
+        if avSyncCameras != cameras { avSyncCameras = cameras }
+        if avSyncMicrophones != mics { avSyncMicrophones = mics }
+        if !cameras.contains(where: { $0.id == avSyncCameraId }) { avSyncCameraId = cameras.first?.id ?? "" }
+        if !mics.contains(where: { $0.id == avSyncMicrophoneId }) { avSyncMicrophoneId = mics.first?.id ?? "" }
+    }
+
+    /// Housekeeping: polled only while a measurement runs or the panel is visible; publishes on change.
+    private func refreshAvSyncMeasurement() {
+        guard let renderer, avSyncPanelsVisible > 0 || avSyncMeasurement.state == .running else { return }
+        var m = PrezentAvSyncMeasurement()
+        guard prezent_render_get_av_sync_measurement(renderer, &m) == PREZENT_OK else { return }
+        let model = AvSyncMeasurementModel(m)
+        if avSyncMeasurement != model { avSyncMeasurement = model }
+    }
+
+    /// Asks macOS for camera and microphone access first (the engine cannot), then starts measuring.
+    public func startAvSyncMeasurement(screenId: String, cameraId: String, micId: String, beats: Int = 10) {
+        avSyncMeasurementError = ""
+        avSyncCaptureAccessDenied = false
+        Task { @MainActor [weak self] in
+            let videoOK = await EngineStore.requestCaptureAccess(for: .video)
+            let audioOK = videoOK ? await EngineStore.requestCaptureAccess(for: .audio) : false
+            guard let self else { return }
+            guard videoOK && audioOK else {
+                self.avSyncCaptureAccessDenied = true
+                self.avSyncMeasurementError = AvSyncText.permissionDenied
+                return
+            }
+            guard let renderer = self.renderer else {
+                self.avSyncMeasurementError = "The graphics engine is not running, so nothing can be measured yet."
+                return
+            }
+            let status = prezent_render_start_av_sync_measurement(renderer, screenId, cameraId, micId, Int32(beats))
+            switch status {
+            case PREZENT_OK:
+                self.avSyncMeasurementScreenId = screenId
+            case PREZENT_ERR_NOT_FOUND:
+                self.avSyncMeasurementError = "Could not start: the A/V Sync test must be showing on this screen (not blacked out), and the camera and microphone must still be connected."
+            case PREZENT_ERR_IO:
+                self.avSyncMeasurementError = "Could not open the camera or microphone. Check it is connected and not in use by another app, and that Prezent is allowed in System Settings > Privacy & Security."
+            default:
+                self.avSyncMeasurementError = "Could not start the measurement (error \(status.rawValue))."
+            }
+            self.refreshAvSyncMeasurement()
+        }
+    }
+
+    private static func requestCaptureAccess(for type: AVMediaType) async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: type) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: type)
+        default: return false
+        }
+    }
+
+    public func openCapturePrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func cancelAvSyncMeasurement() {
+        avSyncMeasurementError = ""
+        guard let renderer else { return }
+        _ = prezent_render_cancel_av_sync_measurement(renderer)
+        refreshAvSyncMeasurement()
+    }
+
+    /// Sets the room audio delay and that screen's picture delay to the measurement's suggestions.
+    public func applyAvSyncMeasurement(screenId: String) {
+        guard avSyncMeasurement.state == .done else { return }
+        setCoreAudioDelayMs(avSyncMeasurement.suggestedAudioDelayMs)
+        setScreenVideoDelayMs(avSyncMeasurement.suggestedVideoDelayMs, screenId: screenId)
     }
 
     /// Problems the renderer hit on its own (video unplayable, camera lost, recording stopped
@@ -6322,6 +6546,8 @@ public final class EngineStore: ObservableObject {
         guard let core else { return }
         coreAudioDelayMs = Int(prezent_get_audio_output_delay_ms(core))
         coreAudioNdiEmbed = prezent_get_audio_ndi_embed(core)
+        streamAudioDelayMs = Int(prezent_get_stream_audio_delay_ms(core))
+        refreshScreenVideoDelays()
         audioMainOutputDelayMs = coreAudioDelayMs
         audioSdiNdiEnabled = coreAudioNdiEmbed
         refreshWorshipPadState()

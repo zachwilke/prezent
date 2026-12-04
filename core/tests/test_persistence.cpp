@@ -537,6 +537,38 @@ void test_deferred_ccli_usage_keeps_the_day_it_was_shown() {
     prezent_engine_destroy(e);
 }
 
+void test_av_delays_persist_per_output() {
+    const std::string path = db_path("av_delays.sqlite3");
+    PrezentEngine* e = prezent_engine_create(path.c_str());
+    EXPECT_TRUE(e != nullptr);
+    if (!e) return;
+    EXPECT_EQ(prezent_get_stream_audio_delay_ms(e), 0);
+    EXPECT_EQ(prezent_get_screen_video_delay_ms(e, "screen_main"), 0);
+    EXPECT_EQ(prezent_set_audio_output_delay_ms(e, 140), PREZENT_OK);
+    EXPECT_EQ(prezent_set_stream_audio_delay_ms(e, 900), PREZENT_OK);         // clamped to 500
+    EXPECT_EQ(prezent_set_screen_video_delay_ms(e, "screen_main", 83), PREZENT_OK);
+    EXPECT_EQ(prezent_set_screen_video_delay_ms(e, "screen_stage", -5), PREZENT_OK);  // clamped to 0
+    EXPECT_EQ(prezent_set_screen_video_delay_ms(e, "", 10), PREZENT_ERR_INVALID_ARG);
+    // Independent outputs: changing one never moves another.
+    EXPECT_EQ(prezent_get_audio_output_delay_ms(e), 140);
+    EXPECT_EQ(prezent_get_stream_audio_delay_ms(e), 500);
+    EXPECT_EQ(prezent_get_screen_video_delay_ms(e, "screen_main"), 83);
+    EXPECT_EQ(prezent_get_screen_video_delay_ms(e, "screen_stage"), 0);
+    const uint64_t rev = prezent_get_state_revision(e);
+    EXPECT_EQ(prezent_set_screen_video_delay_ms(e, "screen_main", 100), PREZENT_OK);
+    EXPECT_TRUE(prezent_get_state_revision(e) != rev);  // renderers notice the change
+    prezent_engine_destroy(e);
+
+    e = prezent_engine_create(path.c_str());
+    EXPECT_TRUE(e != nullptr);
+    if (!e) return;
+    EXPECT_EQ(prezent_get_audio_output_delay_ms(e), 140);
+    EXPECT_EQ(prezent_get_stream_audio_delay_ms(e), 500);
+    EXPECT_EQ(prezent_get_screen_video_delay_ms(e, "screen_main"), 100);
+    EXPECT_EQ(prezent_get_screen_video_delay_ms(e, "screen_stage"), 0);
+    prezent_engine_destroy(e);
+}
+
 void test_deferred_writes_are_flushed_when_the_engine_is_destroyed() {
     const std::string path = db_path("flush_on_destroy.sqlite3");
     PrezentEngine* e = prezent_engine_create(path.c_str());
@@ -2287,6 +2319,7 @@ int main() {
     test_storage_failures_are_not_reported_as_bad_input();
     test_deferred_ccli_usage_keeps_the_day_it_was_shown();
     test_deferred_writes_are_flushed_when_the_engine_is_destroyed();
+    test_av_delays_persist_per_output();
     test_second_engine_on_the_same_library_fails_fast();
     test_open_failures_are_explained_and_quarantine_keeps_the_evidence();
     test_create_error_codes_classify_every_failure();

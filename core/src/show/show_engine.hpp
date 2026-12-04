@@ -303,6 +303,13 @@ public:
     PrezentStatus update_audio_bus(const std::string& bus_id, int32_t channel_start, int32_t channel_count, float gain_db, bool muted);
     PrezentStatus set_audio_output_delay_ms(int32_t delay_ms);
     int32_t audio_output_delay_ms() const;
+    // Delay of the audio embedded in the NDI program feed. Independent of the room-speaker delay above:
+    // the stream's video is not delayed by the projector, so it must not inherit that compensation.
+    PrezentStatus set_stream_audio_delay_ms(int32_t delay_ms);
+    int32_t stream_audio_delay_ms() const;
+    // Per-screen picture delay (0..500 ms), applied by the renderer to that screen's output only.
+    PrezentStatus set_screen_video_delay_ms(const std::string& screen_id, int32_t delay_ms);
+    int32_t screen_video_delay_ms(const std::string& screen_id) const;
     PrezentStatus set_audio_ndi_embed(bool enabled);
     bool audio_ndi_embed() const;
     PrezentStatus start_worship_pad(const std::string& key_name, float volume, int32_t crossfade_ms, const std::string& bus_id);
@@ -479,6 +486,8 @@ private:
     static std::string hash_booth_pin(std::string_view pin);
 
     static constexpr const char* kAudioDelayMsSetting = "audio_output_delay_ms";
+    static constexpr const char* kStreamAudioDelayMsSetting = "stream_audio_delay_ms";
+    static constexpr const char* kScreenVideoDelayPrefix = "screen_video_delay_ms:";
     static constexpr const char* kAudioNdiEmbedSetting = "audio_ndi_embed";
     static constexpr const char* kServiceIntervalsSetting = "service_intervals_v1";
     static constexpr const char* kTransitionKindSetting = "live_transition_kind";
@@ -580,6 +589,9 @@ private:
 
     // ABI v15: Multi-Bus Audio Delay / NDI Embed, Worship Pad Synth, PCO Loopback OAuth & Service Intervals
     int32_t audio_output_delay_ms_ = 0;
+    int32_t stream_audio_delay_ms_ = 0;
+    // Read by the renderer every frame: kept in memory, never a database query on the live path.
+    std::unordered_map<std::string, int32_t> screen_video_delay_ms_;
     bool audio_ndi_embed_ = false;
     mutable audio::WorshipPadSynth worship_pad_;
     ecosystem::PcoOAuthListener pco_oauth_listener_;

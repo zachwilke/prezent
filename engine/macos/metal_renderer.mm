@@ -1,5 +1,9 @@
 #import "prezent_render_c.h"
 #import "av_audio_sync.hpp"
+#import "av_sync_test.hpp"
+#import "av_sync_measure.hpp"
+#import "video_delay_ring.hpp"
+#include <mach/mach_time.h>
 #import "hap_decoder.hpp"
 #import "overlay_cache.hpp"
 #import "test_pattern_generator.hpp"
@@ -20,6 +24,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -456,6 +461,7 @@ struct LayerUniforms {
     float blend_gamma;
     float black_lift;
     float2 slide_offset;
+    float4 avsync_params; // x = phase_ms [-500..+500], y = flash [0..1], z = frame_60 [0..59], w = 1 test / 2 measurement flash
 };
 
 vertex QuadVertexOut prezent_fullscreen_vs(
@@ -526,6 +532,55 @@ fragment float4 prezent_layer_blit_fs(
         float y  = c.a;
         c = float4(clamp(float3(y + co - cg, y + cg, y - co - cg), 0.0, 1.0), 1.0);
     }
+    if (u.avsync_params.w > 1.5) {
+        // Automatic A/V measurement: the whole picture is black, or white at the flash strength, so a camera
+        // sees one sharp edge per beat (no plate, no vernier).
+        c = float4(float3(clamp(u.avsync_params.y, 0.0, 1.0)), 1.0);
+    } else if (u.avsync_params.w > 0.5) {
+        float phase_ms = u.avsync_params.x;
+        float flash = clamp(u.avsync_params.y, 0.0, 1.0);
+        float2 uv = in.uv;
+        // 1. Center 0 ms optical flash target box + outer screen strobe border
+        if (flash > 0.01) {
+            if (uv.x >= 0.344 && uv.x <= 0.656 && uv.y >= 0.206 && uv.y <= 0.414) {
+                c.rgb = mix(c.rgb, float3(1.0, 1.0, 1.0), flash);
+            }
+            if (uv.x < 0.011 || uv.x > 0.989 || uv.y < 0.018 || uv.y > 0.982) {
+                c.rgb = mix(c.rgb, float3(1.0, 1.0, 1.0), flash * 0.92);
+            }
+        }
+        // 2. Sweeping sub-pixel millisecond vernier bar (-500 ms .. +500 ms -> UV x: 0.08 .. 0.92)
+        float u_bar = 0.5 + (clamp(phase_ms, -500.0, 500.0) / 500.0) * 0.42;
+        if (uv.y >= 0.502 && uv.y <= 0.698) {
+            float dx = abs(uv.x - u_bar);
+            float core = 1.0 - smoothstep(0.0022, 0.0046, dx);
+            float glow = (1.0 - smoothstep(0.004, 0.016, dx)) * 0.42;
+            float3 bar_col = mix(float3(0.133, 0.875, 0.985), float3(1.0, 0.96, 0.82), flash);
+            c.rgb = mix(c.rgb, bar_col, clamp(core + glow, 0.0, 1.0));
+        }
+        // Top & bottom vernier pointer carets
+        if (uv.y >= 0.486 && uv.y < 0.502) {
+            float t = (0.502 - uv.y) / 0.016;
+            if (abs(uv.x - u_bar) <= (0.002 + t * 0.009)) {
+                c.rgb = mix(float3(0.133, 0.875, 0.985), float3(1.0, 1.0, 1.0), flash);
+            }
+        }
+        // 3. 60 fps discrete frame-stepper cell highlight (-250 ms .. +250 ms -> 30 cells)
+        if (uv.x >= 0.08 && uv.x <= 0.92 && uv.y >= 0.774 && uv.y <= 0.846) {
+            float norm_x = (uv.x - 0.08) / 0.84;
+            float cell_idx = floor(norm_x * 30.0);
+            float active_cell = floor(((phase_ms + 250.0) / 500.0) * 30.0);
+            if (phase_ms >= -250.0 && phase_ms < 250.0 && abs(cell_idx - active_cell) < 0.5) {
+                float cell_local = fract(norm_x * 30.0);
+                if (cell_local > 0.10 && cell_local < 0.90) {
+                    float3 cell_col = (abs(active_cell - 15.0) < 0.5)
+                        ? float3(1.0, 0.92, 0.35)
+                        : float3(0.133, 0.827, 0.933);
+                    c.rgb = mix(c.rgb, cell_col, 0.90);
+                }
+            }
+        }
+    }
     float blend = compute_blend_mask(in.uv, u);
     // Premultiplied alpha pipeline (SRC=ONE, DST=ONE_MINUS_SRC_ALPHA): scale BOTH rgb and a by opacity!
     float alpha_scale = u.opacity * blend;
@@ -567,6 +622,7 @@ struct LayerUniforms {
     float blend_gamma;
     float black_lift;
     float slide_offset[2];
+    float avsync_params[4];
 };
 
 void write_cstr(char* dst, size_t cap, std::string_view src) {
@@ -953,7 +1009,7 @@ int32_t resolve_audience_display(const std::vector<uint32_t>& ids, uint32_t targ
 
 #ifdef PREZENT_ENABLE_TEST_HOOKS
 // Test-only fault injection (see prezent_render_testing_inject_failure): remaining forced failures per site.
-enum { kFaultInitMetal = 0, kFaultOverlayTexture = 1, kFaultLoaderStall = 2, kFaultSiteCount = 3 };
+enum { kFaultInitMetal = 0, kFaultOverlayTexture = 1, kFaultLoaderStall = 2, kFaultDelayRing = 3, kFaultSiteCount = 4 };
 std::atomic<int32_t> g_injected_faults[kFaultSiteCount];
 
 // Test-only: keeps a media load "in flight" the way a file on a dead network share does.
@@ -973,7 +1029,7 @@ bool consume_injected_fault(int site) {
     return false;
 }
 #else
-enum { kFaultInitMetal = 0, kFaultOverlayTexture = 1, kFaultLoaderStall = 2, kFaultSiteCount = 3 };
+enum { kFaultInitMetal = 0, kFaultOverlayTexture = 1, kFaultLoaderStall = 2, kFaultDelayRing = 3, kFaultSiteCount = 4 };
 inline void stall_while_injected() {}
 inline bool has_injected_fault(int) { return false; }
 inline bool consume_injected_fault(int) { return false; }
@@ -1493,6 +1549,19 @@ struct MacAudioPlaylistPlayer {
     ~MacAudioPlaylistPlayer() { stop(); }
 };
 
+// Converts a host time (mach_absolute_time ticks: CoreAudio mHostTime, CMClockGetHostTimeClock, CVTimeStamp)
+// to the std::chrono::steady_clock timeline in ns. They are NOT the same clock: libc++'s steady_clock on Apple
+// is mach_continuous_time, which keeps counting while the Mac sleeps, and host time does not, so after any
+// sleep since boot the two differ by the total time asleep. Real-time safe (two commpage reads).
+static int64_t mac_host_time_to_steady_ns(uint64_t host_time, uint64_t timebase_numer, uint64_t timebase_denom) noexcept {
+    const uint64_t host_now = mach_absolute_time();
+    const int64_t steady_now = prezent::av::AvSyncClock::now_ns();
+    if (timebase_denom == 0) return steady_now;
+    const __int128 dt_ticks = static_cast<__int128>(host_time) - static_cast<__int128>(host_now);
+    return steady_now + static_cast<int64_t>((dt_ticks * static_cast<__int128>(timebase_numer)) /
+                                             static_cast<__int128>(timebase_denom));
+}
+
 // Tier 2.3: Real-Time CoreAudio (AVAudioEngine) Multi-Bus Worship Pad + A/V Delay + Optional NDI Audio Output
 // Boots lazily ONLY when a worship pad is active and shuts down after fade-out completes (~0% idle CPU).
 struct MacWorshipPadAudioEngine {
@@ -1502,14 +1571,31 @@ struct MacWorshipPadAudioEngine {
         std::atomic<int32_t> channel_count{2};
         std::atomic<float> gain_lin{1.0f};
         std::atomic<bool> muted{false};
-        std::atomic<int32_t> delay_ms{0};
+        std::atomic<int32_t> delay_ms{0};         // room speakers
+        std::atomic<int32_t> stream_delay_ms{0};  // NDI-embedded copy
         std::atomic<bool> ndi_embed{false};
         std::atomic<bool> pad_active{false};
+        std::atomic<bool> av_sync_active{false};
+        std::atomic<bool> av_sync_blackout{false};
+        std::atomic<int64_t> av_sync_epoch_ns{0};
+        std::atomic<int64_t> output_latency_ns{12000000LL};
         std::atomic<uint32_t> silent_callbacks{0};
-        // Audio-thread-only delay ring buffer & scratch (zero allocations after init)
-        prezent::av::AudioDelayLine delay_line;
+        // Audio-thread-only delay ring buffers & scratch (zero allocations after init)
+        // The NDI copy is tapped BEFORE the room delay and gets its own (stream) delay: the stream's picture
+        // has none of the projector latency the room delay compensates.
+        prezent::av::AudioDelayLine delay_line;              // pads -> room
+        prezent::av::AudioDelayLine stream_delay_line;       // pads -> NDI
+        prezent::av::AudioDelayLine sync_delay_line;         // pip -> room
+        prezent::av::AudioDelayLine sync_stream_delay_line;  // pip -> NDI
+        prezent::av::AudioDelayLine sync_no_delay;           // never prepared: the synth then skips its own delay
+        prezent::av::AvSyncAudioSynth sync_synth;
         prezent::av::SmoothGainRamp gain_ramp;
         std::vector<float> stereo_scratch;
+        std::vector<float> ndi_scratch;
+        std::vector<float> sync_scratch;
+        std::vector<float> sync_stream_scratch;
+        bool ndi_was_on = false;   // audio thread only
+        bool sync_was_on = false;  // audio thread only
         std::atomic<bool> config_changed{false};
     };
 
@@ -1519,10 +1605,14 @@ struct MacWorshipPadAudioEngine {
     std::shared_ptr<SharedRenderState> state = std::make_shared<SharedRenderState>();
     bool running = false;
 
-    void sync(PrezentEngine* core) {
+    double measured_output_latency_ms() const noexcept {
+        return static_cast<double>(state->output_latency_ns.load(std::memory_order_acquire)) * 1e-6;
+    }
+
+    void sync(PrezentEngine* core, bool av_sync_on = false, int64_t av_sync_epoch = 0, bool blackout = false) {
         if (!core) return;
         PrezentWorshipPadState pad{};
-        if (prezent_get_worship_pad_state(core, &pad) != PREZENT_OK) return;
+        const bool have_pad = (prezent_get_worship_pad_state(core, &pad) == PREZENT_OK && pad.active != 0);
 
         int32_t ch_start = 1, ch_count = 2;
         float gain_db = 0.0f;
@@ -1545,17 +1635,23 @@ struct MacWorshipPadAudioEngine {
         state->gain_lin.store(std::pow(10.0f, std::clamp(gain_db, -60.0f, 18.0f) / 20.0f), std::memory_order_release);
         state->muted.store(muted, std::memory_order_release);
         state->delay_ms.store(prezent_get_audio_output_delay_ms(core), std::memory_order_release);
+        state->stream_delay_ms.store(prezent_get_stream_audio_delay_ms(core), std::memory_order_release);
         state->ndi_embed.store(prezent_get_audio_ndi_embed(core), std::memory_order_release);
-        state->pad_active.store(pad.active != 0, std::memory_order_release);
+        state->pad_active.store(have_pad, std::memory_order_release);
+        state->av_sync_active.store(av_sync_on, std::memory_order_release);
+        state->av_sync_blackout.store(blackout, std::memory_order_release);
+        state->av_sync_epoch_ns.store(av_sync_on ? av_sync_epoch : 0, std::memory_order_release);
+
+        const bool want_running = have_pad || av_sync_on;
 
         // Hot-swap recovery: rebuild AVAudioEngine cleanly if hardware device or sample rate changed.
         if (running && state->config_changed.exchange(false, std::memory_order_acq_rel)) {
             stop();
-            if (pad.active != 0) start();
+            if (want_running) start();
             return;
         }
 
-        if (pad.active != 0) {
+        if (want_running) {
             state->silent_callbacks.store(0, std::memory_order_release);
             if (!running) start();
         } else if (running && state->silent_callbacks.load(std::memory_order_acquire) > 120) {
@@ -1573,20 +1669,37 @@ struct MacWorshipPadAudioEngine {
             }
             const double sr = outFmt.sampleRate;
             const uint32_t out_ch = static_cast<uint32_t>(outFmt.channelCount);
+            const double lat_sec = [eng.outputNode presentationLatency];
+            const int64_t lat_ns = (lat_sec > 0.0005 && lat_sec < 0.25)
+                ? static_cast<int64_t>(std::llround(lat_sec * 1e9))
+                : 12000000LL;
+            state->output_latency_ns.store(lat_ns, std::memory_order_release);
             state->delay_line.prepare(sr, 2, 500);
+            state->stream_delay_line.prepare(sr, 2, 500);
+            state->sync_delay_line.prepare(sr, 2, 500);
+            state->sync_stream_delay_line.prepare(sr, 2, 500);
+            state->sync_synth.reset();
             state->gain_ramp.prepare(sr, 15.0);
             state->gain_ramp.snap_to_zero();
             state->stereo_scratch.assign(4096 * 2, 0.0f);
+            state->ndi_scratch.assign(4096 * 2, 0.0f);
+            state->sync_scratch.assign(4096 * 2, 0.0f);
+            state->sync_stream_scratch.assign(4096 * 2, 0.0f);
+            state->ndi_was_on = false;
+            state->sync_was_on = false;
             state->config_changed.store(false, std::memory_order_release);
 
             std::shared_ptr<SharedRenderState> st = state;
+            mach_timebase_info_data_t tb{};
+            mach_timebase_info(&tb);
+            const uint64_t timebase_numer = tb.numer;
+            const uint64_t timebase_denom = tb.denom;
             AVAudioSourceNode* node = [[AVAudioSourceNode alloc]
                 initWithFormat:outFmt
                    renderBlock:^OSStatus(BOOL* isSilence,
                                          const AudioTimeStamp* timestamp,
                                          AVAudioFrameCount frameCount,
                                          AudioBufferList* outputData) {
-                (void)timestamp;
                 if (!outputData || frameCount == 0) return noErr;
                 PrezentEngine* c = st->core.load(std::memory_order_acquire);
                 const int32_t frames = static_cast<int32_t>(std::min<uint32_t>(frameCount, 4096u));
@@ -1597,13 +1710,62 @@ struct MacWorshipPadAudioEngine {
 
                 float* stereo = st->stereo_scratch.data();
                 prezent_render_worship_pad_pcm(c, stereo, frames, static_cast<int32_t>(sr));
+                const size_t n_samples = static_cast<size_t>(frames) * 2u;
 
                 const int32_t d_ms = std::clamp(st->delay_ms.load(std::memory_order_acquire), 0, 500);
+                const int32_t s_ms = std::clamp(st->stream_delay_ms.load(std::memory_order_acquire), 0, 500);
+                const bool want_ndi = st->ndi_embed.load(std::memory_order_acquire);
+                float* ndi = st->ndi_scratch.data();
+                if (want_ndi) {
+                    std::memcpy(ndi, stereo, n_samples * sizeof(float));
+                    st->stream_delay_line.process_interleaved(ndi, static_cast<size_t>(frames), s_ms);
+                } else if (st->ndi_was_on) {
+                    // Off: nothing stale may be sent when it comes back on.
+                    st->stream_delay_line.clear();
+                    st->sync_stream_delay_line.clear();
+                }
+                st->ndi_was_on = want_ndi;
                 st->delay_line.process_interleaved(stereo, static_cast<size_t>(frames), d_ms);
 
+                // A/V sync calibration pip, through its own copies of the room and stream delays, mixed in BEFORE
+                // the bus gain so the operator's fader and mute control it like any other program audio.
+                const bool sync_on = st->av_sync_active.load(std::memory_order_acquire);
+                const bool sync_blackout = st->av_sync_blackout.load(std::memory_order_acquire);
+                if (sync_on && !sync_blackout) {
+                    const int64_t ep = st->av_sync_epoch_ns.load(std::memory_order_acquire);
+                    const int64_t hw_lat_ns = st->output_latency_ns.load(std::memory_order_acquire);
+                    // The render timestamp says when this buffer starts playing (before device latency); fall
+                    // back to "now" when the host time is not valid.
+                    int64_t buffer_host_ns = prezent::av::AvSyncClock::now_ns();
+                    if (timestamp && (timestamp->mFlags & kAudioTimeStampHostTimeValid) != 0) {
+                        buffer_host_ns = mac_host_time_to_steady_ns(timestamp->mHostTime, timebase_numer, timebase_denom);
+                    }
+                    // Rendered ONCE per callback (the synth advances its clock), undelayed, then delayed per path.
+                    float* sync_buf = st->sync_scratch.data();
+                    st->sync_synth.render_stereo(
+                        sync_buf, static_cast<size_t>(frames), sr,
+                        ep, buffer_host_ns, hw_lat_ns, 0, st->sync_no_delay);
+                    if (want_ndi) {
+                        float* sync_stream = st->sync_stream_scratch.data();
+                        std::memcpy(sync_stream, sync_buf, n_samples * sizeof(float));
+                        st->sync_stream_delay_line.process_interleaved(sync_stream, static_cast<size_t>(frames), s_ms);
+                        for (size_t i = 0; i < n_samples; ++i) ndi[i] += sync_stream[i];
+                    }
+                    st->sync_delay_line.process_interleaved(sync_buf, static_cast<size_t>(frames), d_ms);
+                    for (size_t i = 0; i < n_samples; ++i) stereo[i] += sync_buf[i];
+                    st->sync_was_on = true;
+                } else if (st->sync_was_on) {
+                    st->sync_synth.reset();
+                    st->sync_delay_line.clear();
+                    st->sync_stream_delay_line.clear();
+                    st->sync_was_on = false;
+                }
+
+                // One gain value per sample for both paths: the stream hears exactly what the room hears.
                 const bool is_muted = st->muted.load(std::memory_order_acquire);
                 const float target_gain = is_muted ? 0.0f : st->gain_lin.load(std::memory_order_acquire);
                 float peak = 0.0f;
+                float ndi_peak = 0.0f;
                 for (int32_t i = 0; i < frames; ++i) {
                     const float g = st->gain_ramp.next(target_gain);
                     const float l = prezent::av::soft_limit_sample(stereo[i * 2 + 0] * g);
@@ -1611,8 +1773,17 @@ struct MacWorshipPadAudioEngine {
                     stereo[i * 2 + 0] = l;
                     stereo[i * 2 + 1] = r;
                     peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
+                    if (want_ndi) {
+                        const float nl = prezent::av::soft_limit_sample(ndi[i * 2 + 0] * g);
+                        const float nr = prezent::av::soft_limit_sample(ndi[i * 2 + 1] * g);
+                        ndi[i * 2 + 0] = nl;
+                        ndi[i * 2 + 1] = nr;
+                        ndi_peak = std::max(ndi_peak, std::max(std::fabs(nl), std::fabs(nr)));
+                    }
                 }
-                if (peak < 1e-5f && !st->pad_active.load(std::memory_order_acquire)) {
+
+                // The stream's delayed tail still counts as activity.
+                if (std::max(peak, ndi_peak) < 1e-5f && !st->pad_active.load(std::memory_order_acquire) && !sync_on) {
                     st->silent_callbacks.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     st->silent_callbacks.store(0, std::memory_order_relaxed);
@@ -1651,8 +1822,8 @@ struct MacWorshipPadAudioEngine {
                     }
                 }
 
-                if (st->ndi_embed.load(std::memory_order_acquire) && peak > 1e-5f) {
-                    prezent_ndi_submit_audio_f32(c, stereo, static_cast<int32_t>(sr), 2, frames);
+                if (want_ndi && ndi_peak > 1e-5f) {
+                    prezent_ndi_submit_audio_f32(c, ndi, static_cast<int32_t>(sr), 2, frames);
                 }
                 return noErr;
             }];
@@ -1773,7 +1944,8 @@ PreparedMacVideo prepare_video_asset_background(
 // Each tap owns its own DSP delay/ramp instance so overlapping gapless loop handoffs are 100% data-race-free.
 struct MacVideoAudioControl {
     std::atomic<float> target_gain{0.0f};
-    std::atomic<int32_t> delay_ms{0};
+    std::atomic<int32_t> delay_ms{0};         // room speakers
+    std::atomic<int32_t> stream_delay_ms{0};  // NDI-embedded copy
     std::atomic<bool> ndi_embed{false};
     std::atomic<PrezentEngine*> core{nullptr};
     std::atomic<uint64_t> flush_epoch{0};
@@ -1794,7 +1966,9 @@ struct MacVideoAudioTapInstance {
     double sample_rate = 48000.0;
     uint64_t seen_flush_epoch = 0;
     bool prev_loud_burst = false;
-    prezent::av::AudioDelayLine delay_line;
+    prezent::av::AudioDelayLine delay_line;      // room
+    prezent::av::AudioDelayLine ndi_delay_line;  // stereo NDI copy, tapped before the room delay
+    bool ndi_was_on = false;
     prezent::av::SmoothGainRamp gain_ramp;
     std::vector<float> ndi_stereo;
 };
@@ -1822,6 +1996,8 @@ static void mac_video_tap_prepare(
                      (processingFormat->mBitsPerChannel == 32);
     inst->is_non_interleaved = ((processingFormat->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0);
     inst->delay_line.prepare(inst->sample_rate, inst->channels, 500);
+    inst->ndi_delay_line.prepare(inst->sample_rate, 2, 500);
+    inst->ndi_was_on = false;
     inst->gain_ramp.prepare(inst->sample_rate, 15.0);
     if (inst->control) {
         inst->seen_flush_epoch = inst->control->flush_epoch.load(std::memory_order_acquire);
@@ -1842,6 +2018,7 @@ static void mac_video_tap_unprepare(MTAudioProcessingTapRef tap) {
     auto* inst = static_cast<MacVideoAudioTapInstance*>(MTAudioProcessingTapGetStorage(tap));
     if (!inst) return;
     inst->delay_line.clear();
+    inst->ndi_delay_line.clear();
 }
 
 static void mac_video_tap_process(
@@ -1866,17 +2043,23 @@ static void mac_video_tap_process(
         inst->seen_flush_epoch = cur_flush;
         inst->prev_loud_burst = false;
         inst->delay_line.clear();
+        inst->ndi_delay_line.clear();
         inst->gain_ramp.snap_to_zero();
     }
 
     const int32_t d_ms = std::clamp(inst->control->delay_ms.load(std::memory_order_acquire), 0, 500);
+    const int32_t s_ms = std::clamp(inst->control->stream_delay_ms.load(std::memory_order_acquire), 0, 500);
     const float target_gain = inst->control->target_gain.load(std::memory_order_acquire);
     const bool want_ndi = inst->control->ndi_embed.load(std::memory_order_acquire);
     PrezentEngine* core_ptr = want_ndi ? inst->control->core.load(std::memory_order_acquire) : nullptr;
     const size_t ndi_frames = (core_ptr && !inst->ndi_stereo.empty())
         ? std::min(frames, inst->ndi_stereo.size() / 2u) : 0u;
+    if (ndi_frames == 0 && inst->ndi_was_on) inst->ndi_delay_line.clear();  // nothing stale when it comes back
+    inst->ndi_was_on = (ndi_frames > 0);
+    float* ndi = inst->ndi_stereo.data();
 
     float quantum_peak = 0.0f;
+    float ndi_peak = 0.0f;
     size_t loud_frame_idx = frames;
 
     if (inst->is_non_interleaved) {
@@ -1884,6 +2067,16 @@ static void mac_video_tap_process(
         float* ch_ptrs[8]{};
         for (uint32_t ch = 0; ch < num_ch; ++ch) {
             ch_ptrs[ch] = static_cast<float*>(bufferListInOut->mBuffers[ch].mData);
+        }
+        // The NDI copy is taken before the room delay and runs through the stream delay instead.
+        if (ndi_frames > 0) {
+            for (size_t f = 0; f < ndi_frames; ++f) {
+                const float l = (num_ch >= 1 && ch_ptrs[0]) ? ch_ptrs[0][f] : 0.0f;
+                const float r = (num_ch >= 2 && ch_ptrs[1]) ? ch_ptrs[1][f] : l;
+                ndi[f * 2u + 0u] = l;
+                ndi[f * 2u + 1u] = r;
+            }
+            inst->ndi_delay_line.process_interleaved(ndi, ndi_frames, s_ms);
         }
         inst->delay_line.process_non_interleaved(ch_ptrs, num_ch, frames, d_ms);
 
@@ -1900,10 +2093,11 @@ static void mac_video_tap_process(
                 f_peak = std::max(f_peak, std::fabs(v));
             }
             if (f < ndi_frames) {
-                const float l = (num_ch >= 1 && ch_ptrs[0]) ? ch_ptrs[0][f] : 0.0f;
-                const float r = (num_ch >= 2 && ch_ptrs[1]) ? ch_ptrs[1][f] : l;
-                inst->ndi_stereo[f * 2u + 0u] = l;
-                inst->ndi_stereo[f * 2u + 1u] = r;
+                const float l = prezent::av::soft_limit_sample(ndi[f * 2u + 0u] * g);
+                const float r = prezent::av::soft_limit_sample(ndi[f * 2u + 1u] * g);
+                ndi[f * 2u + 0u] = l;
+                ndi[f * 2u + 1u] = r;
+                ndi_peak = std::max(ndi_peak, std::max(std::fabs(l), std::fabs(r)));
             }
             if (f_peak > quantum_peak) quantum_peak = f_peak;
             if (!inst->prev_loud_burst && f_raw_peak > 0.25f) {
@@ -1916,6 +2110,16 @@ static void mac_video_tap_process(
     } else if (bufferListInOut->mNumberBuffers >= 1 && bufferListInOut->mBuffers[0].mData) {
         auto* data = static_cast<float*>(bufferListInOut->mBuffers[0].mData);
         const uint32_t num_ch = inst->channels;
+        if (ndi_frames > 0) {
+            for (size_t f = 0; f < ndi_frames; ++f) {
+                const float* fp = data + f * num_ch;
+                const float l = (num_ch >= 1) ? fp[0] : 0.0f;
+                const float r = (num_ch >= 2) ? fp[1] : l;
+                ndi[f * 2u + 0u] = l;
+                ndi[f * 2u + 1u] = r;
+            }
+            inst->ndi_delay_line.process_interleaved(ndi, ndi_frames, s_ms);
+        }
         inst->delay_line.process_interleaved(data, frames, d_ms);
 
         for (size_t f = 0; f < frames; ++f) {
@@ -1931,10 +2135,11 @@ static void mac_video_tap_process(
                 f_peak = std::max(f_peak, std::fabs(v));
             }
             if (f < ndi_frames) {
-                const float l = (num_ch >= 1) ? fp[0] : 0.0f;
-                const float r = (num_ch >= 2) ? fp[1] : l;
-                inst->ndi_stereo[f * 2u + 0u] = l;
-                inst->ndi_stereo[f * 2u + 1u] = r;
+                const float l = prezent::av::soft_limit_sample(ndi[f * 2u + 0u] * g);
+                const float r = prezent::av::soft_limit_sample(ndi[f * 2u + 1u] * g);
+                ndi[f * 2u + 0u] = l;
+                ndi[f * 2u + 1u] = r;
+                ndi_peak = std::max(ndi_peak, std::max(std::fabs(l), std::fabs(r)));
             }
             if (f_peak > quantum_peak) quantum_peak = f_peak;
             if (!inst->prev_loud_burst && f_raw_peak > 0.25f) {
@@ -1959,9 +2164,9 @@ static void mac_video_tap_process(
         }
     }
 
-    if (ndi_frames > 0 && core_ptr && quantum_peak > 1e-5f) {
+    if (ndi_frames > 0 && core_ptr && ndi_peak > 1e-5f) {
         prezent_ndi_submit_audio_f32(
-            core_ptr, inst->ndi_stereo.data(),
+            core_ptr, ndi,
             static_cast<int32_t>(inst->sample_rate), 2, static_cast<int32_t>(ndi_frames));
     }
 }
@@ -2089,6 +2294,7 @@ struct ZeroCopyVideoPlayerMac {
         audio_control->core.store(core, std::memory_order_release);
         if (core) {
             audio_control->delay_ms.store(prezent_get_audio_output_delay_ms(core), std::memory_order_release);
+            audio_control->stream_delay_ms.store(prezent_get_stream_audio_delay_ms(core), std::memory_order_release);
             audio_control->ndi_embed.store(prezent_get_audio_ndi_embed(core), std::memory_order_release);
         }
     }
@@ -2596,6 +2802,358 @@ struct ZeroCopyVideoPlayerMac {
     }
 };
 
+// ---- Automatic A/V sync measurement: camera + microphone at an audience seat ----
+
+// Mean luma (0..1) of the central half of a camera frame, subsampled to at most ~160 x 90 samples.
+static bool prezent_center_luma(CVPixelBufferRef pb, float* out_luma) {
+    if (!pb || !out_luma) return false;
+    const OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+    const bool biplanar = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                          fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    const bool bgra = fmt == kCVPixelFormatType_32BGRA;
+    const bool uyvy = fmt == kCVPixelFormatType_422YpCbCr8;       // '2vuy': Cb Y0 Cr Y1
+    const bool yuyv = fmt == kCVPixelFormatType_422YpCbCr8_yuvs;  // 'yuvs': Y0 Cb Y1 Cr
+    if (!biplanar && !bgra && !uyvy && !yuyv) return false;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
+    const auto* base = static_cast<const uint8_t*>(
+        biplanar ? CVPixelBufferGetBaseAddressOfPlane(pb, 0) : CVPixelBufferGetBaseAddress(pb));
+    const size_t w = biplanar ? CVPixelBufferGetWidthOfPlane(pb, 0) : CVPixelBufferGetWidth(pb);
+    const size_t h = biplanar ? CVPixelBufferGetHeightOfPlane(pb, 0) : CVPixelBufferGetHeight(pb);
+    const size_t stride = biplanar ? CVPixelBufferGetBytesPerRowOfPlane(pb, 0) : CVPixelBufferGetBytesPerRow(pb);
+    bool ok = false;
+    if (base && w >= 8 && h >= 8) {
+        const size_t x0 = w / 4, x1 = w - w / 4, y0 = h / 4, y1 = h - h / 4;
+        const size_t sx = std::max<size_t>(1, (x1 - x0) / 160);
+        const size_t sy = std::max<size_t>(1, (y1 - y0) / 90);
+        uint64_t sum = 0, n = 0;
+        for (size_t y = y0; y < y1; y += sy) {
+            const uint8_t* row = base + y * stride;
+            for (size_t x = x0; x < x1; x += sx) {
+                uint32_t v = 0;
+                if (biplanar) {
+                    v = row[x];
+                } else if (uyvy) {
+                    v = row[x * 2 + 1];
+                } else if (yuyv) {
+                    v = row[x * 2];
+                } else {
+                    const uint8_t* p = row + x * 4;  // B G R A, Rec.709 weights
+                    v = (19u * p[0] + 183u * p[1] + 54u * p[2]) >> 8;
+                }
+                sum += v;
+                ++n;
+            }
+        }
+        if (n > 0) {
+            const double mean = static_cast<double>(sum) / static_cast<double>(n);
+            const bool full_range = bgra || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            const double luma = full_range ? mean / 255.0 : (mean - 16.0) / 219.0;
+            *out_luma = static_cast<float>(std::clamp(luma, 0.0, 1.0));
+            ok = true;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return ok;
+}
+
+// Exposure time of a camera frame when the driver attaches EXIF metadata (many Mac cameras do not; 0 = unknown).
+static int64_t prezent_frame_exposure_ns(CMSampleBufferRef sb) {
+    CFTypeRef exif = CMGetAttachment(sb, kCGImagePropertyExifDictionary, nullptr);
+    if (!exif || CFGetTypeID(exif) != CFDictionaryGetTypeID()) return 0;
+    CFTypeRef v = CFDictionaryGetValue(static_cast<CFDictionaryRef>(exif), kCGImagePropertyExifExposureTime);
+    double sec = 0.0;
+    if (!v || CFGetTypeID(v) != CFNumberGetTypeID() || !CFNumberGetValue(static_cast<CFNumberRef>(v), kCFNumberDoubleType, &sec)) {
+        return 0;
+    }
+    return (sec > 0.0 && sec < 1.0) ? static_cast<int64_t>(std::llround(sec * 1e9)) : 0;
+}
+
+// One measurement's capture: ONE AVCaptureSession with the camera and the microphone. Owns a reference to the
+// measurement session, so its callbacks stay valid after the renderer is gone. Every blocking AVCaptureSession
+// call runs on the private session queue.
+@interface PrezentAvSyncCapture : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate>
+- (instancetype)initWithMeasurement:(std::shared_ptr<prezent::av::AvSyncMeasureSession>)measurement;
+- (void)startWithCamera:(AVCaptureDeviceInput*)camera microphone:(AVCaptureDeviceInput*)microphone;
+- (void)stop;  // non-blocking; safe to call more than once
+@end
+
+@implementation PrezentAvSyncCapture {
+    std::shared_ptr<prezent::av::AvSyncMeasureSession> _measure;
+    dispatch_queue_t _sessionQueue;
+    dispatch_queue_t _videoQueue;
+    dispatch_queue_t _audioQueue;
+    AVCaptureSession* _session;         // session queue only
+    AVCaptureVideoDataOutput* _videoOut;
+    AVCaptureAudioDataOutput* _audioOut;
+    BOOL _stopped;                      // session queue only
+    std::mutex _clockMutex;
+    CMClockRef _syncClock;              // retained; guarded by _clockMutex
+    uint64_t _tbNumer;
+    uint64_t _tbDenom;
+    std::vector<float> _mono;           // audio queue only
+    std::vector<uint8_t> _ablStorage;   // audio queue only
+}
+
+- (instancetype)initWithMeasurement:(std::shared_ptr<prezent::av::AvSyncMeasureSession>)measurement {
+    self = [super init];
+    if (self) {
+        _measure = std::move(measurement);
+        _sessionQueue = dispatch_queue_create("com.prezent.avsync.session", DISPATCH_QUEUE_SERIAL);
+        _videoQueue = dispatch_queue_create("com.prezent.avsync.video", DISPATCH_QUEUE_SERIAL);
+        _audioQueue = dispatch_queue_create("com.prezent.avsync.audio", DISPATCH_QUEUE_SERIAL);
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        _tbNumer = tb.numer;
+        _tbDenom = tb.denom;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_syncClock) CFRelease(_syncClock);
+}
+
+- (void)startWithCamera:(AVCaptureDeviceInput*)camera microphone:(AVCaptureDeviceInput*)microphone {
+    dispatch_async(_sessionQueue, ^{
+        @autoreleasepool {
+            @try {
+                [self runOnSessionQueueWithCamera:camera microphone:microphone];
+            } @catch (NSException* e) {
+                // A failed start shows up as "the camera/microphone sent nothing" through the measurement's timeout.
+                std::fprintf(stderr, "[prezent_engine] A/V measurement capture failed to start: %s\n",
+                             e.reason ? [e.reason UTF8String] : "unknown");
+                [self teardownOnSessionQueue];
+            }
+        }
+    });
+}
+
+- (void)stop {
+    dispatch_async(_sessionQueue, ^{
+        @autoreleasepool {
+            self->_stopped = YES;
+            @try {
+                [self teardownOnSessionQueue];
+            } @catch (NSException* e) {
+                std::fprintf(stderr, "[prezent_engine] A/V measurement capture stop: %s\n", e.reason ? [e.reason UTF8String] : "unknown");
+            }
+        }
+    });
+}
+
+// Highest frame rate up to 240 fps at a modest size: more frames per second place the light edge more finely.
++ (void)configureFastestFormat:(AVCaptureDevice*)device {
+    AVCaptureDeviceFormat* best = nil;
+    AVFrameRateRange* best_range = nil;
+    double best_fps = 0.0;
+    int64_t best_area = 0;
+    for (AVCaptureDeviceFormat* f in device.formats) {
+        const CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(f.formatDescription);
+        if (d.width < 320 || d.height < 180 || d.width > 1920 || d.height > 1080) continue;
+        const int64_t area = static_cast<int64_t>(d.width) * d.height;
+        for (AVFrameRateRange* r in f.videoSupportedFrameRateRanges) {
+            const double fps = std::min(r.maxFrameRate, 240.0);
+            if (fps > best_fps + 0.5 || (std::fabs(fps - best_fps) <= 0.5 && area < best_area)) {
+                best = f;
+                best_range = r;
+                best_fps = fps;
+                best_area = area;
+            }
+        }
+    }
+    if (!best || best_fps < 1.0) return;
+    NSError* err = nil;
+    if (![device lockForConfiguration:&err]) return;
+    @try {
+        device.activeFormat = best;
+        // A fixed rate: auto-exposure must not halve it in a dark room.
+        const CMTime dur = (best_range.maxFrameRate <= 240.0) ? best_range.minFrameDuration : CMTimeMake(1, 240);
+        device.activeVideoMinFrameDuration = dur;
+        device.activeVideoMaxFrameDuration = dur;
+    } @catch (NSException* e) {
+        std::fprintf(stderr, "[prezent_engine] A/V measurement: camera format not applied (%s)\n", e.reason ? [e.reason UTF8String] : "unknown");
+    }
+    [device unlockForConfiguration];
+}
+
+- (void)runOnSessionQueueWithCamera:(AVCaptureDeviceInput*)camera microphone:(AVCaptureDeviceInput*)microphone {
+    if (_stopped || _session || !camera || !microphone) return;
+    AVCaptureSession* session = [[AVCaptureSession alloc] init];
+    [session beginConfiguration];
+    AVCaptureVideoDataOutput* vout = [[AVCaptureVideoDataOutput alloc] init];
+    // Luma is all that is needed: bi-planar 4:2:0 hands it over as one plane, no conversion.
+    const OSType want = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    const OSType fmt = [vout.availableVideoCVPixelFormatTypes containsObject:@(want)] ? want : kCVPixelFormatType_32BGRA;
+    vout.videoSettings = @{(NSString*)kCVPixelBufferPixelFormatTypeKey: @(fmt)};
+    vout.alwaysDiscardsLateVideoFrames = YES;
+    AVCaptureAudioDataOutput* aout = [[AVCaptureAudioDataOutput alloc] init];
+    @try {
+        aout.audioSettings = @{
+            AVFormatIDKey: @(kAudioFormatLinearPCM),
+            AVLinearPCMIsFloatKey: @YES,
+            AVLinearPCMBitDepthKey: @32,
+            AVLinearPCMIsBigEndianKey: @NO,
+            AVLinearPCMIsNonInterleaved: @NO,
+            AVNumberOfChannelsKey: @1,
+        };
+    } @catch (NSException*) {
+        aout.audioSettings = nil;  // native format; converted to mono float per buffer
+    }
+    bool ok = [session canAddInput:camera];
+    if (ok) { [session addInput:camera]; ok = [session canAddInput:microphone]; }
+    if (ok) { [session addInput:microphone]; ok = [session canAddOutput:vout]; }
+    if (ok) { [session addOutput:vout]; ok = [session canAddOutput:aout]; }
+    if (!ok) {
+        [session commitConfiguration];
+        std::fprintf(stderr, "[prezent_engine] A/V measurement: the camera and microphone can't be combined in one capture session.\n");
+        return;
+    }
+    [session addOutput:aout];
+    [vout setSampleBufferDelegate:self queue:_videoQueue];
+    [aout setSampleBufferDelegate:self queue:_audioQueue];
+    [PrezentAvSyncCapture configureFastestFormat:camera.device];
+    [session commitConfiguration];
+    _session = session;
+    _videoOut = vout;
+    _audioOut = aout;
+    [session startRunning];  // blocks until running or failed
+    if (CMClockRef clk = session.synchronizationClock) {
+        std::lock_guard<std::mutex> lock(_clockMutex);
+        if (_syncClock) CFRelease(_syncClock);
+        _syncClock = static_cast<CMClockRef>(const_cast<void*>(CFRetain(clk)));
+    }
+    if (!session.isRunning) {
+        std::fprintf(stderr, "[prezent_engine] A/V measurement: capture session did not start.\n");
+    }
+}
+
+- (void)teardownOnSessionQueue {
+    if (!_session) return;
+    [_videoOut setSampleBufferDelegate:nil queue:nullptr];
+    [_audioOut setSampleBufferDelegate:nil queue:nullptr];
+    [_session stopRunning];
+    // Let in-flight sample callbacks finish (they never wait on the session queue, so this cannot deadlock).
+    dispatch_sync(_videoQueue, ^{});
+    dispatch_sync(_audioQueue, ^{});
+    _session = nil;
+    _videoOut = nil;
+    _audioOut = nil;
+}
+
+// Capture timestamps are on the session's synchronization clock (the host time clock on macOS in practice);
+// host time is mach_absolute_time, which must be mapped onto steady_clock (see mac_host_time_to_steady_ns).
+- (bool)steadyNs:(CMTime)t out:(int64_t*)out_ns {
+    if (!CMTIME_IS_NUMERIC(t)) return false;
+    CMClockRef host = CMClockGetHostTimeClock();
+    CMClockRef clk = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(_clockMutex);
+        if (_syncClock) clk = static_cast<CMClockRef>(const_cast<void*>(CFRetain(_syncClock)));
+    }
+    CMTime ht = t;
+    if (clk) {
+        if (!CFEqual(clk, host)) ht = CMSyncConvertTime(t, clk, host);
+        CFRelease(clk);
+    }
+    if (!CMTIME_IS_NUMERIC(ht)) return false;
+    *out_ns = mac_host_time_to_steady_ns(CMClockConvertHostTimeToSystemUnits(ht), _tbNumer, _tbDenom);
+    return true;
+}
+
+- (void)captureOutput:(AVCaptureOutput*)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection*)connection {
+    (void)connection;
+    if (!sampleBuffer) return;
+    @autoreleasepool {
+        try {
+            if ([output isKindOfClass:[AVCaptureAudioDataOutput class]]) {
+                [self handleAudio:sampleBuffer];
+            } else {
+                [self handleVideo:sampleBuffer];
+            }
+        } catch (...) {
+            // Never let anything escape into AVFoundation's queue.
+        }
+    }
+}
+
+// The frame's timestamp is used as the middle of its exposure. Apple does not document whether a Mac camera's
+// PTS marks the start, middle or end of exposure (UVC cameras are generally stamped when the frame arrives,
+// i.e. after it was exposed); any such fixed bias shows up unchanged in the result, which is why the operator
+// is asked to confirm it by eye. Exposure time comes from the frame's EXIF attachment when present, else 0
+// (the analyzer then uses the frame interval). AVCaptureDevice.exposureDuration is not available on macOS.
+- (void)handleVideo:(CMSampleBufferRef)sb {
+    if (!CMSampleBufferDataIsReady(sb)) return;
+    int64_t t_ns = 0;
+    if (![self steadyNs:CMSampleBufferGetPresentationTimeStamp(sb) out:&t_ns]) return;
+    float luma = 0.0f;
+    if (!prezent_center_luma(CMSampleBufferGetImageBuffer(sb), &luma)) return;
+    _measure->add_video_frame(t_ns, prezent_frame_exposure_ns(sb), luma);
+}
+
+- (void)handleAudio:(CMSampleBufferRef)sb {
+    if (!CMSampleBufferDataIsReady(sb)) return;
+    const AudioStreamBasicDescription* asbd =
+        CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sb));
+    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM || (asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) != 0) return;
+    const bool is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    const uint32_t bits = asbd->mBitsPerChannel;
+    if (!(is_float ? bits == 32 : (bits == 16 || bits == 32))) return;
+    const uint32_t channels = asbd->mChannelsPerFrame;
+    const bool planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const CMItemCount count = CMSampleBufferGetNumSamples(sb);
+    if (channels == 0 || channels > 64 || count <= 0 || count > 1 << 20) return;
+    int64_t t0 = 0;
+    if (![self steadyNs:CMSampleBufferGetPresentationTimeStamp(sb) out:&t0]) return;
+
+    size_t abl_size = 0;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, &abl_size, nullptr, 0, nullptr, nullptr, 0, nullptr) != noErr ||
+        abl_size == 0) {
+        return;
+    }
+    if (_ablStorage.size() < abl_size) _ablStorage.resize(abl_size);
+    auto* abl = reinterpret_cast<AudioBufferList*>(_ablStorage.data());
+    CMBlockBufferRef block = nullptr;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb, nullptr, abl, abl_size, nullptr, nullptr, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block) != noErr) {
+        return;
+    }
+    const size_t frames = static_cast<size_t>(count);
+    _mono.assign(frames, 0.0f);
+    const size_t bytes = bits / 8u;
+    const auto sample_at = [&](const void* data, size_t idx) -> float {
+        if (is_float) return static_cast<const float*>(data)[idx];
+        if (bits == 16) return static_cast<float>(static_cast<const int16_t*>(data)[idx]) / 32768.0f;
+        return static_cast<float>(static_cast<double>(static_cast<const int32_t*>(data)[idx]) / 2147483648.0);
+    };
+    bool ok = true;
+    if (planar) {
+        const uint32_t nbuf = std::min<uint32_t>(abl->mNumberBuffers, channels);
+        for (uint32_t c = 0; c < nbuf && ok; ++c) {
+            const AudioBuffer& b = abl->mBuffers[c];
+            if (!b.mData || b.mDataByteSize < frames * bytes) { ok = false; break; }
+            for (size_t i = 0; i < frames; ++i) _mono[i] += sample_at(b.mData, i);
+        }
+        if (ok && nbuf > 1) for (float& v : _mono) v /= static_cast<float>(nbuf);
+        ok = ok && nbuf > 0;
+    } else {
+        const AudioBuffer& b = abl->mBuffers[0];
+        ok = abl->mNumberBuffers >= 1 && b.mData && b.mDataByteSize >= frames * channels * bytes;
+        if (ok) {
+            for (size_t i = 0; i < frames; ++i) {
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < channels; ++c) acc += sample_at(b.mData, i * channels + c);
+                _mono[i] = acc / static_cast<float>(channels);
+            }
+        }
+    }
+    if (block) CFRelease(block);
+    if (ok) _measure->add_audio(_mono.data(), frames, asbd->mSampleRate, t0);
+}
+
+@end
+
 struct PrezentRenderer {
     PrezentEngine* core = nullptr;
     PrezentFeedbackRef feedback = std::make_shared<PrezentOperatorFeedback>();
@@ -2658,6 +3216,39 @@ struct PrezentRenderer {
         std::chrono::steady_clock::time_point transition_start{};
         float transition_duration_sec = 0.35f;
         PrezentScreenWarpConfig warp{};
+        double refresh_hz = 60.0;  // of the display it is on
+
+        // Per-screen picture delay: the final composed frame (after warp / blend / test pattern) goes into this
+        // ring, and the drawable gets the one composed `delay` earlier (see route_through_delay_ring). Selection
+        // is by timestamp, not by count, because presents are paced by the operator's display, not this one.
+        struct DelayedFrame {
+            id<MTLTexture> tex = nil;
+            int64_t stamp_ns = 0;  // steady_clock time it was composed
+            bool valid = false;
+        };
+        std::vector<DelayedFrame> delay_ring;      // plan_video_delay(...).slots textures while a delay is applied
+        uint32_t delay_w = 0;                      // drawable size the ring was made for
+        uint32_t delay_h = 0;
+        int32_t delay_setting_ms = 0;              // core setting (re-read when the state revision moves)
+        uint64_t delay_alloc_gen = 0;              // != 0: textures are being allocated in the background
+        int32_t delay_failed_ms = -1;              // allocation failed for this setting at this size: run undelayed
+        int64_t delay_settle_until_ns = 0;         // until then, frames newer than the shown one are in the ring
+        int32_t delay_published_ms = 0;            // last value published to prezent_render_get_effective_video_delay_ms
+        int64_t delay_shown_stamp_ns = 0;          // test telemetry: the frame shown by the last present
+        int64_t delay_shown_at_ns = 0;
+
+        double period_ns() const { return 1e9 / std::clamp(refresh_hz, 10.0, 500.0); }
+        // Ring writes are at least 0.75 refresh apart (see route_through_delay_ring), so spanning `frames`
+        // refreshes takes ceil(4/3 * frames) gaps, plus the slot being written.
+        // Inverse of prezent::av::video_delay_slots_for: the delay (in refreshes) this ring can hold.
+        int32_t delay_frames() const {
+            return delay_ring.size() >= 2 ? static_cast<int32_t>((3 * (delay_ring.size() - 1)) / 4) : 0;
+        }
+        // Same rounding as plan_video_delay, from the ring actually in use.
+        int32_t effective_delay_ms() const {
+            const int32_t f = delay_frames();
+            return f > 0 ? static_cast<int32_t>(std::lround(static_cast<double>(f) * period_ns() * 1e-6)) : 0;
+        }
 
         ScreenOutputTarget() {
             warp.tr_x = 1.0f; warp.br_x = 1.0f; warp.br_y = 1.0f; warp.bl_y = 1.0f;
@@ -2812,6 +3403,494 @@ struct PrezentRenderer {
     std::unordered_map<std::string, ScreenPatternSetting> screen_test_patterns;
     std::unordered_map<std::string, CachedTestPatternTex> test_pattern_tex_cache;
     std::vector<uint8_t> test_pattern_scratch_rgba;
+    int64_t av_sync_epoch_ns = 0;
+
+    bool is_av_sync_test_active() const {
+        if (global_test_pattern.pattern == PREZENT_TEST_PATTERN_AV_SYNC) return true;
+        for (const auto& [sid, st] : screen_test_patterns) {
+            if (st.pattern == PREZENT_TEST_PATTERN_AV_SYNC) return true;
+        }
+        return false;
+    }
+
+    void update_av_sync_epoch_and_audio(bool blackout = false) {
+        const bool active = is_av_sync_test_active();
+        if (active && av_sync_epoch_ns == 0) {
+            av_sync_epoch_ns = prezent::av::AvSyncClock::now_ns();
+        } else if (!active) {
+            av_sync_epoch_ns = 0;
+        }
+        if (core) {
+            worship_pad_audio.sync(core, active, av_sync_epoch_ns, blackout);
+        }
+    }
+
+    // ---- Per-screen picture delay ----
+
+    // Ring textures are allocated on a background queue (a 4K ring can be ~1 GB) and picked up by the next present.
+    struct DelayAllocMailbox {
+        struct Done {
+            std::string screen_id;
+            uint64_t gen = 0;
+            std::vector<id<MTLTexture>> textures;
+            bool ok = false;
+        };
+        std::mutex mutex;
+        std::vector<Done> done;
+    };
+    std::shared_ptr<DelayAllocMailbox> delay_alloc = std::make_shared<DelayAllocMailbox>();
+    uint64_t delay_alloc_counter = 0;
+    uint64_t delay_settings_revision = UINT64_MAX;  // state revision the delay settings were last read at
+    // What prezent_render_get_effective_video_delay_ms reports (any thread). Written by the render thread on change.
+    mutable std::mutex delay_pub_mutex;
+    std::unordered_map<std::string, int32_t> delay_published;
+
+    static bool delays_output(const ScreenOutputTarget& t) {
+        // Any shown screen output whose delay the operator set (same as Windows); the operator preview is not a
+        // ScreenOutputTarget, so it is never held back.
+        return t.layer != nil && t.display_connected;
+    }
+
+    void release_delay_ring(ScreenOutputTarget& t) {
+        t.delay_ring.clear();  // in-flight command buffers keep their own references
+        t.delay_alloc_gen = 0;  // a pending allocation is dropped when it arrives
+        t.delay_settle_until_ns = 0;
+    }
+
+    void request_delay_textures(ScreenOutputTarget& t, size_t count) {
+        const uint64_t gen = ++delay_alloc_counter;
+        t.delay_alloc_gen = gen;
+        id<MTLDevice> dev = device;
+        std::shared_ptr<DelayAllocMailbox> box = delay_alloc;  // the block must not capture `this`
+        const std::string sid = t.screen_id;
+        const uint32_t w = t.delay_w;
+        const uint32_t h = t.delay_h;
+        const bool injected_failure = consume_injected_fault(kFaultDelayRing);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                try {
+                    DelayAllocMailbox::Done done;
+                    done.screen_id = sid;
+                    done.gen = gen;
+                    done.ok = !injected_failure && dev && w > 0 && h > 0 && w <= 16384 && h <= 16384;
+                    if (done.ok) {
+                        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                        width:w
+                                                                                                       height:h
+                                                                                                    mipmapped:NO];
+                        desc.storageMode = MTLStorageModePrivate;
+                        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                        done.textures.reserve(count);
+                        for (size_t i = 0; i < count; ++i) {
+                            id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+                            if (!tex) { done.ok = false; break; }
+                            done.textures.push_back(tex);
+                        }
+                    }
+                    if (!done.ok) done.textures.clear();
+                    std::lock_guard<std::mutex> lock(box->mutex);
+                    box->done.push_back(std::move(done));
+                } catch (...) {
+                    // Out of memory even for the bookkeeping: the request stays pending and the screen undelayed.
+                }
+            }
+        });
+    }
+
+    void collect_delay_textures() {
+        std::vector<DelayAllocMailbox::Done> done;
+        {
+            std::lock_guard<std::mutex> lock(delay_alloc->mutex);
+            if (delay_alloc->done.empty()) return;
+            done.swap(delay_alloc->done);
+        }
+        for (DelayAllocMailbox::Done& d : done) {
+            auto it = screen_outputs.find(d.screen_id);
+            if (it == screen_outputs.end() || !it->second || it->second->delay_alloc_gen != d.gen) continue;  // stale
+            ScreenOutputTarget& t = *it->second;
+            t.delay_alloc_gen = 0;
+            if (!d.ok) {
+                // No delay is better than no picture: run undelayed until the setting or the screen size changes.
+                t.delay_failed_ms = t.delay_setting_ms;
+                release_delay_ring(t);
+                std::fprintf(stderr, "[prezent_engine] Picture delay for \"%s\" (%d ms at %ux%u) could not be allocated; running undelayed.\n",
+                             t.screen_id.c_str(), t.delay_setting_ms, t.delay_w, t.delay_h);
+                feedback->post("The picture delay for " + t.screen_id + " is off: not enough graphics memory.");
+                continue;
+            }
+            // New slots hold nothing yet: until they are written, the oldest real frame is shown (no black flash).
+            for (id<MTLTexture> tex : d.textures) t.delay_ring.push_back(ScreenOutputTarget::DelayedFrame{tex, 0, false});
+        }
+    }
+
+    // Brings one output's ring in line with its delay setting, display refresh and drawable size.
+    void update_delay_ring(ScreenOutputTarget& t) {
+        const CGSize sz = t.layer.drawableSize;
+        const uint32_t w = static_cast<uint32_t>(std::clamp(sz.width, 0.0, 16384.0));
+        const uint32_t h = static_cast<uint32_t>(std::clamp(sz.height, 0.0, 16384.0));
+        if (w != t.delay_w || h != t.delay_h) {
+            release_delay_ring(t);  // a new size needs new textures; the history restarts from the next frame
+            t.delay_w = w;
+            t.delay_h = h;
+            t.delay_failed_ms = -1;
+        }
+        // Whole refreshes and the slot count (GPU memory cap included) from the shared planner.
+        const uint64_t bytes_per_frame = static_cast<uint64_t>(w) * h * 4u;
+        const prezent::av::VideoDelayPlan plan =
+            prezent::av::plan_video_delay(t.delay_setting_ms, t.refresh_hz, bytes_per_frame);
+        const size_t want = (w > 0 && h > 0) ? static_cast<size_t>(plan.slots) : 0u;
+        if (want == 0) {
+            if (!t.delay_ring.empty() || t.delay_alloc_gen != 0) release_delay_ring(t);
+            t.delay_failed_ms = -1;
+            return;
+        }
+        if (t.delay_failed_ms == t.delay_setting_ms) return;
+        if (t.delay_ring.size() > want) {
+            // Smaller delay: drop the excess history (empty slots first, then the oldest frames).
+            while (t.delay_ring.size() > want) {
+                size_t drop = 0;
+                for (size_t i = 0; i < t.delay_ring.size(); ++i) {
+                    const auto& a = t.delay_ring[i];
+                    const auto& b = t.delay_ring[drop];
+                    if (!a.valid && b.valid) { drop = i; continue; }
+                    if (a.valid == b.valid && a.stamp_ns < b.stamp_ns) drop = i;
+                }
+                t.delay_ring.erase(t.delay_ring.begin() + static_cast<std::ptrdiff_t>(drop));
+            }
+        } else if (t.delay_ring.size() < want && t.delay_alloc_gen == 0) {
+            request_delay_textures(t, want - t.delay_ring.size());
+        }
+    }
+
+    // Picks where this frame is composed and which earlier frame goes to the drawable. False = ring not in use.
+    // `compose_tex` comes back nil when this present adds nothing to the ring: presents less than 0.75 refresh
+    // after the newest frame are folded (this display could not show both anyway), which is what lets
+    // plan_video_delay's slot count always spans the delay however fast the host presents.
+    bool route_through_delay_ring(
+        ScreenOutputTarget& t,
+        id<MTLTexture> drawable_tex,
+        bool bypass,
+        int64_t now_ns,
+        id<MTLTexture> __strong* compose_tex,
+        id<MTLTexture> __strong* show_tex) {
+        const int32_t frames = t.delay_frames();
+        if (frames <= 0 || !drawable_tex) return false;
+        auto& ring = t.delay_ring;
+        if (!ring[0].tex || ring[0].tex.width != drawable_tex.width || ring[0].tex.height != drawable_tex.height) return false;
+        const double period = t.period_ns();
+        int newest = -1;
+        for (size_t i = 0; i < ring.size(); ++i) {
+            if (ring[i].valid && (newest < 0 || ring[i].stamp_ns > ring[static_cast<size_t>(newest)].stamp_ns)) newest = static_cast<int>(i);
+        }
+        const bool write = bypass || newest < 0 ||
+                           prezent::av::video_delay_should_store(now_ns, ring[static_cast<size_t>(newest)].stamp_ns, t.refresh_hz);
+        int written = -1;
+        *compose_tex = nil;
+        if (write) {
+            for (size_t i = 0; i < ring.size() && written < 0; ++i) {
+                if (!ring[i].valid) written = static_cast<int>(i);
+            }
+            if (written < 0) {
+                written = 0;
+                for (size_t i = 1; i < ring.size(); ++i) {
+                    if (ring[i].stamp_ns < ring[static_cast<size_t>(written)].stamp_ns) written = static_cast<int>(i);
+                }
+            }
+            ring[static_cast<size_t>(written)].stamp_ns = now_ns;
+            ring[static_cast<size_t>(written)].valid = true;
+            *compose_tex = ring[static_cast<size_t>(written)].tex;
+        }
+        int shown = -1;
+        if (bypass) {
+            shown = written;  // blackout is a safety control: it is shown now, never `delay` later
+        } else {
+            // The newest frame at least `frames` refreshes old (to the nearest refresh); while the history is
+            // shorter than that (just enabled or grown), the oldest one there is: the picture holds still.
+            const int64_t due = now_ns - std::llround((static_cast<double>(frames) - 0.5) * period);
+            int oldest = -1;
+            for (size_t i = 0; i < ring.size(); ++i) {
+                if (!ring[i].valid) continue;
+                const int64_t st = ring[i].stamp_ns;
+                if (oldest < 0 || st < ring[static_cast<size_t>(oldest)].stamp_ns) oldest = static_cast<int>(i);
+                if (st <= due && (shown < 0 || st > ring[static_cast<size_t>(shown)].stamp_ns)) shown = static_cast<int>(i);
+            }
+            if (shown < 0) shown = oldest;
+        }
+        if (shown < 0) return false;
+        *show_tex = ring[static_cast<size_t>(shown)].tex;
+        t.delay_shown_stamp_ns = ring[static_cast<size_t>(shown)].stamp_ns;
+        t.delay_shown_at_ns = now_ns;
+        return true;
+    }
+
+    // Copies a composed ring frame to the drawable unchanged (exact size, identity geometry, no blending effect:
+    // drawn over a transparent clear with the premultiplied pipeline).
+    void encode_texture_copy(id<MTLCommandBuffer> cmd, id<MTLTexture> src, id<MTLTexture> dst) {
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = dst;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return;
+        LayerUniforms u{};
+        apply_warp_uniforms(u, identity_warp());
+        u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
+        u.opacity = 1.0f;
+        [enc setRenderPipelineState:blit_pso];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentTexture:src atIndex:0];
+        [enc setFragmentSamplerState:linear_sampler atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [enc endEncoding];
+    }
+
+    // Per present: settings (only when the state revision moved), background allocations, ring sizes, and the
+    // values reported to the host.
+    void prepare_delay_rings(uint64_t state_revision, int64_t now_ns) {
+        if (state_revision != delay_settings_revision) {
+            delay_settings_revision = state_revision;
+            for (auto& [sid, t] : screen_outputs) {
+                if (t) t->delay_setting_ms = std::clamp(prezent_get_screen_video_delay_ms(core, sid.c_str()), 0, 500);
+            }
+        }
+        collect_delay_textures();
+        bool any_ring = false;
+        bool changed = false;
+        for (auto& [sid, tp] : screen_outputs) {
+            if (!tp) continue;
+            ScreenOutputTarget& t = *tp;
+            if (delays_output(t)) {
+                update_delay_ring(t);
+            } else if (!t.delay_ring.empty() || t.delay_alloc_gen != 0) {
+                release_delay_ring(t);
+            }
+            any_ring = any_ring || t.delay_frames() > 0;
+            const int32_t eff = delays_output(t) ? t.effective_delay_ms() : 0;
+            if (eff != t.delay_published_ms) {
+                t.delay_published_ms = eff;
+                changed = true;
+            }
+        }
+        if (changed) publish_effective_delays();
+        // A frame composed now reaches the screen `delay` later: keep presenting until it has, even when
+        // nothing else moves. A present that only flushes the ring does not extend this.
+        if (any_ring && content_needs_present()) {
+            for (auto& [sid, tp] : screen_outputs) {
+                if (!tp || tp->delay_frames() <= 0) continue;
+                const double period = tp->period_ns();
+                tp->delay_settle_until_ns =
+                    now_ns + std::llround((static_cast<double>(tp->delay_frames()) + 2.0) * period);
+            }
+        }
+    }
+
+    void publish_effective_delays() {
+        std::lock_guard<std::mutex> lock(delay_pub_mutex);
+        delay_published.clear();
+        for (const auto& [sid, t] : screen_outputs) {
+            if (t && t->delay_published_ms > 0) delay_published[sid] = t->delay_published_ms;
+        }
+    }
+
+    bool delay_needs_present(int64_t now_ns) const {
+        for (const auto& [sid, t] : screen_outputs) {
+            if (!t) continue;
+            if (t->delay_alloc_gen != 0) return true;  // picked up by the next present
+            if (t->delay_frames() > 0 && now_ns < t->delay_settle_until_ns) return true;
+        }
+        return false;
+    }
+
+    // Something may look different from the last present (everything except the picture-delay ring flushing).
+    bool content_needs_present() const {
+        if (is_av_sync_test_active()) return true;
+        if (media->in_flight.load(std::memory_order_acquire)) return true;
+        if (stage_worker.has_work_or_ready()) return true;
+        if (!video_player.active_path.empty() && video_player.needs_present()) return true;
+        // Also while the camera is still starting, interrupted or being retried: its frames arrive from another
+        // queue, so only a running loop shows them the moment it (re)appears. A lost camera costs a plain present.
+        if (camera_wanted) return true;
+        if (any_transition_active()) return true;
+        if (program_recorder.is_active()) return true;
+        // Refresh native Stage Display / Stage NDI once per second as wall-clock & timers advance.
+        bool stage_active = (ndi_was_active && ndi_screen_id == "screen_stage");
+        if (!stage_active) {
+            for (const auto& [sid, tgt] : screen_outputs) {
+                if (tgt && tgt->role == "stage" && tgt->display_connected) { stage_active = true; break; }
+            }
+        }
+        if (stage_active) {
+            const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            if (now_sec != last_stage_clock_sec) return true;
+        }
+        if (!core) return false;
+        // Self-consistent with core: whatever changed the output since the last rendered frame (LAN remote,
+        // MIDI, timers, a failed overlay upload) still needs a present, whoever caused it.
+        if (prezent_get_state_revision(core) != rendered_state_revision) return true;
+        // Recording requests do not move the state revision; one present is needed to act on them.
+        PrezentProductionStatus prod{};
+        if (prezent_get_production_status(core, &prod) == PREZENT_OK && prod.is_recording) return true;
+        // Neither do audio play / stop and switching the NDI / DeckLink outputs (possibly from a LAN remote or
+        // MIDI, with no host present to follow): the track kept playing after "stop" until the next slide change.
+        PrezentBroadcastStatus bstatus{};
+        if (prezent_get_broadcast_status(core, &bstatus) == PREZENT_OK) {
+            if (audio_player.active_path != bstatus.active_audio_track_path ||
+                audio_player.active_channel_start != bstatus.active_audio_channel_start) return true;
+            if ((bstatus.ndi_sender_active != 0) != ndi_was_active) return true;
+        }
+        PrezentDeckLinkConfig dl_cfg{};
+        if (prezent_decklink_get_config(core, &dl_cfg) == PREZENT_OK &&
+            (dl_cfg.enabled != 0) != decklink_was_active) return true;
+        return false;
+    }
+
+    // NDI / DeckLink frames of a delayed screen are sent `delay` later (exact ms: they have no refresh grid).
+    struct DelayedStreamFrame {
+        int64_t due_ns = 0;
+        std::vector<uint8_t> rgba;
+        bool to_ndi = false;
+        bool to_decklink = false;
+    };
+    static constexpr size_t kMaxDelayedStreamFrames = 8;  // 1080p RGBA: 8 MB each
+    static constexpr uint32_t kStreamW = 1920;
+    static constexpr uint32_t kStreamH = 1080;
+    std::deque<DelayedStreamFrame> delayed_stream_frames;
+
+    void submit_stream_frame_now(const uint8_t* rgba, bool to_ndi, bool to_decklink) {
+        if (to_ndi) prezent_submit_ndi_rgba_frame(core, rgba, kStreamW, kStreamH);
+        if (to_decklink) prezent_decklink_submit_rgba_frame(core, rgba, kStreamW, kStreamH);
+    }
+
+    void flush_delayed_stream_frames(int64_t now_ns) {
+        while (!delayed_stream_frames.empty() && delayed_stream_frames.front().due_ns <= now_ns) {
+            const DelayedStreamFrame& f = delayed_stream_frames.front();
+            submit_stream_frame_now(f.rgba.data(), f.to_ndi, f.to_decklink);
+            delayed_stream_frames.pop_front();
+        }
+    }
+
+    void send_stream_frame(bool to_ndi, bool to_decklink, int32_t delay_ms) {
+        if (delay_ms <= 0) {
+            flush_delayed_stream_frames(INT64_MAX);  // keep the order when the delay is switched off
+            submit_stream_frame_now(ndi_stream_rgba.data(), to_ndi, to_decklink);
+            return;
+        }
+        if (delayed_stream_frames.size() >= kMaxDelayedStreamFrames) {
+            const DelayedStreamFrame& f = delayed_stream_frames.front();  // bounded memory: send the oldest early
+            submit_stream_frame_now(f.rgba.data(), f.to_ndi, f.to_decklink);
+            delayed_stream_frames.pop_front();
+        }
+        delayed_stream_frames.push_back(DelayedStreamFrame{
+            prezent::av::AvSyncClock::now_ns() + static_cast<int64_t>(std::clamp(delay_ms, 0, 500)) * 1'000'000LL,
+            ndi_stream_rgba, to_ndi, to_decklink});
+    }
+
+    // ---- Automatic A/V sync measurement ----
+
+    std::shared_ptr<prezent::av::AvSyncMeasureSession> measure = std::make_shared<prezent::av::AvSyncMeasureSession>();
+    PrezentAvSyncCapture* measure_capture = nil;
+    std::string measure_screen_id;
+
+    void stop_measure_capture() {
+        if (measure_capture) {
+            [measure_capture stop];  // async on its own queue; the capture object keeps the session alive
+            measure_capture = nil;
+        }
+    }
+
+    // The A/V sync test is on `sid` (directly or globally) and not blacked out.
+    bool av_sync_showing_on(const std::string& sid, bool global_blackout) const {
+        if (!core || global_blackout || av_sync_epoch_ns <= 0) return false;
+        if (resolve_test_pattern_for_screen(sid).pattern != PREZENT_TEST_PATTERN_AV_SYNC) return false;
+        PrezentRenderSnapshot ss{};
+        if (prezent_get_screen_render_snapshot(core, sid.c_str(), &ss) == PREZENT_OK && ss.is_blackout) return false;
+        return true;
+    }
+
+    // Picture delay actually applied to `sid` and its refresh period (ms).
+    std::pair<int32_t, double> screen_delay_and_period(const std::string& sid) const {
+        auto it = screen_outputs.find(sid);
+        if (it == screen_outputs.end() || !it->second) {
+            return {0, 1000.0 / std::clamp(display_refresh_hz, 10.0, 500.0)};
+        }
+        const ScreenOutputTarget& t = *it->second;
+        return {delays_output(t) ? t.effective_delay_ms() : 0, t.period_ns() * 1e-6};
+    }
+
+    bool current_blackout() const {
+        PrezentRenderSnapshot snap{};
+        return core && prezent_get_render_snapshot(core, &snap) == PREZENT_OK && snap.is_blackout;
+    }
+
+    // Housekeeping tick (render thread, never the audio thread): ends the capture once the data is complete or the
+    // measurement failed, and hands the analysis to a background queue.
+    void measurement_housekeeping(bool global_blackout) {
+        if (!measure_capture) return;
+        if (measure->collecting()) {
+            const int64_t now = prezent::av::AvSyncClock::now_ns();
+            const int32_t video_delay = screen_delay_and_period(measure_screen_id).first;
+            const bool showing = av_sync_showing_on(measure_screen_id, global_blackout);
+            if (measure->poll(now, prezent_get_audio_output_delay_ms(core), video_delay, showing)) {
+                std::shared_ptr<prezent::av::AvSyncMeasureSession> sess = measure;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    try {
+                        sess->finish();
+                    } catch (...) {
+                        std::fprintf(stderr, "[prezent-engine] A/V measurement analysis: caught exception\n");
+                    }
+                });
+            }
+        }
+        if (!measure->collecting()) stop_measure_capture();
+    }
+
+    PrezentStatus start_measurement(const std::string& sid, const char* camera_id, const char* mic_id, int32_t beats) {
+        if (!av_sync_showing_on(sid, current_blackout())) return PREZENT_ERR_NOT_FOUND;
+        NSString* cam_uid = [NSString stringWithUTF8String:camera_id];
+        NSString* mic_uid = [NSString stringWithUTF8String:mic_id];
+        AVCaptureDevice* cam = cam_uid.length ? [AVCaptureDevice deviceWithUniqueID:cam_uid] : nil;
+        AVCaptureDevice* mic = mic_uid.length ? [AVCaptureDevice deviceWithUniqueID:mic_uid] : nil;
+        if (!cam || ![cam hasMediaType:AVMediaTypeVideo] || !mic || ![mic hasMediaType:AVMediaTypeAudio]) {
+            return PREZENT_ERR_NOT_FOUND;
+        }
+        // Never ask here: the app requests access. Asking would also open an OS prompt mid-show.
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] != AVAuthorizationStatusAuthorized ||
+            [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
+            return PREZENT_ERR_IO;
+        }
+        NSError* err = nil;
+        AVCaptureDeviceInput* cam_in = [AVCaptureDeviceInput deviceInputWithDevice:cam error:&err];
+        AVCaptureDeviceInput* mic_in = cam_in ? [AVCaptureDeviceInput deviceInputWithDevice:mic error:&err] : nil;
+        if (!cam_in || !mic_in) {
+            std::fprintf(stderr, "[prezent_engine] A/V measurement: device can't be opened: %s\n",
+                         prezent_error_text(err, "unknown error").c_str());
+            return PREZENT_ERR_IO;
+        }
+        stop_measure_capture();
+        const auto [video_delay, frame_ms] = screen_delay_and_period(sid);
+        prezent::av::AvSyncMeasureSession::StartParams p;
+        p.epoch_ns = av_sync_epoch_ns;
+        p.now_ns = prezent::av::AvSyncClock::now_ns();
+        p.beats = beats;
+        p.audio_delay_ms = prezent_get_audio_output_delay_ms(core);
+        p.video_delay_ms = video_delay;
+        p.frame_ms = frame_ms;
+        measure->start(p);
+        measure_screen_id = sid;
+        measure_capture = [[PrezentAvSyncCapture alloc] initWithMeasurement:measure];
+        [measure_capture startWithCamera:cam_in microphone:mic_in];
+        rendered_state_revision = UINT64_MAX;
+        return PREZENT_OK;
+    }
+
+    void cancel_measurement() {
+        stop_measure_capture();
+        measure->cancel();
+        rendered_state_revision = UINT64_MAX;
+    }
 
     void clear_test_pattern_cache() {
         test_pattern_tex_cache.clear();
@@ -2836,7 +3915,11 @@ struct PrezentRenderer {
         const uint32_t w = std::clamp<uint32_t>(target_w > 0 ? target_w : 1920u, 320u, 3840u);
         const uint32_t h = std::clamp<uint32_t>(target_h > 0 ? target_h : 1080u, 180u, 2160u);
         const std::string slot_id = screen_id.empty() ? std::string("screen_main") : screen_id;
-        const std::string key = std::to_string(setting.pattern) + "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + slot_id + "|" + setting.custom_path;
+        const int32_t delay_ms = (setting.pattern == PREZENT_TEST_PATTERN_AV_SYNC && core)
+            ? prezent_get_audio_output_delay_ms(core)
+            : 0;
+        const std::string key = std::to_string(setting.pattern) + "|" + std::to_string(w) + "x" + std::to_string(h)
+            + "|" + slot_id + "|" + setting.custom_path + "|d=" + std::to_string(delay_ms);
         if (auto it = test_pattern_tex_cache.find(slot_id); it != test_pattern_tex_cache.end() && it->second.key == key && it->second.tex != nil) {
             return it->second.tex;
         }
@@ -2849,7 +3932,8 @@ struct PrezentRenderer {
             }
         } else {
             if (prezent::calibration::generate_test_pattern_rgba(
-                    setting.pattern, w, h, slot_id.c_str(), test_pattern_scratch_rgba)) {
+                    setting.pattern, w, h, slot_id.c_str(), test_pattern_scratch_rgba,
+                    delay_ms, /*av_sync_static_zero_ref=*/false)) {
                 tex = new_overlay_texture(device, w, h, test_pattern_scratch_rgba.data(), static_cast<size_t>(w) * 4u);
             }
         }
@@ -3058,6 +4142,9 @@ struct PrezentRenderer {
         overlay_cache_clear();
         still_cache_clear();
         release_camera();
+        // Capture callbacks and a running analysis hold their own reference to the session: nothing waits here.
+        stop_measure_capture();
+        measure->cancel();
     }
 
     // ---- Multi-Output Window Placement & Display Hot-Plug (main thread) ----
@@ -3083,6 +4170,11 @@ struct PrezentRenderer {
         }
         target.display_name = screen.localizedName ? std::string([screen.localizedName UTF8String]) : std::string();
         target.display_connected = true;
+        target.refresh_hz = 60.0;
+        if (@available(macOS 12.0, *)) {
+            const NSInteger max_fps = screen.maximumFramesPerSecond;
+            if (max_fps >= 24 && max_fps <= 480) target.refresh_hz = static_cast<double>(max_fps);
+        }
     }
 
     void place_target_window(ScreenOutputTarget& target, NSArray<NSScreen*>* screens, NSUInteger idx) {
@@ -3251,6 +4343,7 @@ struct PrezentRenderer {
 
         place_target_window(*slot, screens, static_cast<NSUInteger>(idx));
         ensure_app_screen_observer();
+        delay_settings_revision = UINT64_MAX;
         rendered_state_revision = UINT64_MAX;
         return prezent_render_present_frame(this);
     }
@@ -3271,6 +4364,7 @@ struct PrezentRenderer {
         }
         screen_outputs.erase(it);
         output_order.erase(std::remove(output_order.begin(), output_order.end(), screen_id), output_order.end());
+        publish_effective_delays();
         if (screen_outputs.empty() && app_screen_observer) {
             [[NSNotificationCenter defaultCenter] removeObserver:app_screen_observer];
             app_screen_observer = nil;
@@ -3289,6 +4383,7 @@ struct PrezentRenderer {
         }
         screen_outputs.clear();
         output_order.clear();
+        publish_effective_delays();
     }
 
     // Everything that belongs to one MTLDevice. Built completely before any of it replaces the live state.
@@ -3368,6 +4463,9 @@ struct PrezentRenderer {
             target->transition_active = false;
             target->in_flight_sem = dispatch_semaphore_create(3);
             target->pacing = LayerPacing{};
+            release_delay_ring(*target);  // its textures belong to the previous device; rebuilt on the next present
+            target->delay_w = 0;
+            target->delay_h = 0;
             if (target->layer) configure_metal_layer(target->layer, device, &video_config);
         }
 
@@ -3708,7 +4806,7 @@ struct PrezentRenderer {
             }
         }
         audio_player.sync(bstatus.active_audio_track_path, bstatus.active_audio_channel_start, track_gain_db, track_muted);
-        worship_pad_audio.sync(core);
+        update_av_sync_epoch_and_audio(snap.is_blackout);
 
         // Non-blocking: the capture object starts, stops, retries (with backoff) and recovers on its own queue.
         const bool want_camera = (bstatus.live_video_input_enabled != 0);
@@ -3730,9 +4828,11 @@ struct PrezentRenderer {
         decklink_was_active = dl_active;
         if (!ndi_active && !dl_active) {
             std::vector<uint8_t>().swap(ndi_stream_rgba);  // both off: give the 8 MB frame buffer back
+            delayed_stream_frames.clear();
         } else if (prezent_has_deterministic_text_engine(core)) {
-            constexpr uint32_t kNdiW = 1920;
-            constexpr uint32_t kNdiH = 1080;
+            flush_delayed_stream_frames(prezent::av::AvSyncClock::now_ns());
+            constexpr uint32_t kNdiW = kStreamW;
+            constexpr uint32_t kNdiH = kStreamH;
             if (ndi_screen_id == "screen_stage") {
                 PrezentStageSnapshot st_snap{};
                 if (prezent_get_stage_snapshot(core, &st_snap) == PREZENT_OK) {
@@ -3755,12 +4855,9 @@ struct PrezentRenderer {
                     if (prezent_render_styled_overlay_bitmap(
                             core, &stream_snap, kNdiW, kNdiH,
                             ndi_stream_rgba.data(), ndi_stream_rgba.size()) == PREZENT_OK) {
-                        if (ndi_active) {
-                            prezent_submit_ndi_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
-                        }
-                        if (dl_active) {
-                            prezent_decklink_submit_rgba_frame(core, ndi_stream_rgba.data(), kNdiW, kNdiH);
-                        }
+                        // Carries the picture delay of the screen it shows (the stage feed is never delayed).
+                        send_stream_frame(ndi_active, dl_active,
+                                          std::clamp(prezent_get_screen_video_delay_ms(core, target_ndi), 0, 500));
                         ndi_pushed_revision = snap.frame_revision;
                     }
                 }
@@ -3812,7 +4909,8 @@ struct PrezentRenderer {
         bool media_is_ycocg,
         id<MTLTexture> cur_overlay_tex,
         id<MTLTexture> prev_overlay_tex,
-        float alpha_t) {
+        float alpha_t,
+        const float* avsync_override = nullptr) {
         if (!cmd || !target_tex) return;
 
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -3841,11 +4939,20 @@ struct PrezentRenderer {
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
 
-        auto draw_video_frame = [&](const MetalVideoFrame& vf, bool is_ycocg) {
+        auto draw_video_frame = [&](const MetalVideoFrame& vf, bool is_ycocg, const float* avsync_p = nullptr) {
             if (!vf.y_or_bgra) return;
             u.tint[0] = 1.0f; u.tint[1] = 1.0f; u.tint[2] = 1.0f; u.tint[3] = 1.0f;
             u.opacity = 1.0f;
             u.color_mode = is_ycocg ? 1.0f : 0.0f;
+            if (avsync_p) {
+                u.avsync_params[0] = avsync_p[0];
+                u.avsync_params[1] = avsync_p[1];
+                u.avsync_params[2] = avsync_p[2];
+                u.avsync_params[3] = avsync_p[3];
+            } else {
+                u.avsync_params[0] = 0.0f; u.avsync_params[1] = 0.0f;
+                u.avsync_params[2] = 0.0f; u.avsync_params[3] = 0.0f;
+            }
             if (vf.is_nv12 && vf.uv) {
                 [enc setRenderPipelineState:nv12_pso];
                 [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -3869,10 +4976,12 @@ struct PrezentRenderer {
             draw_video_frame(camera_frame, false);
         }
 
-        // Layer 3: Zero-Copy Hardware NV12 Video / HAP BC1/BC3/YCoCg / Still Media Background
+        // Layer 3: Zero-Copy Hardware NV12 Video / HAP BC1/BC3/YCoCg / Still Media Background / Test Pattern
         if (!snap.is_blackout && media_frame.y_or_bgra && (snap.active_layers_mask & PREZENT_LAYER_MEDIA) != 0) {
-            draw_video_frame(media_frame, media_is_ycocg);
+            draw_video_frame(media_frame, media_is_ycocg, avsync_override);
         }
+        u.avsync_params[0] = 0.0f; u.avsync_params[1] = 0.0f;
+        u.avsync_params[2] = 0.0f; u.avsync_params[3] = 0.0f;
 
         // Layers 4-8: Deterministic Slide, Announcements, Props, Messages & Mask (6 GPU transition modes)
         if (!snap.is_blackout) {
@@ -3961,7 +5070,11 @@ struct PrezentRenderer {
         bool media_is_ycocg,
         id<MTLTexture> cur_overlay_tex,
         id<MTLTexture> prev_overlay_tex,
-        float alpha_t) {
+        float alpha_t,
+        const float* avsync_override = nullptr,
+        ScreenOutputTarget* delay_target = nullptr,
+        bool delay_bypass = false,
+        int64_t now_ns = 0) {
         if (!layer || !device || !queue || !in_flight_sem) return true;
         // Minimised / collapsed view: there is nothing to draw into (nextDrawable would fail on every frame).
         const CGSize size = layer.drawableSize;
@@ -4008,7 +5121,24 @@ struct PrezentRenderer {
             dispatch_semaphore_signal(sem);
         }];
 
-        encode_composite_pass(cmd, drawable.texture, snap, warp, camera_frame, media_frame, media_is_ycocg, cur_overlay_tex, prev_overlay_tex, alpha_t);
+        // Picture delay: compose into the ring, show an earlier ring frame. Same queue, so Metal's hazard tracking
+        // orders this copy before any later present overwrites that slot.
+        id<MTLTexture> compose_tex = drawable.texture;
+        id<MTLTexture> show_tex = nil;
+        if (delay_target) {
+            id<MTLTexture> ring_compose = nil;
+            id<MTLTexture> ring_show = nil;
+            if (route_through_delay_ring(*delay_target, drawable.texture, delay_bypass, now_ns, &ring_compose, &ring_show)) {
+                compose_tex = ring_compose;
+                show_tex = ring_show;
+            } else {
+                delay_target->delay_shown_at_ns = 0;
+            }
+        }
+        if (compose_tex) {
+            encode_composite_pass(cmd, compose_tex, snap, warp, camera_frame, media_frame, media_is_ycocg, cur_overlay_tex, prev_overlay_tex, alpha_t, avsync_override);
+        }
+        if (show_tex) encode_texture_copy(cmd, show_tex, drawable.texture);
         [cmd presentDrawable:drawable];
         [cmd commit];
         return true;
@@ -4195,6 +5325,7 @@ struct PrezentRenderer {
         sync_media(snap, mute_video);
         drain_remote_media_commands();
         sync_broadcast_and_audio(snap);
+        measurement_housekeeping(snap.is_blackout);
 
         video_player.sync_audio_routing(core);
         video_player.apply_audio_state(mute_video);
@@ -4255,6 +5386,35 @@ struct PrezentRenderer {
         bool outputs_ok = true;
         bool has_stage_output = false;
         const MetalVideoFrame empty_vf{};
+        const int64_t present_now_ns = prezent::av::AvSyncClock::now_ns();
+        prepare_delay_rings(state_revision, present_now_ns);
+        const double hz_est = std::clamp(display_refresh_hz > 1.0 ? display_refresh_hz : 60.0, 24.0, 240.0);
+        const int64_t vsync_lead_ns = static_cast<int64_t>(std::llround(0.5e9 / hz_est));
+        const bool av_sync_on = is_av_sync_test_active();
+        const prezent::av::AvSyncVisualSample av_sample = av_sync_on
+            ? prezent::av::AvSyncClock::sample_visual(av_sync_epoch_ns, present_now_ns + vsync_lead_ns)
+            : prezent::av::AvSyncVisualSample{};
+        const float avsync_vec[4] = {
+            static_cast<float>(av_sample.phase_ms),
+            av_sample.flash_strength,
+            av_sample.frame_idx_60,
+            1.0f
+        };
+        // Automatic measurement: the measured screen alone shows the full-screen flash with a sharp rising edge,
+        // timed exactly like the test's own flash (same target present time).
+        const bool measuring = av_sync_on && measure_capture != nil && measure->collecting();
+        const prezent::av::AvSyncVisualSample measure_sample = measuring
+            ? prezent::av::AvSyncClock::sample_visual(av_sync_epoch_ns, present_now_ns + vsync_lead_ns, prezent::av::kMeasureFlashHoldMs)
+            : prezent::av::AvSyncVisualSample{};
+        const float measure_vec[4] = {
+            static_cast<float>(measure_sample.phase_ms),
+            measure_sample.flash_strength,
+            measure_sample.frame_idx_60,
+            2.0f
+        };
+        const auto av_vec_for = [&](const std::string& screen_id) -> const float* {
+            return (measuring && screen_id == measure_screen_id) ? measure_vec : avsync_vec;
+        };
         for (const std::string& sid : output_order) {
             auto it = screen_outputs.find(sid);
             if (it == screen_outputs.end() || !it->second) continue;
@@ -4284,7 +5444,9 @@ struct PrezentRenderer {
                     const bool ok = render_to_layer(
                         target.layer, target.in_flight_sem, target.pacing,
                         pat_snap, target.warp, empty_vf, pat_vf, false,
-                        nil, nil, 1.0f);
+                        nil, nil, 1.0f,
+                        st_pat.pattern == PREZENT_TEST_PATTERN_AV_SYNC ? av_vec_for(target.screen_id) : nullptr,
+                        &target, /*delay_bypass=*/false, present_now_ns);
                     outputs_ok = ok && outputs_ok;
                     continue;
                 }
@@ -4323,7 +5485,8 @@ struct PrezentRenderer {
                     const bool ok = render_to_layer(
                         target.layer, target.in_flight_sem, target.pacing,
                         stage_pass_snap, identity_warp(), empty_vf, empty_vf, false,
-                        target.cached_slide_tex, nil, 1.0f);
+                        target.cached_slide_tex, nil, 1.0f,
+                        nullptr, &target, /*delay_bypass=*/false, present_now_ns);
                     outputs_ok = ok && outputs_ok;
                 }
             } else {
@@ -4349,7 +5512,9 @@ struct PrezentRenderer {
                     const bool ok = render_to_layer(
                         target.layer, target.in_flight_sem, target.pacing,
                         pat_snap, target.warp, empty_vf, pat_vf, false,
-                        nil, nil, 1.0f);
+                        nil, nil, 1.0f,
+                        scr_pat.pattern == PREZENT_TEST_PATTERN_AV_SYNC ? av_vec_for(target.screen_id) : nullptr,
+                        &target, /*delay_bypass=*/false, present_now_ns);
                     outputs_ok = ok && outputs_ok;
                 } else {
                     float scr_alpha = 1.0f;
@@ -4360,7 +5525,8 @@ struct PrezentRenderer {
                     const bool ok = render_to_layer(
                         target.layer, target.in_flight_sem, target.pacing,
                         scr_snap, target.warp, camera_frame, media_frame, media_is_ycocg,
-                        target.cached_slide_tex, target.prev_slide_tex, scr_alpha);
+                        target.cached_slide_tex, target.prev_slide_tex, scr_alpha,
+                        nullptr, &target, /*delay_bypass=*/scr_snap.is_blackout, present_now_ns);
                     outputs_ok = ok && outputs_ok;
                 }
             }
@@ -4388,7 +5554,8 @@ struct PrezentRenderer {
                     outputs_ok = render_to_layer(
                         prev, preview_in_flight_sem, preview_pacing,
                         pat_snap, cached_warp, empty_vf, pat_vf, false,
-                        nil, nil, 1.0f) && outputs_ok;
+                        nil, nil, 1.0f,
+                        prev_pat.pattern == PREZENT_TEST_PATTERN_AV_SYNC ? avsync_vec : nullptr) && outputs_ok;
                 } else {
                     outputs_ok = render_to_layer(
                         prev, preview_in_flight_sem, preview_pacing,
@@ -4604,45 +5771,10 @@ PrezentStatus prezent_render_get_playback_telemetry(
 
 bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) try {
     if (!renderer) return false;
-    if (renderer->media->in_flight.load(std::memory_order_acquire)) return true;
-    if (renderer->stage_worker.has_work_or_ready()) return true;
-    if (!renderer->video_player.active_path.empty() && renderer->video_player.needs_present()) return true;
-    // Also while the camera is still starting, interrupted or being retried: its frames arrive from another
-    // queue, so only a running loop shows them the moment it (re)appears. A lost camera costs a plain present.
-    if (renderer->camera_wanted) return true;
-    if (renderer->any_transition_active()) return true;
-    if (renderer->program_recorder.is_active()) return true;
-    // Refresh native Stage Display / Stage NDI once per second as wall-clock & timers advance.
-    bool stage_active = (renderer->ndi_was_active && renderer->ndi_screen_id == "screen_stage");
-    if (!stage_active) {
-        for (const auto& [sid, tgt] : renderer->screen_outputs) {
-            if (tgt && tgt->role == "stage" && tgt->display_connected) { stage_active = true; break; }
-        }
-    }
-    if (stage_active) {
-        const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        if (now_sec != renderer->last_stage_clock_sec) return true;
-    }
-    if (!renderer->core) return false;
-    // Self-consistent with core: whatever changed the output since the last rendered frame (LAN remote,
-    // MIDI, timers, a failed overlay upload) still needs a present, whoever caused it.
-    if (prezent_get_state_revision(renderer->core) != renderer->rendered_state_revision) return true;
-    // Recording requests do not move the state revision; one present is needed to act on them.
-    PrezentProductionStatus prod{};
-    if (prezent_get_production_status(renderer->core, &prod) == PREZENT_OK && prod.is_recording) return true;
-    // Neither do audio play / stop and switching the NDI / DeckLink outputs (possibly from a LAN remote or
-    // MIDI, with no host present to follow): the track kept playing after "stop" until the next slide change.
-    PrezentBroadcastStatus bstatus{};
-    if (prezent_get_broadcast_status(renderer->core, &bstatus) == PREZENT_OK) {
-        if (renderer->audio_player.active_path != bstatus.active_audio_track_path ||
-            renderer->audio_player.active_channel_start != bstatus.active_audio_channel_start) return true;
-        if ((bstatus.ndi_sender_active != 0) != renderer->ndi_was_active) return true;
-    }
-    PrezentDeckLinkConfig dl_cfg{};
-    if (prezent_decklink_get_config(renderer->core, &dl_cfg) == PREZENT_OK &&
-        (dl_cfg.enabled != 0) != renderer->decklink_was_active) return true;
-    return false;
+    if (renderer->content_needs_present()) return true;
+    if (renderer->measure_capture) return true;              // capture and analysis are driven by presents
+    if (!renderer->delayed_stream_frames.empty()) return true;  // NDI / DeckLink frames waiting for their delay
+    return renderer->delay_needs_present(prezent::av::AvSyncClock::now_ns());
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return false; }
 
 PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) try {
@@ -4730,6 +5862,7 @@ PrezentStatus prezent_render_set_ndi_screen_id(
     const char* screen_id) try {
     if (!renderer || !screen_id || screen_id[0] == '\0') return PREZENT_ERR_INVALID_ARG;
     renderer->ndi_screen_id = screen_id;
+    renderer->delayed_stream_frames.clear();  // frames of the previous source must not follow the new one
     renderer->ndi_pushed_revision = 0;
     renderer->ndi_stage_hash = 0;
     renderer->rendered_state_revision = UINT64_MAX;
@@ -4868,7 +6001,7 @@ PrezentStatus prezent_render_set_test_pattern(
     int32_t pattern,
     const char* custom_image_path) try {
     if (!renderer) return PREZENT_ERR_INVALID_ARG;
-    if (pattern < PREZENT_TEST_PATTERN_NONE || pattern > PREZENT_TEST_PATTERN_CUSTOM_IMAGE) {
+    if (pattern < PREZENT_TEST_PATTERN_NONE || pattern > PREZENT_TEST_PATTERN_AV_SYNC) {
         return PREZENT_ERR_INVALID_ARG;
     }
     const std::string cpath = (custom_image_path && custom_image_path[0]) ? std::string(custom_image_path) : std::string();
@@ -4892,6 +6025,15 @@ PrezentStatus prezent_render_set_test_pattern(
     if (renderer->global_test_pattern.pattern == PREZENT_TEST_PATTERN_NONE && renderer->screen_test_patterns.empty()) {
         renderer->clear_test_pattern_cache();
     }
+    bool blackout = false;
+    if (renderer->core) {
+        PrezentRenderSnapshot snap{};
+        if (prezent_get_render_snapshot(renderer->core, &snap) == PREZENT_OK) {
+            blackout = snap.is_blackout;
+        }
+    }
+    renderer->update_av_sync_epoch_and_audio(blackout);
+    renderer->measurement_housekeeping(blackout);  // a measurement whose test was switched off fails now
     renderer->rendered_state_revision = UINT64_MAX;
     return PREZENT_OK;
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
@@ -4906,6 +6048,97 @@ int32_t prezent_render_get_test_pattern(
     return renderer->resolve_test_pattern_for_screen(std::string(screen_id)).pattern;
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_TEST_PATTERN_NONE; }
 
+PrezentStatus prezent_render_get_av_sync_status(
+    const PrezentRenderer* renderer,
+    PrezentAvSyncStatus* out_status) try {
+    if (!renderer || !out_status) return PREZENT_ERR_INVALID_ARG;
+    PrezentAvSyncStatus st{};
+    const bool active = renderer->is_av_sync_test_active();
+    st.active = active ? 1u : 0u;
+    st.delay_ms = renderer->core ? prezent_get_audio_output_delay_ms(renderer->core) : 0;
+    st.audio_latency_ms = renderer->worship_pad_audio.measured_output_latency_ms();
+    if (active && renderer->av_sync_epoch_ns > 0) {
+        const auto sample = prezent::av::AvSyncClock::sample_visual(
+            renderer->av_sync_epoch_ns, prezent::av::AvSyncClock::now_ns());
+        st.phase_ms = sample.phase_ms;
+        st.flash_active = (sample.flash_strength > 0.5f) ? 1u : 0u;
+        st.beat_count = sample.beat_count;
+    }
+    *out_status = st;
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+// ---- Per-screen picture delay + automatic A/V sync measurement ----
+
+int32_t prezent_render_get_effective_video_delay_ms(const PrezentRenderer* renderer, const char* screen_id) try {
+    if (!renderer || !screen_id || screen_id[0] == '\0') return 0;
+    std::lock_guard<std::mutex> lock(renderer->delay_pub_mutex);
+    const auto it = renderer->delay_published.find(screen_id);
+    return it == renderer->delay_published.end() ? 0 : it->second;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return 0; }
+
+// Enumeration only: no device is opened, so no permission prompt.
+int32_t prezent_render_list_capture_devices(PrezentCaptureDeviceInfo* out_devices, int32_t capacity) try {
+    @autoreleasepool {
+        NSMutableArray<AVCaptureDeviceType>* video_types = [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+        NSArray<AVCaptureDeviceType>* audio_types = nil;
+        if (@available(macOS 14.0, *)) {
+            // Continuity Camera is only reported as its own type when the app opts in (Info.plist
+            // NSCameraUseContinuityCameraDeviceType); otherwise it appears as a wide-angle camera.
+            [video_types addObject:AVCaptureDeviceTypeExternal];
+            [video_types addObject:AVCaptureDeviceTypeContinuityCamera];
+            audio_types = @[AVCaptureDeviceTypeMicrophone];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [video_types addObject:AVCaptureDeviceTypeExternalUnknown];
+            audio_types = @[AVCaptureDeviceTypeBuiltInMicrophone];
+#pragma clang diagnostic pop
+        }
+        NSArray<AVCaptureDevice*>* cams = [AVCaptureDeviceDiscoverySession
+            discoverySessionWithDeviceTypes:video_types mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified].devices;
+        NSArray<AVCaptureDevice*>* mics = [AVCaptureDeviceDiscoverySession
+            discoverySessionWithDeviceTypes:audio_types mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified].devices;
+        int32_t total = 0;
+        const auto add = [&](AVCaptureDevice* dev, bool is_video) {
+            if (out_devices && total < capacity) {
+                PrezentCaptureDeviceInfo info{};
+                write_cstr(info.unique_id, sizeof(info.unique_id), dev.uniqueID ? std::string([dev.uniqueID UTF8String] ?: "") : std::string());
+                write_cstr(info.name, sizeof(info.name), dev.localizedName ? std::string([dev.localizedName UTF8String] ?: "") : std::string());
+                info.is_video = is_video ? 1u : 0u;
+                out_devices[total] = info;
+            }
+            ++total;
+        };
+        for (AVCaptureDevice* d in cams) add(d, true);
+        for (AVCaptureDevice* d in mics) add(d, false);
+        return total;
+    }
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return 0; }
+
+PrezentStatus prezent_render_start_av_sync_measurement(
+    PrezentRenderer* renderer, const char* screen_id, const char* camera_unique_id,
+    const char* microphone_unique_id, int32_t beats) try {
+    if (!renderer || !screen_id || !camera_unique_id || !microphone_unique_id) return PREZENT_ERR_INVALID_ARG;
+    if (screen_id[0] == '\0') return PREZENT_ERR_NOT_FOUND;
+    @autoreleasepool {
+        return renderer->start_measurement(screen_id, camera_unique_id, microphone_unique_id, beats);
+    }
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_cancel_av_sync_measurement(PrezentRenderer* renderer) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    renderer->cancel_measurement();
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+PrezentStatus prezent_render_get_av_sync_measurement(
+    const PrezentRenderer* renderer, PrezentAvSyncMeasurement* out_measurement) try {
+    if (!renderer || !out_measurement) return PREZENT_ERR_INVALID_ARG;
+    *out_measurement = renderer->measure->snapshot(prezent::av::AvSyncClock::now_ns());
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
 PrezentStatus prezent_render_export_test_pattern_png(
     int32_t pattern,
     uint32_t width,
@@ -4913,11 +6146,13 @@ PrezentStatus prezent_render_export_test_pattern_png(
     const char* label,
     const char* out_png_path) try {
     if (!out_png_path || out_png_path[0] == '\0') return PREZENT_ERR_INVALID_ARG;
-    if (pattern < PREZENT_TEST_PATTERN_ALIGNMENT_GRID || pattern > PREZENT_TEST_PATTERN_SAFE_AREAS) {
+    const bool valid = (pattern >= PREZENT_TEST_PATTERN_ALIGNMENT_GRID && pattern <= PREZENT_TEST_PATTERN_SAFE_AREAS) ||
+                       (pattern == PREZENT_TEST_PATTERN_AV_SYNC);
+    if (!valid) {
         return PREZENT_ERR_INVALID_ARG;
     }
     std::vector<uint8_t> rgba;
-    if (!prezent::calibration::generate_test_pattern_rgba(pattern, width, height, label, rgba)) {
+    if (!prezent::calibration::generate_test_pattern_rgba(pattern, width, height, label, rgba, 0, true)) {
         return PREZENT_ERR_INVALID_ARG;
     }
     if (!prezent::calibration::write_rgba_png(std::string(out_png_path), width, height, rgba.data())) {
@@ -4948,6 +6183,49 @@ PREZENT_ENGINE_API void prezent_render_testing_inject_failure(int32_t site, int3
 // Off-screen (recorder) composites encoded so far: must stand still when nothing is being recorded.
 PREZENT_ENGINE_API uint64_t prezent_render_testing_offscreen_passes(const PrezentRenderer* renderer) {
     return renderer ? renderer->offscreen_passes : 0;
+}
+
+// A window-less output for `screen_id`: an off-screen CAMetalLayer of width x height on a display refreshing at
+// `refresh_hz`, so the per-screen output paths (picture delay) run headless. Close it with
+// prezent_render_close_screen_output.
+PREZENT_ENGINE_API PrezentStatus prezent_render_testing_attach_offscreen_output(
+    PrezentRenderer* renderer, const char* screen_id, uint32_t width, uint32_t height, double refresh_hz) try {
+    if (!renderer || !screen_id || screen_id[0] == '\0' || width == 0 || height == 0) return PREZENT_ERR_INVALID_ARG;
+    const std::string sid(screen_id);
+    auto& slot = renderer->screen_outputs[sid];
+    if (!slot) {
+        slot = std::make_unique<PrezentRenderer::ScreenOutputTarget>();
+        slot->screen_id = sid;
+        slot->in_flight_sem = dispatch_semaphore_create(3);
+        renderer->output_order.push_back(sid);
+    }
+    slot->role = PrezentRenderer::infer_role(sid, nullptr);
+    CAMetalLayer* layer = [CAMetalLayer layer];
+    configure_metal_layer(layer, renderer->device, &renderer->video_config);
+    layer.drawableSize = CGSizeMake(width, height);
+    slot->layer = layer;
+    slot->display_connected = true;
+    slot->display_id = 0;
+    slot->refresh_hz = refresh_hz;
+    renderer->delay_settings_revision = UINT64_MAX;
+    renderer->rendered_state_revision = UINT64_MAX;
+    return PREZENT_OK;
+} catch (...) { return PREZENT_ERR_INTERNAL; }
+
+// Picture-delay ring of an output: its slot count, and how old (ms) the frame shown by the last present was when
+// it was presented (-1: the last present did not go through the ring).
+PREZENT_ENGINE_API int32_t prezent_render_testing_video_delay_slots(const PrezentRenderer* renderer, const char* screen_id) {
+    if (!renderer || !screen_id) return -1;
+    auto it = renderer->screen_outputs.find(screen_id);
+    return (it == renderer->screen_outputs.end() || !it->second) ? -1 : static_cast<int32_t>(it->second->delay_ring.size());
+}
+
+PREZENT_ENGINE_API double prezent_render_testing_video_delay_shown_age_ms(const PrezentRenderer* renderer, const char* screen_id) {
+    if (!renderer || !screen_id) return -1.0;
+    auto it = renderer->screen_outputs.find(screen_id);
+    if (it == renderer->screen_outputs.end() || !it->second || it->second->delay_shown_at_ns == 0) return -1.0;
+    const auto& t = *it->second;
+    return static_cast<double>(t.delay_shown_at_ns - t.delay_shown_stamp_ns) * 1e-6;
 }
 
 // Runs the main run loop (main-queue blocks, notifications) for `seconds`; the C++ tests have no run loop.

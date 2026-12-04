@@ -1,4 +1,5 @@
 using Prezent.CoreInterop;
+using System.Runtime.InteropServices;
 
 static void AssertTrue(bool condition, string message)
 {
@@ -429,9 +430,122 @@ unsafe
                 "A 1-entry buffer must get the primary display and nothing past it");
             Console.WriteLine($"[C# displays] {displayCount} display(s); primary: {displayBuf[0].GetName()} {displayBuf[0].Width}x{displayBuf[0].Height}");
         }
+
+        // A/V sync test status, read with the test OFF (turning it on would beep through this machine's speakers).
+        AssertTrue(PrezentNative.RenderGetAvSyncStatus(0, out _) == PrezentStatus.InvalidArg, "A null renderer must be refused");
+        AssertTrue(PrezentNative.RenderGetAvSyncStatus(rawRenderer, out var avSync) == PrezentStatus.Ok,
+            "prezent_render_get_av_sync_status must succeed on a fresh renderer");
+        AssertTrue(avSync.Active == 0 && avSync.FlashActive == 0 && avSync.BeatCount == 0,
+            "A fresh renderer has no A/V sync test running");
+        AssertTrue(avSync.DelayMs == PrezentNative.GetAudioOutputDelayMs(rawCore),
+            $"The A/V sync status must report the core's audio delay, got {avSync.DelayMs}");
+
+        // Picture delay and automatic A/V measurement bindings. No capture device is ever opened: devices are
+        // only counted, and the measurement is only started with made-up ids while the A/V sync test is off.
+        AssertTrue(PrezentNative.RenderGetEffectiveVideoDelayMs(0, "screen_main") == 0, "A null renderer applies no picture delay");
+        AssertTrue(PrezentNative.RenderGetEffectiveVideoDelayMs(rawRenderer, "screen_main") == 0,
+            "No screen output is open, so no picture delay applies");
+        int captureTotal = PrezentNative.RenderListCaptureDevices(null, 0);
+        AssertTrue(captureTotal >= 0, $"Counting capture devices must not fail, got {captureTotal}");
+        AssertTrue(PrezentNative.RenderGetAvSyncMeasurement(0, out _) == PrezentStatus.InvalidArg, "A null renderer must be refused");
+        AssertTrue(PrezentNative.RenderGetAvSyncMeasurement(rawRenderer, out var measure) == PrezentStatus.Ok &&
+                   measure.MeasureState == PrezentAvSyncMeasureState.Idle && measure.BeatsWanted == 0 && measure.GetMessage().Length == 0,
+            "A fresh renderer has no measurement");
+        AssertTrue(PrezentNative.RenderStartAvSyncMeasurement(rawRenderer, "screen_main", "prezent-test-no-such-camera", "prezent-test-no-such-mic", 3) != PrezentStatus.Ok,
+            "A measurement must not start without the A/V sync test showing (or with unknown devices)");
+        AssertTrue(PrezentNative.RenderCancelAvSyncMeasurement(rawRenderer) == PrezentStatus.Ok, "Cancelling with nothing running must succeed");
+        PrezentNative.RenderCancelAvSyncMeasurement(0);   // must not crash ("safe to call at any time")
+        AssertTrue(PrezentNative.RenderGetAvSyncMeasurement(rawRenderer, out measure) == PrezentStatus.Ok &&
+                   measure.MeasureState == PrezentAvSyncMeasureState.Idle,
+            "A refused start leaves the measurement idle");
+        Console.WriteLine($"[C# A/V measurement] {captureTotal} capture device(s) listed; bindings OK");
         PrezentNative.RenderDestroy(rawRenderer);
     }
     PrezentNative.EngineDestroy(rawCore);
+
+    // The A/V sync reference frame exports like the other built-in patterns.
+    var avSyncPng = Path.Combine(Path.GetTempPath(), $"prezent_cs_avsync_{Guid.NewGuid():N}.png");
+    try
+    {
+        AssertTrue(EngineViewModel.ExportTestPatternPng(PrezentTestPattern.AvSync, 640, 360, "SANCTUARY", avSyncPng),
+            "Exporting the A/V sync pattern (8) must succeed");
+        AssertTrue(new FileInfo(avSyncPng).Length > 0, "The exported A/V sync PNG must not be empty");
+    }
+    finally
+    {
+        if (File.Exists(avSyncPng)) File.Delete(avSyncPng);
+    }
+}
+
+// Stream (NDI) audio delay and per-screen picture delay: set, clamp, persist (temp database only).
+unsafe
+{
+    AssertTrue(Marshal.SizeOf<PrezentCaptureDeviceInfo>() == 392 && sizeof(PrezentCaptureDeviceInfo) == 392,
+        $"PrezentCaptureDeviceInfo must be 392 bytes, got {Marshal.SizeOf<PrezentCaptureDeviceInfo>()}");
+    AssertTrue(Marshal.SizeOf<PrezentAvSyncMeasurement>() == 336 && sizeof(PrezentAvSyncMeasurement) == 336,
+        $"PrezentAvSyncMeasurement must be 336 bytes, got {Marshal.SizeOf<PrezentAvSyncMeasurement>()}");
+    AssertTrue(Marshal.OffsetOf<PrezentAvSyncMeasurement>(nameof(PrezentAvSyncMeasurement.AudioMinusVideoMs)) == 16 &&
+               Marshal.OffsetOf<PrezentAvSyncMeasurement>(nameof(PrezentAvSyncMeasurement.MeasuredAudioDelayMs)) == 56 &&
+               Marshal.OffsetOf<PrezentAvSyncMeasurement>(nameof(PrezentAvSyncMeasurement.OutOfRange)) == 72 &&
+               Marshal.OffsetOf<PrezentAvSyncMeasurement>(nameof(PrezentAvSyncMeasurement.Message)) == 80,
+        "PrezentAvSyncMeasurement field offsets must match prezent_render_c.h");
+    AssertTrue(Marshal.OffsetOf<PrezentCaptureDeviceInfo>(nameof(PrezentCaptureDeviceInfo.IsVideo)) == 384,
+        "PrezentCaptureDeviceInfo.IsVideo must sit at byte 384");
+
+    var delayDb = Path.Combine(Path.GetTempPath(), $"prezent_cs_delays_{Guid.NewGuid():N}.sqlite3");
+    try
+    {
+        var c1 = PrezentNative.EngineCreate(delayDb);
+        AssertTrue(c1 != 0, "A temp database engine must open");
+        AssertTrue(PrezentNative.GetStreamAudioDelayMs(c1) == 0, "The stream audio delay defaults to 0");
+        AssertTrue(PrezentNative.SetStreamAudioDelayMs(c1, 120) == PrezentStatus.Ok && PrezentNative.GetStreamAudioDelayMs(c1) == 120,
+            "The stream audio delay must round-trip");
+        AssertTrue(PrezentNative.SetStreamAudioDelayMs(c1, 9999) == PrezentStatus.Ok && PrezentNative.GetStreamAudioDelayMs(c1) == 500,
+            "The stream audio delay clamps to 500 ms");
+        AssertTrue(PrezentNative.SetStreamAudioDelayMs(c1, -20) == PrezentStatus.Ok && PrezentNative.GetStreamAudioDelayMs(c1) == 0,
+            "The stream audio delay clamps to 0 ms");
+        AssertTrue(PrezentNative.SetStreamAudioDelayMs(c1, 80) == PrezentStatus.Ok, "Setting the stream delay must succeed");
+        AssertTrue(PrezentNative.GetAudioOutputDelayMs(c1) == 0, "The stream delay must not move the room delay");
+        AssertTrue(PrezentNative.SetStreamAudioDelayMs(0, 10) == PrezentStatus.InvalidArg && PrezentNative.GetStreamAudioDelayMs(0) == 0,
+            "A null engine must be refused");
+
+        AssertTrue(PrezentNative.GetScreenVideoDelayMs(c1, "screen_main") == 0, "A screen's picture delay defaults to 0");
+        AssertTrue(PrezentNative.SetScreenVideoDelayMs(c1, "screen_main", 250) == PrezentStatus.Ok &&
+                   PrezentNative.GetScreenVideoDelayMs(c1, "screen_main") == 250, "The picture delay must round-trip");
+        AssertTrue(PrezentNative.GetScreenVideoDelayMs(c1, "screen_lobby") == 0, "The picture delay is per screen");
+        AssertTrue(PrezentNative.SetScreenVideoDelayMs(c1, "screen_main", 1000) == PrezentStatus.Ok &&
+                   PrezentNative.GetScreenVideoDelayMs(c1, "screen_main") == 500, "The picture delay clamps to 500 ms");
+        AssertTrue(PrezentNative.SetScreenVideoDelayMs(c1, "screen_main", -1) == PrezentStatus.Ok &&
+                   PrezentNative.GetScreenVideoDelayMs(c1, "screen_main") == 0, "The picture delay clamps to 0 ms");
+        AssertTrue(PrezentNative.SetScreenVideoDelayMs(c1, "screen_lobby", 40) == PrezentStatus.Ok, "Setting the lobby delay must succeed");
+        AssertTrue(PrezentNative.SetScreenVideoDelayMs(0, "screen_main", 10) == PrezentStatus.InvalidArg &&
+                   PrezentNative.GetScreenVideoDelayMs(0, "screen_main") == 0, "A null engine must be refused");
+        PrezentNative.EngineDestroy(c1);
+
+        var c2 = PrezentNative.EngineCreate(delayDb);
+        AssertTrue(c2 != 0, "The temp database must reopen");
+        AssertTrue(PrezentNative.GetStreamAudioDelayMs(c2) == 80, $"The stream delay must persist, got {PrezentNative.GetStreamAudioDelayMs(c2)}");
+        AssertTrue(PrezentNative.GetScreenVideoDelayMs(c2, "screen_lobby") == 40, "The lobby picture delay must persist");
+        AssertTrue(PrezentNative.GetScreenVideoDelayMs(c2, "screen_main") == 0, "A picture delay set back to 0 must stay 0");
+        PrezentNative.EngineDestroy(c2);
+    }
+    finally
+    {
+        foreach (var f in new[] { delayDb, delayDb + "-wal", delayDb + "-shm", delayDb + "-journal" })
+            if (File.Exists(f)) File.Delete(f);
+    }
+
+    // The view model's wrappers (this one has no GPU renderer).
+    AssertTrue(vm.SetStreamAudioDelayMs(9999) && vm.StreamAudioDelayMs == 500, "The view model clamps the stream delay");
+    AssertTrue(vm.SetStreamAudioDelayMs(35) && vm.StreamAudioDelayMs == 35, "The view model sets the stream delay");
+    AssertTrue(vm.SetScreenVideoDelayMs("screen_main", 100) && vm.GetScreenVideoDelayMs("screen_main") == 100, "The view model sets a picture delay");
+    AssertTrue(vm.SetScreenVideoDelayMs("screen_main", 0) && vm.GetScreenVideoDelayMs("screen_main") == 0, "The view model clears a picture delay");
+    AssertTrue(vm.GetEffectiveVideoDelayMs("screen_main") == 0 && vm.GetAvSyncMeasurement() is null,
+        "Without a renderer nothing is delayed or measured");
+    AssertTrue(vm.StartAvSyncMeasurement("screen_main", "cam", "mic") == PrezentStatus.InvalidArg, "Without a renderer a measurement cannot start");
+    AssertTrue(!vm.ApplyAvSyncMeasurement("screen_main", default), "Only a finished measurement can be applied");
+    vm.SetStreamAudioDelayMs(0);
+    Console.WriteLine("[C# delays] stream audio delay, per-screen picture delay and struct layouts OK");
 }
 
 // The remembered audience display is found again by name and resolution, wherever the engine lists it now.

@@ -1371,6 +1371,34 @@ internal sealed class OutputGeometryStagePanel : UserControl
     private readonly Button _stageLivePatternPill;
     private readonly TextBlock _stageLivePatternText;
 
+    // A/V sync test live panel (visible only while the test runs)
+    private const string AvSyncCaution = "Plays a 1 kHz beep through the main audio output once per second.";
+    private readonly Border _avSyncPanel;
+    private readonly Slider _avSyncDelaySlider;
+    private readonly NumberBox _avSyncDelayBox;
+    private readonly TextBlock _avSyncLatencyText;
+
+    // Delays of the selected screen's picture and of the stream (NDI) audio (always visible)
+    private readonly NumberBox _pictureDelayBox;
+    private readonly TextBlock _pictureDelayAppliedText;
+    private readonly NumberBox _streamDelayBox;
+
+    // Automatic A/V measurement (camera + microphone at an audience seat), inside the A/V sync panel
+    private const string MeasureHint =
+        "Place a phone or webcam at an audience seat, pointed at this screen so it fills most of the picture; use its microphone.";
+    private readonly ComboBox _cameraCombo;
+    private readonly ComboBox _micCombo;
+    private readonly Button _measureBtn;
+    private readonly Button _cancelMeasureBtn;
+    private readonly Button _applyMeasureBtn;
+    private readonly ProgressBar _measureProgress;
+    private readonly TextBlock _measureStatusText;
+    private List<CaptureDeviceDto> _cameras = [];
+    private List<CaptureDeviceDto> _mics = [];
+    private bool _devicesLoaded;
+    private string? _measureScreenId;
+    private PrezentAvSyncMeasurement? _measureResult;
+
     // Interactive 16:9 optical canvas
     private readonly Grid _stageHost;
     private readonly Canvas _backdropCanvas;
@@ -1655,9 +1683,198 @@ internal sealed class OutputGeometryStagePanel : UserControl
             Content = patternStrip
         };
 
+        _avSyncDelaySlider = new Slider
+        {
+            Minimum = 0,
+            Maximum = 500,
+            StepFrequency = 1,
+            Value = _vm.AudioOutputDelayMs,
+            Width = 220,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _avSyncDelayBox = new NumberBox
+        {
+            Minimum = 0,
+            Maximum = 500,
+            Value = _vm.AudioOutputDelayMs,
+            Width = 120,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _avSyncDelaySlider.ValueChanged += (_, args) =>
+        {
+            if (_syncingControls) return;
+            SetAvSyncDelay(args.NewValue);
+        };
+        _avSyncDelayBox.ValueChanged += (_, args) =>
+        {
+            if (_syncingControls || double.IsNaN(args.NewValue)) return;
+            SetAvSyncDelay(args.NewValue);
+        };
+        _avSyncLatencyText = new TextBlock
+        {
+            Text = "Measured device latency: —",
+            FontSize = 11,
+            FontFamily = new FontFamily("Consolas"),
+            Foreground = StudioBrushes.TextSecondary,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var avSyncDelayRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        avSyncDelayRow.Children.Add(new TextBlock
+        {
+            Text = "Audio delay (ms)",
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = StudioBrushes.TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        avSyncDelayRow.Children.Add(_avSyncDelaySlider);
+        avSyncDelayRow.Children.Add(_avSyncDelayBox);
+        avSyncDelayRow.Children.Add(_avSyncLatencyText);
+        var avSyncStack = new StackPanel { Spacing = 5 };
+        avSyncStack.Children.Add(avSyncDelayRow);
+        avSyncStack.Children.Add(new TextBlock
+        {
+            Text = "Adjust the delay until the beep lands on the white flash (needle at 0 ms). Needle left of 0 when you hear the beep = audio early: add delay.",
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = StudioBrushes.TextSecondary
+        });
+
+        // Automatic measurement
+        _cameraCombo = new ComboBox { Header = "Camera", Width = 220, FontSize = 11, PlaceholderText = "No camera found" };
+        _micCombo = new ComboBox { Header = "Microphone", Width = 220, FontSize = 11, PlaceholderText = "No microphone found" };
+        var reloadDevicesBtn = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE72C", FontSize = 12 },
+            Padding = new Thickness(6, 4, 6, 4),
+            VerticalAlignment = VerticalAlignment.Bottom
+        };
+        ToolTipService.SetToolTip(reloadDevicesBtn, "Look for cameras and microphones again");
+        reloadDevicesBtn.Click += (_, _) => LoadCaptureDevices();
+        _measureBtn = new Button { Content = "Measure", FontSize = 11, VerticalAlignment = VerticalAlignment.Bottom };
+        _measureBtn.Click += (_, _) => StartMeasurement();
+        _cancelMeasureBtn = new Button { Content = "Cancel", FontSize = 11, VerticalAlignment = VerticalAlignment.Bottom, Visibility = Visibility.Collapsed };
+        _cancelMeasureBtn.Click += (_, _) =>
+        {
+            _vm.CancelAvSyncMeasurement();
+            RefreshMeasurement();
+        };
+        _applyMeasureBtn = new Button { Content = "Apply", FontSize = 11, VerticalAlignment = VerticalAlignment.Bottom, Visibility = Visibility.Collapsed };
+        _applyMeasureBtn.Click += (_, _) => ApplyMeasurement();
+        var measureRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        measureRow.Children.Add(_cameraCombo);
+        measureRow.Children.Add(_micCombo);
+        measureRow.Children.Add(reloadDevicesBtn);
+        measureRow.Children.Add(_measureBtn);
+        measureRow.Children.Add(_cancelMeasureBtn);
+        measureRow.Children.Add(_applyMeasureBtn);
+        _measureProgress = new ProgressBar { Minimum = 0, Maximum = 1, Value = 0, Width = 460, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
+        _measureStatusText = new TextBlock
+        {
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = StudioBrushes.TextPrimary,
+            Visibility = Visibility.Collapsed
+        };
+        avSyncStack.Children.Add(new TextBlock
+        {
+            Text = "Automatic measurement",
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = StudioBrushes.TextPrimary,
+            Margin = new Thickness(0, 6, 0, 0)
+        });
+        avSyncStack.Children.Add(new TextBlock
+        {
+            Text = MeasureHint,
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = StudioBrushes.TextSecondary
+        });
+        avSyncStack.Children.Add(measureRow);
+        avSyncStack.Children.Add(_measureProgress);
+        avSyncStack.Children.Add(_measureStatusText);
+        _avSyncPanel = new Border
+        {
+            Background = StudioBrushes.Canvas,
+            BorderBrush = StudioBrushes.Amber,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 6, 8, 6),
+            Child = avSyncStack,
+            Visibility = Visibility.Collapsed
+        };
+
+        // Picture delay of the selected screen, and the stream audio delay
+        _pictureDelayBox = new NumberBox
+        {
+            Minimum = 0,
+            Maximum = 500,
+            Value = _vm.GetScreenVideoDelayMs(_selectedScreenId),
+            Width = 120,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        ToolTipService.SetToolTip(_pictureDelayBox,
+            "Holds this screen's picture back, e.g. to wait for a slow sound system. Applied in whole display frames; the operator preview is never delayed.");
+        _pictureDelayBox.ValueChanged += (_, args) =>
+        {
+            if (_syncingControls || double.IsNaN(args.NewValue)) return;
+            _vm.SetScreenVideoDelayMs(_selectedScreenId, (int)Math.Round(args.NewValue));
+            RefreshDelayControls();
+        };
+        _pictureDelayAppliedText = new TextBlock
+        {
+            FontSize = 11,
+            FontFamily = new FontFamily("Consolas"),
+            Foreground = StudioBrushes.TextSecondary,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _streamDelayBox = new NumberBox
+        {
+            Minimum = 0,
+            Maximum = 500,
+            Value = _vm.StreamAudioDelayMs,
+            Width = 120,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        ToolTipService.SetToolTip(_streamDelayBox,
+            "Delays only the audio embedded in the NDI feed (the room audio delay waits for the projector, which the stream's picture does not have).");
+        _streamDelayBox.ValueChanged += (_, args) =>
+        {
+            if (_syncingControls || double.IsNaN(args.NewValue)) return;
+            _vm.SetStreamAudioDelayMs((int)Math.Round(args.NewValue));
+        };
+        TextBlock DelayLabel(string text) => new()
+        {
+            Text = text,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = StudioBrushes.TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var delayRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        delayRow.Children.Add(DelayLabel("Picture delay, this screen (ms)"));
+        delayRow.Children.Add(_pictureDelayBox);
+        delayRow.Children.Add(_pictureDelayAppliedText);
+        delayRow.Children.Add(DelayLabel("Stream audio delay (ms)"));
+        delayRow.Children.Add(_streamDelayBox);
+        var delayScroller = new ScrollViewer
+        {
+            HorizontalScrollMode = ScrollMode.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollMode = ScrollMode.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = delayRow
+        };
+
         var calStack = new StackPanel { Spacing = 7 };
         calStack.Children.Add(calHeader);
         calStack.Children.Add(patternScroller);
+        calStack.Children.Add(delayScroller);
+        calStack.Children.Add(_avSyncPanel);
 
         _calibrationCard = new Border
         {
@@ -2045,7 +2262,8 @@ internal sealed class OutputGeometryStagePanel : UserControl
         (PrezentTestPattern.FocusLedMap,   "Focus / LED", "Focus & LED Pixel Map",    "focus_led_map",         "1px/2px Nyquist optical lens focus gratings & numbered LED cabinet tile map"),
         (PrezentTestPattern.GrayscaleRgb,  "Color",       "Grayscale & RGB Purity",   "grayscale_rgb_match",   "16-step luminance patches, RGBCMY purity swatches & continuous banding ramps"),
         (PrezentTestPattern.SafeAreas,     "Safe Areas",  "Broadcast Safe Areas",     "broadcast_safe_areas",  "93% Action / 90% Title / 80% Sanctuary safe zones, 4:3, 2.39:1 scope & lower-third guide"),
-        (PrezentTestPattern.CustomImage,   "Custom…",     "Custom Calibration Image", "custom_pattern",        "Project a custom PNG/JPEG calibration image through this screen's live warp & blend")
+        (PrezentTestPattern.CustomImage,   "Custom…",     "Custom Calibration Image", "custom_pattern",        "Project a custom PNG/JPEG calibration image through this screen's live warp & blend"),
+        (PrezentTestPattern.AvSync,        "A/V Sync",    "A/V Sync (Beep + Flash)",  "av_sync",               "Once per second: a white flash on screen and a 1 kHz beep through the main audio output. Adjust the audio delay until they line up.")
     ];
 
     private PrezentTestPattern ActiveScopePattern =>
@@ -2064,11 +2282,248 @@ internal sealed class OutputGeometryStagePanel : UserControl
         {
             _vm.SetTestPattern(PrezentTestPattern.None, targetScreen);
         }
+        else if (pattern == PrezentTestPattern.AvSync)
+        {
+            _ = ConfirmAndStartAvSyncAsync(targetScreen);
+            return;
+        }
         else
         {
             _vm.SetTestPattern(pattern, targetScreen);
         }
         UpdateTestPatternVisuals();
+    }
+
+    // The test beeps through the main (PA) output, so the operator confirms before it starts.
+    private async Task ConfirmAndStartAvSyncAsync(string? targetScreen)
+    {
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Start the A/V sync test?",
+                Content = AvSyncCaution,
+                PrimaryButtonText = "Start Test",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            _vm.SetTestPattern(PrezentTestPattern.AvSync, targetScreen);
+            UpdateTestPatternVisuals();
+        }
+        catch (Exception ex)
+        {
+            _showNotice?.Invoke($"Could not start the A/V sync test: {ex.Message}");
+        }
+    }
+
+    private void SetAvSyncDelay(double valueMs)
+    {
+        _vm.SetAudioOutputDelayMs((int)Math.Round(valueMs));
+        ShowAvSyncDelay(_vm.AudioOutputDelayMs);
+    }
+
+    private void ShowAvSyncDelay(int delayMs)
+    {
+        _syncingControls = true;
+        try
+        {
+            if (_avSyncDelaySlider.Value != delayMs) _avSyncDelaySlider.Value = delayMs;
+            if (_avSyncDelayBox.Value != delayMs) _avSyncDelayBox.Value = delayMs;
+        }
+        finally
+        {
+            _syncingControls = false;
+        }
+    }
+
+    // Runs on MainWindow's existing status poll (via SyncExternalStatus); no timer of its own.
+    private void RefreshAvSyncStatus()
+    {
+        if (!_vm.IsAvSyncTestActive) return;
+        if (_vm.GetAvSyncStatus() is not { Active: not 0 } st) return;
+        _avSyncLatencyText.Text = $"Measured device latency: {st.AudioLatencyMs:0.0} ms";
+        // Don't overwrite a number the operator is typing.
+        if (_avSyncDelayBox.FocusState == FocusState.Unfocused) ShowAvSyncDelay(st.DelayMs);
+    }
+
+    // ---- Picture / stream delays ----
+
+    private void RefreshDelayControls()
+    {
+        _syncingControls = true;
+        try
+        {
+            // Don't overwrite a number the operator is typing.
+            if (_pictureDelayBox.FocusState == FocusState.Unfocused)
+            {
+                int setting = _vm.GetScreenVideoDelayMs(_selectedScreenId);
+                if (_pictureDelayBox.Value != setting) _pictureDelayBox.Value = setting;
+            }
+            if (_streamDelayBox.FocusState == FocusState.Unfocused && _streamDelayBox.Value != _vm.StreamAudioDelayMs)
+                _streamDelayBox.Value = _vm.StreamAudioDelayMs;
+        }
+        finally
+        {
+            _syncingControls = false;
+        }
+        int wanted = _vm.GetScreenVideoDelayMs(_selectedScreenId);
+        int applied = _vm.GetEffectiveVideoDelayMs(_selectedScreenId);
+        _pictureDelayAppliedText.Text = wanted == 0
+            ? "off"
+            : (applied > 0 ? $"applied: {applied} ms" : "applied when the output is open");
+    }
+
+    // ---- Automatic A/V measurement ----
+
+    private void LoadCaptureDevices()
+    {
+        _devicesLoaded = true;
+        IReadOnlyList<CaptureDeviceDto> devices;
+        try
+        {
+            devices = EngineViewModel.ListCaptureDevices();
+        }
+        catch (Exception ex)
+        {
+            devices = [];
+            _showNotice?.Invoke($"Could not list cameras and microphones: {ex.Message}");
+        }
+        var prevCam = _cameraCombo.SelectedIndex >= 0 && _cameraCombo.SelectedIndex < _cameras.Count ? _cameras[_cameraCombo.SelectedIndex].UniqueId : null;
+        var prevMic = _micCombo.SelectedIndex >= 0 && _micCombo.SelectedIndex < _mics.Count ? _mics[_micCombo.SelectedIndex].UniqueId : null;
+        _cameras = devices.Where(d => d.IsVideo).ToList();
+        _mics = devices.Where(d => !d.IsVideo).ToList();
+        _cameraCombo.Items.Clear();
+        foreach (var c in _cameras) _cameraCombo.Items.Add(c.Name);
+        _micCombo.Items.Clear();
+        foreach (var m in _mics) _micCombo.Items.Add(m.Name);
+        _cameraCombo.SelectedIndex = _cameras.Count == 0 ? -1 : Math.Max(0, _cameras.FindIndex(c => c.UniqueId == prevCam));
+        _micCombo.SelectedIndex = _mics.Count == 0 ? -1 : Math.Max(0, _mics.FindIndex(m => m.UniqueId == prevMic));
+    }
+
+    private void StartMeasurement()
+    {
+        if (_cameraCombo.SelectedIndex < 0 || _cameraCombo.SelectedIndex >= _cameras.Count ||
+            _micCombo.SelectedIndex < 0 || _micCombo.SelectedIndex >= _mics.Count)
+        {
+            _showNotice?.Invoke("Choose a camera and a microphone for the measurement.");
+            return;
+        }
+        var screenId = _selectedScreenId;
+        PrezentStatus st;
+        try
+        {
+            // Returns once both devices are open (at most a few seconds).
+            st = _vm.StartAvSyncMeasurement(screenId, _cameras[_cameraCombo.SelectedIndex].UniqueId, _mics[_micCombo.SelectedIndex].UniqueId);
+        }
+        catch (Exception ex)
+        {
+            _showNotice?.Invoke($"Could not start the measurement: {ex.Message}");
+            return;
+        }
+        switch (st)
+        {
+            case PrezentStatus.Ok:
+                _measureScreenId = screenId;
+                _measureResult = null;
+                break;
+            case PrezentStatus.NotFound:
+                _showNotice?.Invoke("Show the A/V sync test on this screen (not blacked out), and check the camera and microphone are still connected.");
+                LoadCaptureDevices();
+                break;
+            case PrezentStatus.IoError:
+                _showNotice?.Invoke("The camera or microphone could not be opened. Check it is not in use by another app, and that Windows Settings > Privacy allows desktop apps to use it.");
+                break;
+            default:
+                _showNotice?.Invoke($"The measurement could not start ({st}).");
+                break;
+        }
+        RefreshMeasurement();
+    }
+
+    private void ApplyMeasurement()
+    {
+        if (_measureResult is not { } result || _measureScreenId is null) return;
+        if (_vm.ApplyAvSyncMeasurement(_measureScreenId, result))
+        {
+            ShowAvSyncDelay(_vm.AudioOutputDelayMs);
+            RefreshDelayControls();
+            _showNotice?.Invoke($"Applied: room audio delay {result.SuggestedAudioDelayMs} ms, picture delay {result.SuggestedVideoDelayMs} ms. Measure again to confirm.");
+            _applyMeasureBtn.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            _showNotice?.Invoke("The measured delays could not be applied.");
+        }
+    }
+
+    internal static string DescribeMeasurement(in PrezentAvSyncMeasurement m)
+    {
+        var sb = new System.Text.StringBuilder();
+        double d = m.AudioMinusVideoMs;
+        int ms = (int)Math.Round(Math.Abs(d));
+        sb.Append(ms == 0
+            ? "Sound and picture arrive together"
+            : $"Sound arrives {ms} ms {(d > 0 ? "after" : "before")} the picture");
+        sb.Append($" (spread ±{m.SpreadMs:0} ms");
+        if (m.CameraResolutionMs > 4.0) sb.Append($", camera resolution ±{m.CameraResolutionMs:0} ms");
+        sb.Append(").");
+        var msg = m.GetMessage();
+        if (msg.Length > 0) sb.Append(' ').Append(msg);
+        sb.Append($"\nSuggested: room audio delay {m.SuggestedAudioDelayMs} ms, picture delay {m.SuggestedVideoDelayMs} ms");
+        sb.Append(m.OutOfRange != 0 ? " (capped at 500 ms)." : ".");
+        return sb.ToString();
+    }
+
+    // Runs on MainWindow's status poll (via SyncExternalStatus).
+    private void RefreshMeasurement()
+    {
+        if (_vm.GetAvSyncMeasurement() is not { } m)
+        {
+            _measureProgress.Visibility = Visibility.Collapsed;
+            _measureStatusText.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var state = m.MeasureState;
+        bool running = state == PrezentAvSyncMeasureState.Running;
+        _measureBtn.IsEnabled = !running && _cameras.Count > 0 && _mics.Count > 0;
+        _cancelMeasureBtn.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        _cameraCombo.IsEnabled = !running;
+        _micCombo.IsEnabled = !running;
+        _measureProgress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        switch (state)
+        {
+            case PrezentAvSyncMeasureState.Running:
+                _measureProgress.Maximum = Math.Max(1, m.BeatsWanted);
+                _measureProgress.Value = Math.Clamp(m.BeatsElapsed, 0, Math.Max(1, m.BeatsWanted));
+                _measureStatusText.Text = m.BeatsElapsed == 0
+                    ? "Measuring: waiting for the first beat…"
+                    : $"Measuring: beat {m.BeatsElapsed} of {m.BeatsWanted}…";
+                _measureStatusText.Visibility = Visibility.Visible;
+                _applyMeasureBtn.Visibility = Visibility.Collapsed;
+                break;
+            case PrezentAvSyncMeasureState.Done:
+                if (_measureResult is null)
+                {
+                    _measureResult = m;
+                    _applyMeasureBtn.Visibility = Visibility.Visible;
+                }
+                _measureStatusText.Text = DescribeMeasurement(m);
+                _measureStatusText.Visibility = Visibility.Visible;
+                break;
+            case PrezentAvSyncMeasureState.Failed:
+                _measureResult = null;
+                _measureStatusText.Text = "Measurement failed: " + m.GetMessage();
+                _measureStatusText.Visibility = Visibility.Visible;
+                _applyMeasureBtn.Visibility = Visibility.Collapsed;
+                break;
+            default:
+                _measureResult = null;
+                _measureStatusText.Visibility = Visibility.Collapsed;
+                _applyMeasureBtn.Visibility = Visibility.Collapsed;
+                break;
+        }
     }
 
     private async Task PickCustomCalibrationImageAsync(string? targetScreen)
@@ -2111,7 +2566,9 @@ internal sealed class OutputGeometryStagePanel : UserControl
         try
         {
             var current = ActiveScopePattern;
-            var exportPat = (int)current is >= 1 and <= 6 ? current : PrezentTestPattern.AlignmentGrid;
+            var exportPat = (int)current is >= 1 and <= 6 || current == PrezentTestPattern.AvSync
+                ? current
+                : PrezentTestPattern.AlignmentGrid;
             var def = TestPatternDefinitions.First(d => d.Pattern == exportPat);
             var screenName = _vm.ListScreens().FirstOrDefault(s => s.Id == _selectedScreenId)?.Name ?? "MAIN SANCTUARY";
 
@@ -2154,6 +2611,11 @@ internal sealed class OutputGeometryStagePanel : UserControl
         _calibrationIcon.Foreground = anyLive ? StudioBrushes.Amber : StudioBrushes.AccentCyan;
         _calibrationCard.BorderBrush = anyLive ? StudioBrushes.Amber : StudioBrushes.Border;
         _clearPatternBtn.Visibility = anyLive ? Visibility.Visible : Visibility.Collapsed;
+        _avSyncPanel.Visibility = _vm.IsAvSyncTestActive ? Visibility.Visible : Visibility.Collapsed;
+        RefreshAvSyncStatus();
+        RefreshDelayControls();
+        if (_vm.IsAvSyncTestActive && !_devicesLoaded) LoadCaptureDevices();
+        RefreshMeasurement();
 
         foreach (var item in TestPatternDefinitions)
         {

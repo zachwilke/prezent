@@ -1874,8 +1874,26 @@ public sealed partial class MainWindow : Window
         };
         ndiAudioToggle.Toggled += (_, _) => _vm.SetAudioNdiEmbed(ndiAudioToggle.IsOn);
 
+        var streamDelayBox = new NumberBox
+        {
+            Header = "Stream (NDI) Audio Delay (0–500 ms)",
+            Minimum = 0,
+            Maximum = 500,
+            Value = _vm.StreamAudioDelayMs,
+            Width = 240,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+        };
+        ToolTipService.SetToolTip(streamDelayBox,
+            "Delays only the audio embedded in the NDI feed. The room delay above waits for the projector, which the stream's picture does not have.");
+        streamDelayBox.ValueChanged += (_, _) =>
+        {
+            if (!double.IsNaN(streamDelayBox.Value))
+                _vm.SetStreamAudioDelayMs((int)Math.Round(streamDelayBox.Value));
+        };
+
         var syncRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
         syncRow.Children.Add(delayBox);
+        syncRow.Children.Add(streamDelayBox);
         syncRow.Children.Add(ndiAudioToggle);
         busListStack.Children.Add(syncRow);
 

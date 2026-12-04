@@ -119,6 +119,9 @@ public struct ConfigureScreensView: View {
                                     .foregroundColor(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
                             }
 
+                            ScreenPictureDelayControl(store: store, screenId: selectedScreenId, title: "Picture Delay")
+                                .help("Holds this screen's picture back (0–500 ms), e.g. to wait for a slow sound system or to match a fast lobby TV to a slower projector. The operator preview is never delayed.")
+
                             HStack {
                                 Text("Alpha Keying (NDI)")
                                     .font(.system(size: 12))
@@ -169,6 +172,7 @@ public struct ConfigureScreensView: View {
         .frame(width: 940, height: 660)
         .onAppear {
             if let first = store.screens.first { selectedScreenId = first.id }
+            store.refreshScreenVideoDelays()
         }
     }
 

@@ -2059,6 +2059,26 @@ int32_t prezent_get_audio_output_delay_ms(const PrezentEngine* engine) try {
     return engine->impl->audio_output_delay_ms();
 } catch (...) { prezent_log_caught(__func__); return 0; }
 
+PrezentStatus prezent_set_stream_audio_delay_ms(PrezentEngine* engine, int32_t delay_ms) try {
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_stream_audio_delay_ms(delay_ms);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_get_stream_audio_delay_ms(const PrezentEngine* engine) try {
+    if (!engine || !engine->impl) return 0;
+    return engine->impl->stream_audio_delay_ms();
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
+PrezentStatus prezent_set_screen_video_delay_ms(PrezentEngine* engine, const char* screen_id, int32_t delay_ms) try {
+    if (!engine || !engine->impl || !screen_id) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->set_screen_video_delay_ms(std::string(screen_id, strnlen(screen_id, 64)), delay_ms);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_get_screen_video_delay_ms(const PrezentEngine* engine, const char* screen_id) try {
+    if (!engine || !engine->impl || !screen_id) return 0;
+    return engine->impl->screen_video_delay_ms(std::string(screen_id, strnlen(screen_id, 64)));
+} catch (...) { prezent_log_caught(__func__); return 0; }
+
 PrezentStatus prezent_set_audio_ndi_embed(PrezentEngine* engine, bool enabled) try {
     if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
     return engine->impl->set_audio_ndi_embed(enabled);

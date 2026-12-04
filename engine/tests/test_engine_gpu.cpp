@@ -3,6 +3,9 @@
 #include "av_audio_sync.hpp"
 #include "overlay_cache.hpp"
 #include "test_pattern_generator.hpp"
+#include "av_sync_test.hpp"
+#include "av_sync_measure.hpp"
+#include "video_delay_ring.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +29,10 @@ int32_t prezent_render_testing_resolve_display(
     uint32_t target_id, const uint32_t* companions, int32_t companion_count);
 void prezent_render_testing_inject_failure(int32_t site, int32_t count);
 void prezent_render_testing_run_main_loop(double seconds);
+PrezentStatus prezent_render_testing_attach_offscreen_output(
+    PrezentRenderer* renderer, const char* screen_id, uint32_t width, uint32_t height, double refresh_hz);
+int32_t prezent_render_testing_video_delay_slots(const PrezentRenderer* renderer, const char* screen_id);
+double prezent_render_testing_video_delay_shown_age_ms(const PrezentRenderer* renderer, const char* screen_id);
 }
 #endif
 
@@ -203,7 +210,252 @@ void test_audience_display_resolution() {
 
 } // namespace
 
+// A/V sync test timing: the visual flash and the audible pip must land on the same steady_clock
+// instant (each integer second after the epoch), and the operator's audio delay must move only the pip.
+void test_av_sync_timing() {
+    using prezent::av::AvSyncClock;
+    const int64_t E = 5'000'000'000LL;  // epoch on the steady_clock timeline
+    const auto at_ms = [&](double ms) { return AvSyncClock::sample_visual(E, E + static_cast<int64_t>(ms * 1e6)); };
+
+    EXPECT_TRUE(std::fabs(at_ms(1000.0).phase_ms) < 1e-6 && at_ms(1000.0).flash_strength == 1.0f);
+    EXPECT_TRUE(at_ms(1000.0).beat_count == 2u && at_ms(10.0).beat_count == 1u);
+    EXPECT_TRUE(std::fabs(at_ms(1250.0).phase_ms - 250.0) < 1e-6 && at_ms(1250.0).flash_strength == 0.0f);
+    EXPECT_TRUE(std::fabs(at_ms(1750.0).phase_ms + 250.0) < 1e-6);  // approaching the next beat
+    EXPECT_TRUE(at_ms(990.0).flash_strength == 1.0f && at_ms(1030.0).flash_strength == 0.0f);
+    EXPECT_TRUE(AvSyncClock::sample_visual(0, E).flash_strength == 0.0f);  // no epoch: inert
+
+    // Pip onset in "speaker time" for a given operator delay, with realistic 10 ms callbacks and a
+    // 12 ms device latency. Returns the onset (ms after the epoch) of the first pip after 2.5 s.
+    const auto onset_ms = [&](int32_t delay_ms) {
+        constexpr double sr = 48000.0;
+        constexpr size_t frames = 480;
+        constexpr int64_t lat_ns = 12'000'000;
+        prezent::av::AudioDelayLine line;
+        line.prepare(sr, 2, 500);
+        prezent::av::AvSyncAudioSynth synth;
+        std::vector<float> buf(frames * 2);
+        for (int k = 0; k < 500; ++k) {  // 5 s
+            const int64_t buffer_start_ns = E - lat_ns + static_cast<int64_t>(k) * 10'000'000LL;
+            synth.render_stereo(buf.data(), frames, sr, E, buffer_start_ns, lat_ns, delay_ms, line);
+            for (size_t i = 0; i < frames; ++i) {
+                const double play_ms = (static_cast<double>(buffer_start_ns + lat_ns - E) * 1e-6) + (static_cast<double>(i) * 1000.0 / sr);
+                if (play_ms > 2500.0 && std::fabs(buf[i * 2]) > 1e-4f) return play_ms;
+            }
+        }
+        return -1.0;
+    };
+    const double on0 = onset_ms(0);
+    const double on120 = onset_ms(120);
+    EXPECT_TRUE(on0 >= 3000.0 && on0 < 3000.5);            // lands on the beat (first audible sample)
+    EXPECT_TRUE(on120 >= 3120.0 && on120 < 3120.5);        // the delay shifts only the pip, exactly
+    float peak = 0.0f;
+    for (int i = 0; i < 960; ++i) peak = std::max(peak, std::fabs(AvSyncClock::eval_pip_sample(i / 48000.0)));
+    EXPECT_TRUE(peak > 0.09f && peak <= 0.1f + 1e-6f);  // -20 dBFS, never louder
+}
+
+// Automatic measurement: synthetic microphone and camera captures with known path delays, room
+// reverb, noise and a camera whose frames straddle the flash edge at an arbitrary phase.
+void test_av_sync_measurement_analysis() {
+    using namespace prezent::av;
+    const int64_t E = 7'000'000'000LL;
+    struct Case { double audio_ms; double video_ms; double fps; double exposure_ms; double phase_ms; };
+    uint32_t rng = 12345u;
+    const auto noise = [&]() { rng = rng * 1664525u + 1013904223u; return (static_cast<float>(rng >> 8) / 16777216.0f) - 0.5f; };
+
+    // Feeds `sink` (an AvSyncAnalyzer or AvSyncMeasureSession) what the microphone and camera would
+    // capture between `start` and `stop`.
+    const auto feed = [&](auto& sink, const Case& c, bool mute_audio, bool blind_camera, int64_t start, int64_t stop) {
+        constexpr double sr = 48000.0;
+        std::vector<float> chunk(512);
+        for (int64_t t0 = start; t0 < stop; t0 += static_cast<int64_t>(512.0 * 1e9 / sr)) {
+            for (size_t i = 0; i < chunk.size(); ++i) {
+                const double t_ms = (static_cast<double>(t0 - E) + static_cast<double>(i) * 1e9 / sr) * 1e-6;
+                float v = 0.004f * noise();
+                if (!mute_audio) {
+                    for (const auto [lag, gain] : {std::pair{0.0, 1.0}, std::pair{11.0, 0.45}, std::pair{29.0, 0.25}}) {
+                        const double since = t_ms - c.audio_ms - lag;  // ms since this copy's pip start
+                        const double cyc = since / 1000.0 - std::floor(since / 1000.0);
+                        if (since >= 0.0) v += static_cast<float>(gain) * 0.3f * AvSyncClock::eval_pip_sample(cyc);
+                    }
+                }
+                chunk[i] = v;
+            }
+            sink.add_audio(chunk.data(), chunk.size(), sr, t0);
+        }
+        const double period_ms = 1000.0 / c.fps;
+        for (double t_ms = static_cast<double>(start - E) * 1e-6 + c.phase_ms; t_ms < static_cast<double>(stop - E) * 1e-6; t_ms += period_ms) {
+            // Fraction of the exposure [t - e/2, t + e/2] during which the screen was white.
+            double lit = 0.0;
+            if (!blind_camera) {
+                const double a = t_ms - c.exposure_ms / 2, b = t_ms + c.exposure_ms / 2;
+                for (int k = 0; k < 20; ++k) {
+                    const double on = k * 1000.0 + c.video_ms, off = on + kMeasureFlashHoldMs;
+                    lit += std::max(0.0, std::min(b, off) - std::max(a, on));
+                }
+                lit /= c.exposure_ms;
+            }
+            const float y = 0.11f + 0.70f * static_cast<float>(lit) + 0.004f * noise();
+            sink.add_video_frame(E + static_cast<int64_t>(t_ms * 1e6), static_cast<int64_t>(c.exposure_ms * 1e6), y);
+        }
+    };
+    const auto run = [&](const Case& c, bool mute_audio, bool blind_camera) {
+        AvSyncAnalyzer an;
+        an.begin(E, 1, 10);
+        // Capture starts mid-cycle, like a real session.
+        feed(an, c, mute_audio, blind_camera, E + 300'000'000LL, an.end_ns() + 50'000'000LL);
+        return an.analyze();
+    };
+
+    // Cameras: exposure filling the frame interval (sub-frame exact), short exposures at a free-running
+    // 29.97 fps (edge phase drifts across beats), high-speed.
+    for (const Case& c : {Case{137.4, 91.7, 30.0, 33.3, 7.3}, Case{48.0, 160.5, 60.0, 16.6, 3.1},
+                          Case{412.0, 52.2, 29.97, 12.0, 21.0}, Case{20.0, 20.0, 240.0, 4.0, 1.7}}) {
+        const AvSyncMeasureResult r = run(c, false, false);
+        if (std::getenv("PREZENT_AVSYNC_DEBUG")) {
+            std::printf("case a=%.1f v=%.1f fps=%.0f -> ok=%d used=%d diff=%.2f a=%.2f v=%.2f spread=%.2f res=%.2f %s\n", c.audio_ms, c.video_ms, c.fps,
+                        r.ok, r.beats_used, r.audio_minus_video_ms, r.audio_path_ms, r.video_path_ms, r.spread_ms, r.camera_resolution_ms, r.message.c_str());
+        }
+        EXPECT_TRUE(r.ok && r.beats_used >= 9);
+        EXPECT_TRUE(std::fabs(r.audio_minus_video_ms - (c.audio_ms - c.video_ms)) < 0.5);
+        EXPECT_TRUE(std::fabs(r.audio_path_ms - c.audio_ms) < 0.3 && std::fabs(r.video_path_ms - c.video_ms) < 0.3);
+        EXPECT_TRUE(r.spread_ms < 0.5 && r.camera_resolution_ms < 1.0);
+    }
+    {
+        // Short exposure phase-locked at exactly 30 fps: every beat's edge falls in the same unexposed
+        // gap, which no amount of measuring narrows. The result must stay inside it and say how wide it is.
+        const Case c{137.4, 91.7, 30.0, 12.0, 0.0};
+        const AvSyncMeasureResult r = run(c, false, false);
+        EXPECT_TRUE(r.ok && r.camera_resolution_ms > 15.0 && r.camera_resolution_ms < 22.0);
+        EXPECT_TRUE(std::fabs(r.video_path_ms - c.video_ms) <= 0.5 * r.camera_resolution_ms + 0.5);
+        EXPECT_TRUE(r.message.find("within about") != std::string::npos);
+    }
+    const AvSyncMeasureResult deaf = run(Case{100.0, 50.0, 30.0, 16.0, 0.0}, true, false);
+    EXPECT_TRUE(!deaf.ok && deaf.message.find("hear") != std::string::npos);
+    const AvSyncMeasureResult blind = run(Case{100.0, 50.0, 30.0, 16.0, 0.0}, false, true);
+    EXPECT_TRUE(!blind.ok && blind.message.find("see") != std::string::npos);
+
+    // Suggestions: smallest total delay; video in whole frames with the remainder on the audio.
+    const double fp = 1000.0 / 60.0;
+    auto s = suggest_av_delays(0, 0, -80.0, fp);   // sound 80 ms early: delay the audio
+    EXPECT_TRUE(s.audio_delay_ms == 80 && s.video_delay_ms == 0 && !s.out_of_range);
+    s = suggest_av_delays(0, 0, 45.0, fp);         // sound 45 ms late: 3 frames of picture delay, 5 ms audio
+    EXPECT_TRUE(s.video_delay_ms == 50 && s.audio_delay_ms == 5);
+    s = suggest_av_delays(100, 0, 45.0, fp);       // existing audio delay absorbs it first
+    EXPECT_TRUE(s.audio_delay_ms == 55 && s.video_delay_ms == 0);
+    s = suggest_av_delays(0, 50, -30.0, fp);       // picture delay that is no longer needed is removed
+    EXPECT_TRUE(s.video_delay_ms == 33 && s.audio_delay_ms == 13);  // Da' - Dv' = 0 - 50 + 30
+    s = suggest_av_delays(0, 0, -650.0, fp);
+    EXPECT_TRUE(s.out_of_range && s.audio_delay_ms == 500);
+
+    // Session: start -> progress -> data complete -> background finish -> result with suggestion.
+    {
+        AvSyncMeasureSession sess;
+        EXPECT_TRUE(sess.snapshot(E).state == PREZENT_AV_SYNC_MEASURE_IDLE);
+        const Case c{137.4, 91.7, 30.0, 33.3, 7.3};  // sound 45.7 ms late
+        AvSyncMeasureSession::StartParams p;
+        p.epoch_ns = E; p.now_ns = E + 200'000'000LL; p.beats = 5; p.audio_delay_ms = 20; p.video_delay_ms = 0;
+        sess.start(p);  // first measured beat: the first at least 1.5 s away = beat 2
+        EXPECT_TRUE(sess.collecting());
+        PrezentAvSyncMeasurement m = sess.snapshot(E + 1'500'000'000LL);
+        EXPECT_TRUE(m.state == PREZENT_AV_SYNC_MEASURE_RUNNING && m.beats_wanted == 5 && m.beats_elapsed == 0);
+        EXPECT_TRUE(sess.snapshot(E + 3'500'000'000LL).beats_elapsed == 2);
+        const int64_t end = E + 6'900'000'000LL;  // beat 6's window end
+        feed(sess, c, false, false, E + 300'000'000LL, end + 50'000'000LL);
+        EXPECT_TRUE(!sess.poll(end, 20, 0, true));                         // still waiting for late data
+        EXPECT_TRUE(sess.poll(end + 600'000'000LL, 20, 0, true));          // complete: analyse now
+        EXPECT_TRUE(!sess.collecting() && sess.active());
+        sess.finish();
+        m = sess.snapshot(end + 700'000'000LL);
+        EXPECT_TRUE(m.state == PREZENT_AV_SYNC_MEASURE_DONE && m.beats_used == 5);
+        EXPECT_TRUE(std::fabs(m.audio_minus_video_ms - 45.7) < 0.5);
+        // Sound late by 45.7 with 20 ms audio delay: drop the audio delay, delay the picture 2 frames (60 Hz).
+        EXPECT_TRUE(m.suggested_video_delay_ms == 33 && m.suggested_audio_delay_ms == 8);
+        EXPECT_TRUE(m.measured_audio_delay_ms == 20 && std::strlen(m.message) > 0);
+        sess.cancel();
+        EXPECT_TRUE(sess.snapshot(end).state == PREZENT_AV_SYNC_MEASURE_IDLE);
+    }
+    {
+        // Spoiled measurements fail with a reason; a cancel during analysis discards the result.
+        AvSyncMeasureSession sess;
+        AvSyncMeasureSession::StartParams p;
+        p.epoch_ns = E; p.now_ns = E; p.beats = 3;
+        sess.start(p);
+        EXPECT_TRUE(!sess.poll(E + 1'000'000'000LL, 0, 33, true));
+        PrezentAvSyncMeasurement m = sess.snapshot(E);
+        EXPECT_TRUE(m.state == PREZENT_AV_SYNC_MEASURE_FAILED && std::strstr(m.message, "delay changed"));
+        sess.start(p);
+        EXPECT_TRUE(!sess.poll(E + 1'000'000'000LL, 0, 0, false));
+        EXPECT_TRUE(std::strstr(sess.snapshot(E).message, "blacked out"));
+        sess.start(p);
+        sess.add_audio(std::vector<float>(480, 0.0f).data(), 480, 48000.0, E + 100'000'000LL);
+        EXPECT_TRUE(!sess.poll(E + 3'000'000'000LL, 0, 0, true));           // within the grace period
+        EXPECT_TRUE(!sess.poll(E + 4'500'000'000LL, 0, 0, true));
+        EXPECT_TRUE(std::strstr(sess.snapshot(E).message, "camera sent no pictures"));
+        sess.start(p);
+        sess.add_video_frame(E + 100'000'000LL, 0, 0.1f);
+        EXPECT_TRUE(!sess.poll(E + 4'500'000'000LL, 0, 0, true));
+        EXPECT_TRUE(std::strstr(sess.snapshot(E).message, "microphone sent no sound"));
+        sess.start(p);
+        feed(sess, Case{100.0, 50.0, 30.0, 33.3, 0.0}, false, false, E, E + 5'500'000'000LL);
+        EXPECT_TRUE(sess.poll(E + 6'000'000'000LL, 0, 0, true));
+        sess.cancel();
+        sess.finish();
+        EXPECT_TRUE(sess.snapshot(E).state == PREZENT_AV_SYNC_MEASURE_IDLE);
+        // Deaf microphone: the analyser's reason reaches the operator.
+        sess.start(p);
+        feed(sess, Case{100.0, 50.0, 30.0, 33.3, 0.0}, true, false, E, E + 5'500'000'000LL);
+        EXPECT_TRUE(sess.poll(E + 6'000'000'000LL, 0, 0, true));
+        sess.finish();
+        m = sess.snapshot(E);
+        EXPECT_TRUE(m.state == PREZENT_AV_SYNC_MEASURE_FAILED && std::strstr(m.message, "hear"));
+    }
+
+    // Picture delay ring sizing: nearest whole frame, capped by the memory budget.
+    {
+        auto pl = plan_video_delay(100, 60.0, 8'294'400);     // 1080p BGRA8: 6 frames = 100 ms
+        EXPECT_TRUE(pl.frames == 6 && pl.effective_ms == 100 && !pl.memory_capped && pl.slots == 9);
+        pl = plan_video_delay(40, 60.0, 8'294'400);           // 2.4 frames -> 2 = 33 ms
+        EXPECT_TRUE(pl.frames == 2 && pl.effective_ms == 33);
+        pl = plan_video_delay(7, 60.0, 8'294'400);            // under half a frame: none
+        EXPECT_TRUE(pl.frames == 0 && pl.effective_ms == 0);
+        pl = plan_video_delay(500, 60.0, 33'177'600);         // 4K: 30 frames wanted; 16 slots fit = 11 frames
+        EXPECT_TRUE(pl.memory_capped && pl.frames == 11 && pl.slots == 16 && pl.effective_ms == 183);
+        EXPECT_TRUE(static_cast<uint64_t>(pl.slots) * 33'177'600ull <= kVideoDelayBudgetBytes);
+        pl = plan_video_delay(100, 0.0, 8'294'400);           // unknown refresh: no delay rather than a wrong one
+        EXPECT_TRUE(pl.frames == 0);
+        pl = plan_video_delay(9000, 50.0, 1);                 // clamped to 500 ms
+        EXPECT_TRUE(pl.frames == 25 && pl.effective_ms == 500);
+        // Ring filling: a present under 0.75 refresh after the newest stored frame is not stored, so the
+        // slots span the delay however fast the host presents. Simulate 60 Hz output, host at 100 Hz.
+        const auto plan = plan_video_delay(100, 60.0, 0);
+        std::vector<int64_t> ring;
+        int64_t newest = 0, worst_shown_age = std::numeric_limits<int64_t>::max();
+        for (int64_t i = 0; i < 400; ++i) {
+            const int64_t now = 1'000'000'000LL + i * 10'000'000LL + ((i * 7919) % 3) * 1'000'000LL;  // jitter
+            if (video_delay_should_store(now, newest, 60.0)) {
+                if (static_cast<int32_t>(ring.size()) == plan.slots) ring.erase(ring.begin());
+                ring.push_back(now);
+                newest = now;
+            }
+            if (i > 100) {
+                int64_t best = -1;
+                for (int64_t t : ring) if (t <= now - plan.effective_ms * 1'000'000LL + 8'333'333 && t > best) best = t;
+                worst_shown_age = std::min(worst_shown_age, best < 0 ? int64_t{0} : now - best);
+            }
+        }
+        EXPECT_TRUE(worst_shown_age >= 100'000'000LL - 8'333'334);  // never short by more than half a refresh
+    }
+
+    // Measurement-mode flash: sharp edge exactly at the beat, held, nothing before it.
+    EXPECT_TRUE(AvSyncClock::sample_visual(E, E + 1'000'000'000LL - 1'000'000LL, 200.0).flash_strength == 0.0f);
+    EXPECT_TRUE(AvSyncClock::sample_visual(E, E + 1'000'000'000LL, 200.0).flash_strength == 1.0f);
+    EXPECT_TRUE(AvSyncClock::sample_visual(E, E + 1'199'000'000LL, 200.0).flash_strength == 1.0f);
+    EXPECT_TRUE(AvSyncClock::sample_visual(E, E + 1'201'000'000LL, 200.0).flash_strength == 0.0f);
+}
+
 int main() {
+    test_av_sync_timing();
+    test_av_sync_measurement_analysis();
     PrezentEngine* core = prezent_engine_create(":memory:");
     EXPECT_TRUE(core != nullptr);
     if (!core) return 1;
@@ -1007,11 +1259,189 @@ int main() {
         }
         std::filesystem::remove(png_out, ec);
 
+        // A/V sync test: live status, continuous presentation while active, PNG export. Blackout keeps the
+        // pip silent so running the test suite never beeps through the machine's speakers.
+        EXPECT_TRUE(prezent_set_blackout(core, true) == PREZENT_OK);
+        PrezentAvSyncStatus av{};
+        EXPECT_TRUE(prezent_render_get_av_sync_status(renderer, &av) == PREZENT_OK && av.active == 0);
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, nullptr, PREZENT_TEST_PATTERN_AV_SYNC, nullptr) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer));
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_av_sync_status(renderer, &av) == PREZENT_OK);
+        EXPECT_TRUE(av.active == 1 && av.beat_count >= 1u && av.phase_ms >= -500.0 && av.phase_ms < 500.0);
+        EXPECT_TRUE(av.delay_ms == prezent_get_audio_output_delay_ms(core));
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, nullptr, PREZENT_TEST_PATTERN_NONE, nullptr) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_av_sync_status(renderer, &av) == PREZENT_OK && av.active == 0);
+        EXPECT_TRUE(prezent_set_blackout(core, false) == PREZENT_OK);
+        {
+            const std::filesystem::path av_png = std::filesystem::temp_directory_path() / "prezent_test_av_sync.png";
+            EXPECT_TRUE(prezent_render_export_test_pattern_png(
+                PREZENT_TEST_PATTERN_AV_SYNC, 640, 360, "MAIN", av_png.string().c_str()) == PREZENT_OK);
+            EXPECT_TRUE(std::filesystem::exists(av_png) && std::filesystem::file_size(av_png) > 1000u);
+            std::filesystem::remove(av_png, ec);
+        }
+
         // Turn off cleanly
         EXPECT_TRUE(prezent_render_set_test_pattern(renderer, nullptr, PREZENT_TEST_PATTERN_NONE, nullptr) == PREZENT_OK);
         EXPECT_TRUE(prezent_render_get_test_pattern(renderer, "screen_main") == PREZENT_TEST_PATTERN_NONE);
         EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
     }
+
+#ifdef __APPLE__
+    // ---- Automatic A/V measurement entry points (no camera or microphone is ever opened here) ----
+    {
+        // Enumeration only: no permission prompt. Null / zero capacity must not write anything.
+        const int32_t n_dev = prezent_render_list_capture_devices(nullptr, 0);
+        EXPECT_TRUE(n_dev >= 0);
+        PrezentCaptureDeviceInfo one[1];
+        std::memset(one, 0x7f, sizeof(one));
+        EXPECT_TRUE(prezent_render_list_capture_devices(one, 0) == n_dev);
+        EXPECT_TRUE(one[0].name[0] == 0x7f);
+        EXPECT_TRUE(prezent_render_list_capture_devices(one, 1) == n_dev);
+        if (n_dev > 0) {
+            EXPECT_TRUE(std::memchr(one[0].unique_id, 0, sizeof(one[0].unique_id)) != nullptr && one[0].unique_id[0] != '\0');
+            EXPECT_TRUE(std::memchr(one[0].name, 0, sizeof(one[0].name)) != nullptr);
+            EXPECT_TRUE(is_valid_utf8(one[0].name));
+        }
+        std::vector<PrezentCaptureDeviceInfo> all(static_cast<size_t>(n_dev) + 2u);
+        EXPECT_TRUE(prezent_render_list_capture_devices(all.data(), n_dev + 2) == n_dev);
+        std::string cam_id, mic_id;
+        bool seen_mic = false, cameras_first = true;
+        for (int32_t i = 0; i < n_dev; ++i) {
+            const PrezentCaptureDeviceInfo& d = all[static_cast<size_t>(i)];
+            if (d.is_video) {
+                if (seen_mic) cameras_first = false;
+                if (cam_id.empty()) cam_id = d.unique_id;
+            } else {
+                seen_mic = true;
+                if (mic_id.empty()) mic_id = d.unique_id;
+            }
+        }
+        EXPECT_TRUE(cameras_first);
+        std::cout << "[AV measure] capture devices listed: " << n_dev << "\n";
+
+        PrezentAvSyncMeasurement m{};
+        EXPECT_TRUE(prezent_render_get_av_sync_measurement(nullptr, &m) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_get_av_sync_measurement(renderer, nullptr) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_get_av_sync_measurement(renderer, &m) == PREZENT_OK && m.state == PREZENT_AV_SYNC_MEASURE_IDLE);
+        EXPECT_TRUE(prezent_render_cancel_av_sync_measurement(nullptr) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_cancel_av_sync_measurement(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_start_av_sync_measurement(nullptr, "screen_main", "a", "b", 5) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_start_av_sync_measurement(renderer, "screen_main", nullptr, "b", 5) == PREZENT_ERR_INVALID_ARG);
+
+        // Real ids when this Mac has devices: the "is the test showing" check comes before anything is opened.
+        const std::string cam = cam_id.empty() ? std::string("no-such-camera") : cam_id;
+        const std::string mic = mic_id.empty() ? std::string("no-such-microphone") : mic_id;
+        EXPECT_TRUE(prezent_render_start_av_sync_measurement(renderer, "screen_main", cam.c_str(), mic.c_str(), 5) == PREZENT_ERR_NOT_FOUND);
+        // The test on but blacked out (which also keeps the pip silent here) is not "showing".
+        EXPECT_TRUE(prezent_set_blackout(core, true) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, "screen_main", PREZENT_TEST_PATTERN_AV_SYNC, nullptr) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_start_av_sync_measurement(renderer, "screen_main", cam.c_str(), mic.c_str(), 5) == PREZENT_ERR_NOT_FOUND);
+        EXPECT_TRUE(prezent_render_start_av_sync_measurement(renderer, "screen_main", "no-such-camera", "no-such-microphone", 0) == PREZENT_ERR_NOT_FOUND);
+        EXPECT_TRUE(prezent_render_start_av_sync_measurement(renderer, "", cam.c_str(), mic.c_str(), 5) == PREZENT_ERR_NOT_FOUND);
+        EXPECT_TRUE(prezent_render_get_av_sync_measurement(renderer, &m) == PREZENT_OK && m.state == PREZENT_AV_SYNC_MEASURE_IDLE);
+        EXPECT_TRUE(prezent_render_cancel_av_sync_measurement(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, nullptr, PREZENT_TEST_PATTERN_NONE, nullptr) == PREZENT_OK);
+        EXPECT_TRUE(prezent_set_blackout(core, false) == PREZENT_OK);
+
+        // Stream (NDI) audio delay is its own setting; the renderer picks it up with the room delay (not observable
+        // here without playing audio).
+        EXPECT_TRUE(prezent_set_stream_audio_delay_ms(core, 120) == PREZENT_OK);
+        EXPECT_TRUE(prezent_get_stream_audio_delay_ms(core) == 120);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_set_stream_audio_delay_ms(core, 0) == PREZENT_OK);
+    }
+
+    // ---- Per-screen picture delay, on a window-less output (real drawables, no window on the desktop) ----
+    {
+        const char* lobby = "screen_lobby";
+        const auto effective = [&](const char* sid) { return prezent_render_get_effective_video_delay_ms(renderer, sid); };
+        const auto slots = [&](const char* sid) { return prezent_render_testing_video_delay_slots(renderer, sid); };
+        EXPECT_TRUE(prezent_render_get_effective_video_delay_ms(nullptr, lobby) == 0);
+        EXPECT_TRUE(effective(nullptr) == 0);
+        EXPECT_TRUE(effective("") == 0);
+
+        // A screen with no output applies nothing.
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 100) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(effective(lobby) == 0);
+
+        // 60 Hz: 100 ms is exactly 6 frames -> ring of ceil(4/3 * 6) + 1 = 9 (it must span 6 refreshes even when
+        // the host presents faster than this display refreshes).
+        EXPECT_TRUE(prezent_render_testing_attach_offscreen_output(renderer, lobby, 640, 360, 60.0) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective(lobby) == 100; }, 300));
+        EXPECT_TRUE(slots(lobby) == 9);
+        EXPECT_TRUE(prezent_render_get_effective_video_delay_ms(renderer, "screen_main") == 0);
+
+        // A change is presented continuously until it has come out of the ring, then the loop goes idle again.
+        EXPECT_TRUE(prezent_fire_slide_live(core, "item_amazing_grace", 0) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_needs_continuous_present(renderer));
+        EXPECT_TRUE(present_until(renderer, [&] { return !prezent_render_needs_continuous_present(renderer); }, 300));
+        // The frame on screen is ~100 ms old (whole refreshes, plus the test loop's own present spacing).
+        const double age = prezent_render_testing_video_delay_shown_age_ms(renderer, lobby);
+        std::cout << "[Video delay] 100 ms @ 60 Hz: shown frame age " << age << " ms\n";
+        // Never younger than the delay minus half a refresh, whatever the spacing of the test's presents.
+        EXPECT_TRUE(age >= 100.0 - 8.4 && age <= 100.0 + 3 * 16.7);
+
+        // Blackout is immediate: the frame shown is the one composed by this present.
+        EXPECT_TRUE(prezent_set_blackout(core, true) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        const double black_age = prezent_render_testing_video_delay_shown_age_ms(renderer, lobby);
+        EXPECT_TRUE(black_age >= 0.0 && black_age < 0.001);
+        EXPECT_TRUE(prezent_set_blackout(core, false) == PREZENT_OK);
+
+        // Larger delay grows the ring, smaller drops the excess; always a whole number of refreshes.
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 250) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective(lobby) == 250 && slots(lobby) == 21; }, 300));
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 30) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective(lobby) == 33 && slots(lobby) == 4; }, 300));
+        // Under half a refresh applies nothing.
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 8) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective(lobby) == 0 && slots(lobby) == 0; }, 300));
+
+        // 120 Hz display: 8.33 ms frames.
+        EXPECT_TRUE(prezent_render_testing_attach_offscreen_output(renderer, lobby, 640, 360, 120.0) == PREZENT_OK);
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 50) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective(lobby) == 50 && slots(lobby) == 9; }, 300));
+
+        // Off frees the ring.
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 0) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective(lobby) == 0 && slots(lobby) == 0; }, 300));
+
+        // Out of graphics memory: no delay (never no picture), one notice, and no retry until the setting changes.
+        const Notice before = last_notice(renderer);
+        prezent_render_testing_inject_failure(3, 1);
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 100) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return last_notice(renderer).serial != before.serial; }, 300));
+        EXPECT_TRUE(last_notice(renderer).text.find("picture delay") != std::string::npos);
+        for (int i = 0; i < 5; ++i) EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        EXPECT_TRUE(effective(lobby) == 0 && slots(lobby) == 0);
+        const uint32_t serial_after = last_notice(renderer).serial;
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 101) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective(lobby) == 100; }, 300));
+        EXPECT_TRUE(last_notice(renderer).serial == serial_after);
+
+        // The delay is per screen and applies to whatever screen it is set on, a stage display included.
+        EXPECT_TRUE(prezent_render_testing_attach_offscreen_output(renderer, "screen_stage", 640, 360, 60.0) == PREZENT_OK);
+        EXPECT_TRUE(effective("screen_stage") == 0 && slots("screen_stage") == 0);
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, "screen_stage", 100) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return effective("screen_stage") == 100; }, 300));
+        // ...and its frames really go through the ring (the stage display has its own render path).
+        EXPECT_TRUE(present_until(renderer, [&] {
+            return prezent_render_testing_video_delay_shown_age_ms(renderer, "screen_stage") >= 100.0 - 8.4;
+        }, 300));
+
+        // Closing an output withdraws its delay at once.
+        EXPECT_TRUE(prezent_render_close_screen_output(renderer, lobby) == PREZENT_OK);
+        EXPECT_TRUE(effective(lobby) == 0);
+        EXPECT_TRUE(prezent_render_close_screen_output(renderer, "screen_stage") == PREZENT_OK);
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, lobby, 0) == PREZENT_OK);
+        EXPECT_TRUE(prezent_set_screen_video_delay_ms(core, "screen_stage", 0) == PREZENT_OK);
+        EXPECT_TRUE(present_until(renderer, [&] { return !prezent_render_needs_continuous_present(renderer); }, 300));
+    }
+#endif
 
     prezent_render_destroy(renderer);
     prezent_engine_destroy(core);

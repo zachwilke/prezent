@@ -91,7 +91,66 @@ public enum PrezentTestPattern
     FocusLedMap = 4,
     GrayscaleRgb = 5,
     SafeAreas = 6,
-    CustomImage = 7
+    CustomImage = 7,
+    AvSync = 8
+}
+
+/// <summary>Live A/V sync test telemetry (PrezentAvSyncStatus in prezent_render_c.h).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct PrezentAvSyncStatus
+{
+    public byte Active;
+    public byte FlashActive;
+    public int DelayMs;
+    public double PhaseMs;
+    public double AudioLatencyMs;
+    public ulong BeatCount;
+}
+
+/// <summary>A camera or microphone for the automatic A/V sync measurement (PrezentCaptureDeviceInfo, 392 bytes).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentCaptureDeviceInfo
+{
+    public fixed byte UniqueId[256];
+    public fixed byte Name[128];
+    public byte IsVideo;
+    public fixed byte Reserved[7];
+
+    public string GetUniqueId() { fixed (byte* p = UniqueId) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+    public string GetName() { fixed (byte* p = Name) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
+}
+
+public enum PrezentAvSyncMeasureState
+{
+    Idle = 0,
+    Running = 1,
+    Done = 2,
+    Failed = 3
+}
+
+/// <summary>Automatic A/V sync measurement progress / result (PrezentAvSyncMeasurement, 336 bytes).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct PrezentAvSyncMeasurement
+{
+    public int State;
+    public int BeatsWanted;
+    public int BeatsElapsed;
+    public int BeatsUsed;
+    public double AudioMinusVideoMs;
+    public double SpreadMs;
+    public double AudioPathMs;
+    public double VideoPathMs;
+    public double CameraResolutionMs;
+    public int MeasuredAudioDelayMs;
+    public int MeasuredVideoDelayMs;
+    public int SuggestedAudioDelayMs;
+    public int SuggestedVideoDelayMs;
+    public byte OutOfRange;
+    public fixed byte Reserved[7];
+    public fixed byte Message[256];
+
+    public readonly PrezentAvSyncMeasureState MeasureState => (PrezentAvSyncMeasureState)State;
+    public string GetMessage() { fixed (byte* p = Message) return Marshal.PtrToStringUTF8((nint)p) ?? ""; }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -2120,6 +2179,29 @@ public static partial class PrezentNative
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_test_pattern", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int RenderGetTestPattern(nint renderer, string? screenId);
 
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_av_sync_status")]
+    public static partial PrezentStatus RenderGetAvSyncStatus(nint renderer, out PrezentAvSyncStatus outStatus);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_effective_video_delay_ms", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int RenderGetEffectiveVideoDelayMs(nint renderer, string screenId);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_list_capture_devices")]
+    public static unsafe partial int RenderListCaptureDevices(PrezentCaptureDeviceInfo* outDevices, int capacity);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_start_av_sync_measurement", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus RenderStartAvSyncMeasurement(
+        nint renderer,
+        string screenId,
+        string cameraUniqueId,
+        string microphoneUniqueId,
+        int beats);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_cancel_av_sync_measurement")]
+    public static partial PrezentStatus RenderCancelAvSyncMeasurement(nint renderer);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_av_sync_measurement")]
+    public static partial PrezentStatus RenderGetAvSyncMeasurement(nint renderer, out PrezentAvSyncMeasurement outMeasurement);
+
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_export_test_pattern_png", StringMarshalling = StringMarshalling.Utf8)]
     public static partial PrezentStatus RenderExportTestPatternPng(
         int pattern,
@@ -2167,6 +2249,18 @@ public static partial class PrezentNative
 
     [LibraryImport(CoreLib, EntryPoint = "prezent_get_audio_output_delay_ms")]
     public static partial int GetAudioOutputDelayMs(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_stream_audio_delay_ms")]
+    public static partial PrezentStatus SetStreamAudioDelayMs(nint engine, int delayMs);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_stream_audio_delay_ms")]
+    public static partial int GetStreamAudioDelayMs(nint engine);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_set_screen_video_delay_ms", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus SetScreenVideoDelayMs(nint engine, string screenId, int delayMs);
+
+    [LibraryImport(CoreLib, EntryPoint = "prezent_get_screen_video_delay_ms", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int GetScreenVideoDelayMs(nint engine, string screenId);
 
     [LibraryImport(CoreLib, EntryPoint = "prezent_set_audio_ndi_embed")]
     public static partial PrezentStatus SetAudioNdiEmbed(nint engine, [MarshalAs(UnmanagedType.I1)] bool enabled);

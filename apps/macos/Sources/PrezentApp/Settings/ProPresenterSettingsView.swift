@@ -725,6 +725,22 @@ public struct ProPresenterSettingsView: View {
                     ), in: 0...500, step: 10)
                     .font(.system(size: 11.5, design: .monospaced))
                 }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stream / NDI Audio Delay")
+                            .font(.system(size: 12))
+                        Text("Delays only the audio sent with NDI / the livestream (0–500 ms). Usually 0: the stream's picture has no projector latency.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    }
+                    Spacer()
+                    Stepper("\(store.streamAudioDelayMs) ms", value: Binding(
+                        get: { store.streamAudioDelayMs },
+                        set: { store.setStreamAudioDelayMs($0) }
+                    ), in: 0...500, step: 10)
+                    .font(.system(size: 11.5, design: .monospaced))
+                }
             }
 
             settingsCard("Multi-Bus Physical Channel Matrix (FOH · Stream · Stage)", icon: "slider.horizontal.3") {

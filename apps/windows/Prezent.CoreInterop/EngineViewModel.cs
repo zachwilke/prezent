@@ -136,6 +136,8 @@ public sealed record BibleTranslationDto(
         };
 }
 public sealed record MacroDto(string Id, string Name, string ColorHex, int ActionCount);
+/// <summary>A camera or microphone the automatic A/V sync measurement can use.</summary>
+public sealed record CaptureDeviceDto(string UniqueId, string Name, bool IsVideo);
 public sealed record AudioBusDto(string Id, string Name, int ChannelStart, int ChannelCount, float GainDb, bool Muted);
 public sealed record AudioTrackDto(string Id, string Title, string FilePath, string BusId, bool LoopEnabled, bool IsPlaying);
 public sealed record CcliUsageDto(string SongTitle, string Author, string CcliNumber, string ServiceDate, int DisplayCount);
@@ -1726,7 +1728,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         if (_renderer != 0)
         {
             int raw = PrezentNative.RenderGetTestPattern(_renderer, sid);
-            if (raw >= (int)PrezentTestPattern.None && raw <= (int)PrezentTestPattern.CustomImage)
+            if (raw >= (int)PrezentTestPattern.None && raw <= (int)PrezentTestPattern.AvSync)
             {
                 return (PrezentTestPattern)raw;
             }
@@ -1780,10 +1782,22 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         PresentGpuFrame();
         OnPropertyChanged(nameof(GlobalTestPattern));
         OnPropertyChanged(nameof(HasAnyActiveTestPattern));
+        OnPropertyChanged(nameof(IsAvSyncTestActive));
         return true;
     }
 
     public void ClearAllTestPatterns() => SetTestPattern(PrezentTestPattern.None, screenId: null);
+
+    public bool IsAvSyncTestActive =>
+        _globalTestPattern == PrezentTestPattern.AvSync ||
+        _screenTestPatterns.Values.Any(p => p == PrezentTestPattern.AvSync);
+
+    /// <summary>Reads the live A/V sync test telemetry; null when there is no renderer or the call fails.</summary>
+    public PrezentAvSyncStatus? GetAvSyncStatus()
+    {
+        if (_renderer == 0) return null;
+        return PrezentNative.RenderGetAvSyncStatus(_renderer, out var st) == PrezentStatus.Ok ? st : null;
+    }
 
     public static bool ExportTestPatternPng(
         PrezentTestPattern pattern,
@@ -1792,7 +1806,9 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         string label,
         string outPngPath)
     {
-        var exportPattern = (int)pattern is >= 1 and <= 6 ? pattern : PrezentTestPattern.AlignmentGrid;
+        var exportPattern = (int)pattern is >= 1 and <= 6 || pattern == PrezentTestPattern.AvSync
+            ? pattern
+            : PrezentTestPattern.AlignmentGrid;
         if (string.IsNullOrWhiteSpace(outPngPath)) return false;
         return PrezentNative.RenderExportTestPatternPng((int)exportPattern, width, height, label, outPngPath) == PrezentStatus.Ok;
     }
@@ -3538,6 +3554,14 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         private set { if (_audioOutputDelayMs != value) { _audioOutputDelayMs = value; OnPropertyChanged(); } }
     }
 
+    private int _streamAudioDelayMs;
+    /// <summary>Delay (0..500 ms) of the audio embedded in the NDI program feed; separate from the room delay.</summary>
+    public int StreamAudioDelayMs
+    {
+        get => _streamAudioDelayMs;
+        private set { if (_streamAudioDelayMs != value) { _streamAudioDelayMs = value; OnPropertyChanged(); } }
+    }
+
     private bool _audioNdiEmbed;
     public bool AudioNdiEmbed
     {
@@ -3590,6 +3614,91 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         if (PrezentNative.SetAudioOutputDelayMs(_core, clamped) != PrezentStatus.Ok) return false;
         AudioOutputDelayMs = PrezentNative.GetAudioOutputDelayMs(_core);
         return true;
+    }
+
+    public bool SetStreamAudioDelayMs(int delayMs)
+    {
+        if (_core == 0) return false;
+        int clamped = Math.Clamp(delayMs, 0, 500);
+        if (PrezentNative.SetStreamAudioDelayMs(_core, clamped) != PrezentStatus.Ok) return false;
+        StreamAudioDelayMs = PrezentNative.GetStreamAudioDelayMs(_core);
+        return true;
+    }
+
+    // ---- Per-screen picture delay ----
+
+    /// <summary>The picture delay setting (0..500 ms) of one screen.</summary>
+    public int GetScreenVideoDelayMs(string screenId) =>
+        _core == 0 || string.IsNullOrWhiteSpace(screenId) ? 0 : PrezentNative.GetScreenVideoDelayMs(_core, screenId);
+
+    public bool SetScreenVideoDelayMs(string screenId, int delayMs)
+    {
+        if (_core == 0 || string.IsNullOrWhiteSpace(screenId)) return false;
+        if (PrezentNative.SetScreenVideoDelayMs(_core, screenId, Math.Clamp(delayMs, 0, 500)) != PrezentStatus.Ok) return false;
+        PresentGpuFrame();   // the renderer sizes its frame ring on the next present
+        return true;
+    }
+
+    /// <summary>The delay the renderer really applies to that screen: whole display frames, possibly capped by
+    /// video memory; 0 when the screen is not open or the delay is off.</summary>
+    public int GetEffectiveVideoDelayMs(string screenId) =>
+        _renderer == 0 || string.IsNullOrWhiteSpace(screenId) ? 0 : PrezentNative.RenderGetEffectiveVideoDelayMs(_renderer, screenId);
+
+    // ---- Automatic A/V sync measurement ----
+
+    /// <summary>Cameras first, then microphones. Empty when the platform has none (or no Media Foundation).</summary>
+    public static unsafe IReadOnlyList<CaptureDeviceDto> ListCaptureDevices()
+    {
+        int total = PrezentNative.RenderListCaptureDevices(null, 0);
+        if (total <= 0) return Array.Empty<CaptureDeviceDto>();
+        var buf = new PrezentCaptureDeviceInfo[Math.Min(total, 64)];
+        int n;
+        fixed (PrezentCaptureDeviceInfo* p = buf)
+        {
+            n = PrezentNative.RenderListCaptureDevices(p, buf.Length);
+        }
+        var list = new List<CaptureDeviceDto>(Math.Min(n, buf.Length));
+        for (int i = 0; i < Math.Min(n, buf.Length); i++)
+        {
+            var id = buf[i].GetUniqueId();
+            if (id.Length == 0) continue;
+            list.Add(new CaptureDeviceDto(id, buf[i].GetName(), buf[i].IsVideo != 0));
+        }
+        return list;
+    }
+
+    /// <summary>Starts a measurement on a screen showing the A/V sync test. NotFound: the test is not showing
+    /// there (or is blacked out), or a device is unknown. Io: a device could not be opened (busy, or blocked
+    /// by the Windows camera / microphone privacy settings).</summary>
+    public PrezentStatus StartAvSyncMeasurement(string screenId, string cameraId, string microphoneId, int beats = 0)
+    {
+        if (_renderer == 0) return PrezentStatus.InvalidArg;
+        if (string.IsNullOrWhiteSpace(screenId) || string.IsNullOrEmpty(cameraId) || string.IsNullOrEmpty(microphoneId))
+            return PrezentStatus.InvalidArg;
+        var st = PrezentNative.RenderStartAvSyncMeasurement(_renderer, screenId, cameraId, microphoneId, beats);
+        if (st == PrezentStatus.Ok) PresentGpuFrame();
+        return st;
+    }
+
+    public void CancelAvSyncMeasurement()
+    {
+        if (_renderer != 0) PrezentNative.RenderCancelAvSyncMeasurement(_renderer);
+    }
+
+    /// <summary>Progress / result of the measurement; null when there is no renderer or the call fails.</summary>
+    public PrezentAvSyncMeasurement? GetAvSyncMeasurement()
+    {
+        if (_renderer == 0) return null;
+        return PrezentNative.RenderGetAvSyncMeasurement(_renderer, out var m) == PrezentStatus.Ok ? m : null;
+    }
+
+    /// <summary>Applies a finished measurement: room audio delay and that screen's picture delay.</summary>
+    public bool ApplyAvSyncMeasurement(string screenId, PrezentAvSyncMeasurement result)
+    {
+        if (result.MeasureState != PrezentAvSyncMeasureState.Done) return false;
+        var audioOk = SetAudioOutputDelayMs(result.SuggestedAudioDelayMs);
+        var videoOk = SetScreenVideoDelayMs(screenId, result.SuggestedVideoDelayMs);
+        return audioOk && videoOk;
     }
 
     public bool SetAudioNdiEmbed(bool enabled)
@@ -4034,6 +4143,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_core == 0) return;
         AudioOutputDelayMs = PrezentNative.GetAudioOutputDelayMs(_core);
+        StreamAudioDelayMs = PrezentNative.GetStreamAudioDelayMs(_core);
         AudioNdiEmbed = PrezentNative.GetAudioNdiEmbed(_core);
         RefreshWorshipPadState();
         RefreshServiceIntervals();

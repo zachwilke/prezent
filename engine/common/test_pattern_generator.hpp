@@ -213,6 +213,9 @@ public:
             case ')': set(0x08,0x04,0x02,0x02,0x02,0x04,0x08); break;
             case '|': set(0x04,0x04,0x04,0x04,0x04,0x04,0x04); break;
             case '&': set(0x0C,0x12,0x14,0x08,0x15,0x12,0x0D); break;
+            case '<': set(0x02,0x04,0x08,0x10,0x08,0x04,0x02); break;
+            case '>': set(0x08,0x04,0x02,0x01,0x02,0x04,0x08); break;
+            case '=': set(0x00,0x00,0x1F,0x00,0x1F,0x00,0x00); break;
             default: break;
         }
     }
@@ -726,12 +729,152 @@ inline void render_safe_areas(PatternCanvas& c, const std::string& label) {
                  s, {255, 255, 255, 255}, {12, 16, 24, 235}, {34, 211, 238, 220});
 }
 
+// 8. Broadcast Audio/Video Sync Calibration Plate (1 Hz / 1 kHz Pip + Millisecond Vernier + 60fps Frame Stepper)
+// Static high-precision ruler plate rendered once & cached on GPU; the moving vernier needle, 0 ms white flash,
+// and active 60fps frame cell are composited in the Metal/D3D11 fragment shader at native VSync rate (~0% CPU).
+inline void render_av_sync_plate(
+    PatternCanvas& c,
+    const std::string& label,
+    int32_t delay_ms = 0,
+    bool draw_static_zero_reference = false) {
+    const int32_t W = static_cast<int32_t>(c.width());
+    const int32_t H = static_cast<int32_t>(c.height());
+    const int32_t s = std::max<int32_t>(1, H / 540);
+
+    c.fill({11, 14, 22, 255});
+
+    // Subtle background alignment grid
+    for (int32_t i = 1; i < 16; ++i) {
+        c.draw_vline((W * i) / 16, 0, H - 1, 1, {22, 28, 40, 255});
+    }
+    for (int32_t j = 1; j < 9; ++j) {
+        c.draw_hline(0, W - 1, (H * j) / 9, 1, {22, 28, 40, 255});
+    }
+
+    // Exact 1 px white outer frame
+    c.stroke_rect(0, 0, W, H, std::max<int32_t>(1, s / 2), {255, 255, 255, 255});
+
+    // Header HUD plaque (dynamically sized)
+    char delay_buf[48];
+    std::snprintf(delay_buf, sizeof(delay_buf), "AUDIO DELAY: +%d MS", std::clamp(delay_ms, 0, 500));
+    const std::string title_line = "PREZENT A/V SYNC CALIBRATION (1 HZ / 1 KHZ PIP)";
+    const std::string sub_line = label + " | " + format_resolution_tag(c.width(), c.height()) + " | " + delay_buf;
+    const int32_t hdr_w = std::min<int32_t>(
+        W - 40,
+        std::max<int32_t>(c.text_width(title_line, s + 1), c.text_width(sub_line, std::max<int32_t>(1, s))) + 30 * s);
+    const int32_t hdr_h = 46 * s;
+    const int32_t hdr_y = (H * 4) / 100;
+    c.fill_rect(W / 2 - hdr_w / 2, hdr_y, hdr_w, hdr_h, {15, 20, 32, 240});
+    c.stroke_rect(W / 2 - hdr_w / 2, hdr_y, hdr_w, hdr_h, std::max<int32_t>(1, s), {34, 211, 238, 225});
+    c.draw_text_centered(W / 2, hdr_y + 9 * s, title_line, s + 1, {34, 211, 238, 255});
+    c.draw_text_centered(W / 2, hdr_y + 28 * s, sub_line, std::max<int32_t>(1, s), {244, 246, 250, 255});
+
+    // 1. Center 0 ms Optical Flash Target Box (UV x: 0.34..0.66, y: 0.20..0.42)
+    const int32_t fx0 = (W * 34) / 100;
+    const int32_t fy0 = (H * 20) / 100;
+    const int32_t fw  = (W * 32) / 100;
+    const int32_t fh  = (H * 22) / 100;
+    c.fill_rect(fx0, fy0, fw, fh, {18, 23, 36, 255});
+    c.stroke_rect(fx0, fy0, fw, fh, std::max<int32_t>(2, s * 2), {244, 246, 250, 245});
+    // Corner crosshair ticks around flash box
+    c.draw_vline(W / 2, fy0 - 10 * s, fy0 - 2 * s, std::max<int32_t>(1, s), {245, 158, 11, 255});
+    c.draw_vline(W / 2, fy0 + fh + 2 * s, fy0 + fh + 10 * s, std::max<int32_t>(1, s), {245, 158, 11, 255});
+    if (draw_static_zero_reference) {
+        c.fill_rect(fx0 + 4 * s, fy0 + 4 * s, fw - 8 * s, fh - 8 * s, {255, 255, 255, 255});
+        c.draw_text_centered(W / 2, fy0 + fh / 2 - 6 * s, "0 MS FLASH + 1 KHZ BEEP", s + 1, {12, 16, 24, 255});
+    } else {
+        c.draw_text_centered(W / 2, fy0 + fh / 2 - 12 * s, "0 MS OPTICAL FLASH TARGET", s + 1, {148, 163, 184, 210});
+        c.draw_text_centered(W / 2, fy0 + fh / 2 + 8 * s, "1 KHZ PIP FIRES AT 0 MS", std::max<int32_t>(1, s), {100, 116, 139, 200});
+    }
+
+    // 2. Calibrated Millisecond Vernier Ruler (-500 ms .. 0 ms .. +500 ms; UV x: 0.08..0.92, y: 0.50..0.70)
+    const int32_t rx0 = (W * 8) / 100;
+    const int32_t rx1 = (W * 92) / 100;
+    const int32_t rw  = rx1 - rx0;
+    const int32_t ry0 = (H * 50) / 100;
+    const int32_t ry1 = (H * 70) / 100;
+    const int32_t rh  = ry1 - ry0;
+
+    // Directional guidance directly above ruler
+    c.draw_text(rx0, ry0 - 18 * s, "<-- BEEP HERE = AUDIO EARLY (ADD DELAY)", std::max<int32_t>(1, s), {34, 211, 238, 240});
+    const std::string right_hint = "BEEP HERE = AUDIO LATE (REDUCE DELAY) -->";
+    c.draw_text(rx1 - c.text_width(right_hint, std::max<int32_t>(1, s)), ry0 - 18 * s, right_hint, std::max<int32_t>(1, s), {251, 146, 60, 240});
+
+    c.fill_rect(rx0, ry0, rw, rh, {16, 21, 32, 255});
+    c.stroke_rect(rx0, ry0, rw, rh, std::max<int32_t>(1, s), {71, 85, 105, 255});
+    c.draw_hline(rx0, rx1, (ry0 + ry1) / 2, std::max<int32_t>(1, s / 2), {36, 46, 66, 255});
+
+    // Millisecond scale ticks (-500 .. +500 in 10 ms increments)
+    for (int32_t ms = -500; ms <= 500; ms += 10) {
+        const double norm = (static_cast<double>(ms) + 500.0) / 1000.0;
+        const int32_t x = rx0 + static_cast<int32_t>(std::lround(norm * static_cast<double>(rw)));
+        const bool is_zero = (ms == 0);
+        const bool is_100 = (ms % 100 == 0);
+        const bool is_50 = (ms % 50 == 0);
+        const int32_t tick_len = is_zero ? (rh / 2) : (is_100 ? (rh * 34) / 100 : (is_50 ? (rh * 24) / 100 : (rh * 12) / 100));
+        const Rgba col = is_zero
+            ? Rgba{245, 158, 11, 255}
+            : (is_100 ? Rgba{203, 213, 225, 235} : (is_50 ? Rgba{148, 163, 184, 200} : Rgba{71, 85, 105, 180}));
+        const int32_t th = is_zero ? std::max<int32_t>(2, s * 2) : (is_100 ? std::max<int32_t>(1, s) : 1);
+        c.draw_vline(x, ry0, ry0 + tick_len, th, col);
+        c.draw_vline(x, ry1 - tick_len, ry1, th, col);
+
+        if (is_zero || is_100 || ms == -50 || ms == 50) {
+            char lbl[16];
+            if (is_zero) std::snprintf(lbl, sizeof(lbl), "0 MS");
+            else std::snprintf(lbl, sizeof(lbl), "%+d", ms);
+            const Rgba tcol = is_zero ? Rgba{245, 158, 11, 255} : Rgba{203, 213, 225, 240};
+            c.draw_text_centered(x, ry1 + 7 * s, lbl, std::max<int32_t>(1, s), tcol);
+        }
+    }
+
+    if (draw_static_zero_reference) {
+        c.fill_rect(W / 2 - 2 * s, ry0 + 2 * s, 4 * s, rh - 4 * s, {34, 211, 238, 255});
+    }
+
+    // 3. 60-fps Discrete Frame-Stepper Strip (-15f .. 0f .. +14f; UV x: 0.08..0.92, y: 0.77..0.85)
+    const int32_t sy0 = (H * 77) / 100;
+    const int32_t sy1 = (H * 85) / 100;
+    const int32_t sh  = sy1 - sy0;
+    constexpr int32_t kCells = 30;
+    for (int32_t i = 0; i < kCells; ++i) {
+        const int32_t cx0 = rx0 + (rw * i) / kCells;
+        const int32_t cx1 = rx0 + (rw * (i + 1)) / kCells;
+        const bool is_center = (i == 15);
+        const Rgba fill_c = (is_center && draw_static_zero_reference)
+            ? Rgba{245, 158, 11, 255}
+            : (is_center ? Rgba{36, 30, 18, 255} : ((i % 2 == 0) ? Rgba{18, 24, 36, 255} : Rgba{22, 30, 44, 255}));
+        c.fill_rect(cx0 + 1, sy0, std::max<int32_t>(1, cx1 - cx0 - 2), sh, fill_c);
+        c.stroke_rect(cx0 + 1, sy0, std::max<int32_t>(1, cx1 - cx0 - 2), sh,
+                      is_center ? std::max<int32_t>(2, s) : 1,
+                      is_center ? Rgba{245, 158, 11, 255} : Rgba{64, 78, 102, 220});
+        const int32_t frame_rel = i - 15;
+        if (frame_rel == -15 || frame_rel == -10 || frame_rel == -5 || frame_rel == 0 || frame_rel == 5 || frame_rel == 10 || frame_rel == 14) {
+            char flbl[12];
+            if (frame_rel == 0) std::snprintf(flbl, sizeof(flbl), "0F");
+            else std::snprintf(flbl, sizeof(flbl), "%+dF", frame_rel);
+            c.draw_text_centered((cx0 + cx1) / 2, sy1 + 6 * s, flbl, std::max<int32_t>(1, s),
+                                 is_center ? Rgba{245, 158, 11, 255} : Rgba{148, 163, 184, 225});
+        }
+    }
+
+    // Bottom calibration tip
+    c.draw_text_centered(
+        W / 2,
+        (H * 93) / 100,
+        "ADJUST AUDIO DELAY UNTIL 1 KHZ BEEP HITS 0 MS WHITE FLASH | RECORD 240 FPS FOR +/-2 MS CHECK",
+        std::max<int32_t>(1, s),
+        {148, 163, 184, 220});
+}
+
 inline bool generate_test_pattern_rgba(
     int32_t pattern,
     uint32_t width,
     uint32_t height,
     const char* label,
-    std::vector<uint8_t>& out_rgba) {
+    std::vector<uint8_t>& out_rgba,
+    int32_t av_sync_delay_ms = 0,
+    bool av_sync_static_zero_ref = true) {
     if (width < 64 || height < 64 || width > 7680 || height > 4320) return false;
     const std::string tag = sanitize_label(label);
     PatternCanvas canvas(width, height, out_rgba);
@@ -753,6 +896,9 @@ inline bool generate_test_pattern_rgba(
             return true;
         case PREZENT_TEST_PATTERN_SAFE_AREAS:
             render_safe_areas(canvas, tag);
+            return true;
+        case PREZENT_TEST_PATTERN_AV_SYNC:
+            render_av_sync_plate(canvas, tag, av_sync_delay_ms, av_sync_static_zero_ref);
             return true;
         default:
             return false;

@@ -517,6 +517,15 @@ void ShowEngine::reload_runtime_state_from_db_locked() {
     if (auto ad = db_.get_setting(kAudioDelayMsSetting); ad && !ad->empty()) {
         audio_output_delay_ms_ = std::clamp(std::atoi(ad->c_str()), 0, 500);
     }
+    if (auto sd = db_.get_setting(kStreamAudioDelayMsSetting); sd && !sd->empty()) {
+        stream_audio_delay_ms_ = std::clamp(std::atoi(sd->c_str()), 0, 500);
+    }
+    for (const auto& scr : db_.list_screens()) {
+        if (auto vd = db_.get_setting(kScreenVideoDelayPrefix + scr.id); vd && !vd->empty()) {
+            const int32_t ms = std::clamp(std::atoi(vd->c_str()), 0, 500);
+            if (ms > 0) screen_video_delay_ms_[scr.id] = ms;
+        }
+    }
     if (auto an = db_.get_setting(kAudioNdiEmbedSetting); an && !an->empty()) {
         audio_ndi_embed_ = (*an == "1" || *an == "true");
     }
@@ -1325,6 +1334,42 @@ PrezentStatus ShowEngine::set_audio_output_delay_ms(int32_t delay_ms) {
 int32_t ShowEngine::audio_output_delay_ms() const {
     std::lock_guard<std::mutex> lock(mu_);
     return audio_output_delay_ms_;
+}
+
+PrezentStatus ShowEngine::set_stream_audio_delay_ms(int32_t delay_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    stream_audio_delay_ms_ = std::clamp(delay_ms, 0, 500);
+    if (!db_.set_setting(kStreamAudioDelayMsSetting, std::to_string(stream_audio_delay_ms_))) {
+        settings_dirty_ = true;
+        persist_cv_.notify_one();
+    }
+    ++revision_;
+    return PREZENT_OK;
+}
+
+int32_t ShowEngine::stream_audio_delay_ms() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return stream_audio_delay_ms_;
+}
+
+PrezentStatus ShowEngine::set_screen_video_delay_ms(const std::string& screen_id, int32_t delay_ms) {
+    if (screen_id.empty() || screen_id.size() > 63) return PREZENT_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mu_);
+    const int32_t ms = std::clamp(delay_ms, 0, 500);
+    if (ms > 0) screen_video_delay_ms_[screen_id] = ms;
+    else screen_video_delay_ms_.erase(screen_id);
+    if (!db_.set_setting(kScreenVideoDelayPrefix + screen_id, std::to_string(ms))) {
+        settings_dirty_ = true;
+        persist_cv_.notify_one();
+    }
+    ++revision_;
+    return PREZENT_OK;
+}
+
+int32_t ShowEngine::screen_video_delay_ms(const std::string& screen_id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = screen_video_delay_ms_.find(screen_id);
+    return it == screen_video_delay_ms_.end() ? 0 : it->second;
 }
 
 PrezentStatus ShowEngine::set_audio_ndi_embed(bool enabled) {
@@ -3776,6 +3821,13 @@ void ShowEngine::persist_aux_settings_locked() {
             strnlen(copyright_config_.ccli_license_number, sizeof(copyright_config_.ccli_license_number))))) ok = false;
     if (!db_.set_setting(kCopyrightFlagsSetting, std::to_string(flags))) ok = false;
     if (!db_.set_setting(kCopyrightFontRatioSetting, std::to_string(copyright_config_.font_size_ratio))) ok = false;
+    // A/V delays: a write refused while another connection held the lock must still reach the disk.
+    if (!db_.set_setting(kAudioDelayMsSetting, std::to_string(audio_output_delay_ms_))) ok = false;
+    if (!db_.set_setting(kAudioNdiEmbedSetting, audio_ndi_embed_ ? "1" : "0")) ok = false;
+    if (!db_.set_setting(kStreamAudioDelayMsSetting, std::to_string(stream_audio_delay_ms_))) ok = false;
+    for (const auto& [sid, ms] : screen_video_delay_ms_) {
+        if (!db_.set_setting(kScreenVideoDelayPrefix + sid, std::to_string(ms))) ok = false;
+    }
     settings_dirty_ = !ok;
 }
 

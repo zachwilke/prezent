@@ -252,8 +252,18 @@ typedef enum PrezentTestPattern {
     PREZENT_TEST_PATTERN_FOCUS_LED_MAP  = 4, /* 1px/2px Optical Lens Focus Gratings + Numbered LED Cabinet Tile Grid */
     PREZENT_TEST_PATTERN_GRAYSCALE_RGB  = 5, /* 16-Step Luminance Ramp + Primary/Secondary Color Purity Patches */
     PREZENT_TEST_PATTERN_SAFE_AREAS     = 6, /* Broadcast Action/Title Safe, 4:3, 2.39:1 Scope, Thirds & Lower-Third Band */
-    PREZENT_TEST_PATTERN_CUSTOM_IMAGE   = 7  /* Custom user-supplied PNG/JPG calibration chart or LED wall pixel map */
+    PREZENT_TEST_PATTERN_CUSTOM_IMAGE   = 7, /* Custom user-supplied PNG/JPG calibration chart or LED wall pixel map */
+    PREZENT_TEST_PATTERN_AV_SYNC        = 8  /* Live Hardware-Locked 1 Hz Beep-Flash + Sweeping Millisecond Vernier A/V Sync Test */
 } PrezentTestPattern;
+
+typedef struct PrezentAvSyncStatus {
+    uint8_t  active;           /* 1 while the A/V Sync calibration test is active on any output */
+    uint8_t  flash_active;     /* 1 during the exact 0 ms visual flash window */
+    int32_t  delay_ms;         /* Current audio output delay applied to the 1 kHz pip (0..500 ms) */
+    double   phase_ms;         /* Signed beat offset in [-500.0, +500.0) ms (0.0 = exact flash/beep) */
+    double   audio_latency_ms; /* Measured hardware audio DAC output latency reported by CoreAudio / WASAPI */
+    uint64_t beat_count;       /* Total 1 Hz reference beats elapsed since start */
+} PrezentAvSyncStatus;
 
 /* Projects a calibration test pattern through the live screen warp / edge-blend / LED crop pipeline.
  * Pass `screen_id == NULL` or `""` to apply globally across ALL screens (including Preview).
@@ -270,8 +280,82 @@ PREZENT_ENGINE_API int32_t prezent_render_get_test_pattern(
     const PrezentRenderer* renderer,
     const char* screen_id);
 
-/* Exports any built-in calibration test pattern (1..6) as a lossless RGBA PNG at `width`x`height`
- * for USB sticks, LED wall processors (Novastar/Brompton), or hardware switchers (ATEM). */
+/* Reads live telemetry from the built-in Audio/Video Sync Calibration Test. */
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_av_sync_status(
+    const PrezentRenderer* renderer,
+    PrezentAvSyncStatus* out_status);
+
+/* ---- Per-screen picture delay ----
+ * The delay itself is a show setting (prezent_set_screen_video_delay_ms in the core). The renderer holds
+ * whole display frames back, so the delay it actually applies is a multiple of the screen's refresh period
+ * and may be capped by GPU memory on very large outputs. This returns what is actually applied (0 when the
+ * screen is not shown or the delay is off). */
+PREZENT_ENGINE_API int32_t prezent_render_get_effective_video_delay_ms(
+    const PrezentRenderer* renderer,
+    const char* screen_id);
+
+/* ---- Automatic A/V sync measurement (camera + microphone at an audience seat) ----
+ * While the A/V Sync test pattern is showing on `screen_id` (not blacked out), the screen turns fully white
+ * at each beat and the capture devices time the light and the beep as they arrive. The result is the
+ * offset an audience member there experiences, with suggested room-audio and screen-picture delays that
+ * cancel it. The camera and microphone permission must already be granted (the app asks the OS). */
+typedef struct PrezentCaptureDeviceInfo {
+    char    unique_id[256];  /* pass to prezent_render_start_av_sync_measurement */
+    char    name[128];       /* human-readable, e.g. "FaceTime HD Camera", "iPhone Microphone" */
+    uint8_t is_video;        /* 1 = camera, 0 = microphone */
+    uint8_t reserved[7];
+} PrezentCaptureDeviceInfo;
+
+/* Fills up to `capacity` devices (cameras first) and returns how many there are in total. */
+PREZENT_ENGINE_API int32_t prezent_render_list_capture_devices(
+    PrezentCaptureDeviceInfo* out_devices,
+    int32_t capacity);
+
+typedef enum PrezentAvSyncMeasureState {
+    PREZENT_AV_SYNC_MEASURE_IDLE    = 0,
+    PREZENT_AV_SYNC_MEASURE_RUNNING = 1,
+    PREZENT_AV_SYNC_MEASURE_DONE    = 2,  /* result fields are valid */
+    PREZENT_AV_SYNC_MEASURE_FAILED  = 3   /* `message` says why */
+} PrezentAvSyncMeasureState;
+
+typedef struct PrezentAvSyncMeasurement {
+    int32_t state;                    /* PrezentAvSyncMeasureState */
+    int32_t beats_wanted;
+    int32_t beats_elapsed;            /* progress while RUNNING */
+    int32_t beats_used;               /* beats both heard and seen */
+    double  audio_minus_video_ms;     /* > 0: sound arrives after the picture; < 0: before it */
+    double  spread_ms;                /* robust spread across beats */
+    double  audio_path_ms;            /* beep emission -> microphone */
+    double  video_path_ms;            /* flash emission -> camera */
+    double  camera_resolution_ms;     /* how finely the camera could place the light edge (0 = exact) */
+    int32_t measured_audio_delay_ms;  /* room audio delay that was active while measuring */
+    int32_t measured_video_delay_ms;  /* this screen's picture delay that was active while measuring */
+    int32_t suggested_audio_delay_ms; /* set with prezent_set_audio_output_delay_ms */
+    int32_t suggested_video_delay_ms; /* set with prezent_set_screen_video_delay_ms */
+    uint8_t out_of_range;             /* the correction needs more than 500 ms on one side */
+    uint8_t reserved[7];
+    char    message[256];             /* operator-facing summary or failure reason (UTF-8) */
+} PrezentAvSyncMeasurement;
+
+/* Starts a measurement of `beats` beats (3..30; 0 = 10). PREZENT_ERR_NOT_FOUND: the A/V Sync test is not
+ * showing on `screen_id`, or a device id is unknown. PREZENT_ERR_IO: a device could not be opened (including
+ * no permission). Starting again replaces a measurement in progress. */
+PREZENT_ENGINE_API PrezentStatus prezent_render_start_av_sync_measurement(
+    PrezentRenderer* renderer,
+    const char* screen_id,
+    const char* camera_unique_id,
+    const char* microphone_unique_id,
+    int32_t beats);
+
+/* Stops capture and returns to IDLE. Safe to call in any state (NULL renderer: PREZENT_ERR_INVALID_ARG). */
+PREZENT_ENGINE_API PrezentStatus prezent_render_cancel_av_sync_measurement(PrezentRenderer* renderer);
+
+PREZENT_ENGINE_API PrezentStatus prezent_render_get_av_sync_measurement(
+    const PrezentRenderer* renderer,
+    PrezentAvSyncMeasurement* out_measurement);
+
+/* Exports any built-in calibration test pattern (1..6, or 8 for the A/V Sync reference frame) as a lossless
+ * RGBA PNG at `width`x`height` for USB sticks, LED wall processors (Novastar/Brompton), or switchers (ATEM). */
 PREZENT_ENGINE_API PrezentStatus prezent_render_export_test_pattern_png(
     int32_t pattern,
     uint32_t width,

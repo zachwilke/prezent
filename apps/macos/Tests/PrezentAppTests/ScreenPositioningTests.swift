@@ -137,8 +137,8 @@ final class ScreenPositioningTests: XCTestCase {
     }
 
     func testProjectorCalibrationPatternCatalogAndPngExport() throws {
-        XCTAssertEqual(PrezentTestPatternKind.allCases.count, 8)
-        XCTAssertEqual(PrezentTestPatternKind.allCases.filter(\.isProcedural).count, 6)
+        XCTAssertEqual(PrezentTestPatternKind.allCases.count, 9)
+        XCTAssertEqual(PrezentTestPatternKind.allCases.filter(\.isProcedural).count, 7)
         XCTAssertEqual(PrezentTestPatternKind.alignmentGrid.rawValue, Int32(PREZENT_TEST_PATTERN_ALIGNMENT_GRID.rawValue))
         XCTAssertEqual(PrezentTestPatternKind.smpteBars.rawValue, Int32(PREZENT_TEST_PATTERN_SMPTE_BARS.rawValue))
         XCTAssertEqual(PrezentTestPatternKind.edgeBlend.rawValue, Int32(PREZENT_TEST_PATTERN_EDGE_BLEND.rawValue))
@@ -146,6 +146,7 @@ final class ScreenPositioningTests: XCTestCase {
         XCTAssertEqual(PrezentTestPatternKind.grayscaleRgb.rawValue, Int32(PREZENT_TEST_PATTERN_GRAYSCALE_RGB.rawValue))
         XCTAssertEqual(PrezentTestPatternKind.safeAreas.rawValue, Int32(PREZENT_TEST_PATTERN_SAFE_AREAS.rawValue))
         XCTAssertEqual(PrezentTestPatternKind.customImage.rawValue, Int32(PREZENT_TEST_PATTERN_CUSTOM_IMAGE.rawValue))
+        XCTAssertEqual(PrezentTestPatternKind.avSync.rawValue, Int32(PREZENT_TEST_PATTERN_AV_SYNC.rawValue))
 
         let outUrl = FileManager.default.temporaryDirectory
             .appendingPathComponent("prezent_swift_pattern_\(UUID().uuidString).png")

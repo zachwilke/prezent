@@ -1551,6 +1551,17 @@ PREZENT_API PrezentStatus prezent_update_audio_bus(
 PREZENT_API PrezentStatus prezent_set_audio_output_delay_ms(PrezentEngine* engine, int32_t delay_ms);
 PREZENT_API int32_t prezent_get_audio_output_delay_ms(const PrezentEngine* engine);
 
+/* Delay (0..500 ms) of the audio embedded in the NDI program feed. Separate from the room-speaker delay
+ * above, which compensates projector/LED latency the stream's video does not have. Default 0. */
+PREZENT_API PrezentStatus prezent_set_stream_audio_delay_ms(PrezentEngine* engine, int32_t delay_ms);
+PREZENT_API int32_t prezent_get_stream_audio_delay_ms(const PrezentEngine* engine);
+
+/* Per-screen picture delay (0..500 ms): holds that screen's output back, e.g. to wait for a slow sound
+ * system or to match a fast lobby TV to a slower projector. The operator preview is never delayed.
+ * Renderers apply it in whole display frames; the remainder is best taken up by the audio delay. */
+PREZENT_API PrezentStatus prezent_set_screen_video_delay_ms(PrezentEngine* engine, const char* screen_id, int32_t delay_ms);
+PREZENT_API int32_t prezent_get_screen_video_delay_ms(const PrezentEngine* engine, const char* screen_id);
+
 PREZENT_API PrezentStatus prezent_set_audio_ndi_embed(PrezentEngine* engine, bool enabled);
 PREZENT_API bool prezent_get_audio_ndi_embed(const PrezentEngine* engine);
 

@@ -237,8 +237,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>Copyright © Pinefall Studios LLC. Licensed under Apache-2.0.</string>
-  <key>NSCameraUsageDescription</key><string>Prezent uses live camera input for Stage and Audience Video Layer 2.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Prezent uses audio input for live speech captions and production monitoring.</string>
+  <key>NSCameraUseContinuityCameraDeviceType</key><true/>
+  <key>NSCameraUsageDescription</key><string>Prezent uses live camera input for Stage and Audience Video Layer 2, and a camera at an audience seat to measure audio/video sync.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Prezent uses audio input for live speech captions, production monitoring, and measuring audio/video sync from an audience seat.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Prezent uses Apple on-device Speech Recognition for free, offline real-time live captions.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Prezent hosts the local Stage Display, Wi-Fi Web Remote, NDI broadcast output, LAN multi-machine sync, and OSC/Art-Net lighting bridges on your local network.</string>
   <!-- Private pasteboard type for drags inside Prezent (PrezentDragCoordinator.internalDragType). -->
