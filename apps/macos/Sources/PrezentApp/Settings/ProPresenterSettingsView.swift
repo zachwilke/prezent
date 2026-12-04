@@ -32,6 +32,25 @@ public struct ProPresenterSettingsView: View {
     }
 
     public var body: some View {
+        // The lock is enforced here, not only by the menus: this window can be reached however macOS reopens it.
+        if store.isBoothLocked {
+            VStack(spacing: 10) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 28))
+                    .foregroundColor(BrandTokens.Surface.textMuted.swiftUIColor)
+                Text("Settings are locked in Volunteer Booth Mode.")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
+            .onAppear { closeSettingsWindow() }
+        } else {
+            settingsContent
+        }
+    }
+
+    private var settingsContent: some View {
         VStack(spacing: 0) {
             // Luminous Prism Settings Header
             HStack(spacing: 10) {

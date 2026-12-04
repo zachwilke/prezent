@@ -19,6 +19,13 @@ struct PrezentMacApp: App {
         }
         .windowStyle(.titleBar)
         .commands {
+            // App-menu items for the Settings window live here: that scene's own commands are removed.
+            CommandGroup(replacing: .appSettings) {
+                SettingsMenuItem(store: store)
+            }
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesMenuItem(updater: updater)
+            }
             CommandGroup(after: .appSettings) {
                 Button("Key Mappings…") {
                     store.showKeyMappings = true
@@ -355,14 +362,7 @@ struct PrezentMacApp: App {
             ProPresenterSettingsView(store: store, updater: updater)
         }
         .defaultSize(width: 1100, height: 760)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                SettingsMenuItem(store: store)
-            }
-            CommandGroup(after: .appInfo) {
-                CheckForUpdatesMenuItem(updater: updater)
-            }
-        }
+        .commandsRemoved()   // not listed in the Window menu: Settings opens only through the lock-aware items
     }
 }
 
