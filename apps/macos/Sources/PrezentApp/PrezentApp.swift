@@ -8,6 +8,7 @@ struct PrezentMacApp: App {
     @NSApplicationDelegateAdaptor(PrezentAppDelegate.self) private var appDelegate
     @StateObject private var store = EngineStore()
     @StateObject private var updater = AppUpdater()
+    @StateObject private var telemetry = TelemetryReporter()
 
     var body: some Scene {
         WindowGroup("Prezent") {
@@ -15,6 +16,7 @@ struct PrezentMacApp: App {
                 .onAppear {
                     appDelegate.store = store
                     updater.start { [weak store] in store?.isShowInProgress ?? false }
+                    telemetry.start(store: store)
                 }
         }
         .windowStyle(.titleBar)
@@ -359,7 +361,7 @@ struct PrezentMacApp: App {
         // Settings is a real window (standard close / minimize / zoom buttons), opened by ⌘, and by every
         // in-app Settings button (EngineStore.openSettings), never a sheet with a custom close button.
         Window("Settings", id: PrezentWindowID.settings) {
-            ProPresenterSettingsView(store: store, updater: updater)
+            ProPresenterSettingsView(store: store, updater: updater, telemetry: telemetry)
         }
         .defaultSize(width: 1100, height: 760)
         .commandsRemoved()   // not listed in the Window menu: Settings opens only through the lock-aware items
@@ -401,6 +403,14 @@ struct PrezentMainWindowContent: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var showGpuPopover = false
+    @State private var showTelemetryNotice = false
+
+    /// Installs that finished onboarding before usage statistics existed see the choice once, never mid-show.
+    private func offerTelemetryNoticeIfNeeded() {
+        guard store.hasCompletedOnboarding, !store.telemetryNoticeShown, !store.showOnboarding,
+              !store.isShowInProgress, !showTelemetryNotice else { return }
+        showTelemetryNotice = true
+    }
 
     private var isCaptureActive: Bool {
         store.productionStatus.isRecording || store.productionStatus.isStreamingRtmp
@@ -669,6 +679,23 @@ struct PrezentMainWindowContent: View {
         // Settings is its own window, so it can be open when the booth is locked: close it then.
         .onChange(of: store.isBoothLocked) { _, locked in
             if locked { dismissWindow(id: PrezentWindowID.settings) }
+        }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { offerTelemetryNoticeIfNeeded() }
+        }
+        .onChange(of: store.isAudienceOutputOpen) { _, open in
+            if !open { offerTelemetryNoticeIfNeeded() }
+        }
+        .alert("Help Improve Prezent", isPresented: $showTelemetryNotice) {
+            Button("OK") {
+                store.telemetryNoticeShown = true
+            }
+            Button("Turn Off") {
+                store.shareAnonymousUsage = false
+                store.telemetryNoticeShown = true
+            }
+        } message: {
+            Text("Prezent now shares anonymous usage statistics: your computer's hardware and macOS version, and once a day which features were used. Never your songs, slides, file names or anything that identifies you or your church.\n\nYou can see exactly what is sent, or turn it off, in Settings → General.")
         }
         .onAppear {
             NSApp?.appearance = NSAppearance(named: store.appearanceMode == .light ? .aqua : .darkAqua)

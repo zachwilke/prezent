@@ -112,6 +112,43 @@ public struct OnboardingView: View {
                         )
                 )
 
+                // Anonymous usage statistics (on unless turned off here or in Settings → General)
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(BrandTokens.BrandAccents.prismCyan.swiftUIColor.opacity(store.shareAnonymousUsage ? 0.14 : 0))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "chart.bar.xaxis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(
+                                store.shareAnonymousUsage
+                                    ? BrandTokens.BrandAccents.prismCyan.swiftUIColor
+                                    : BrandTokens.Surface.textMuted.swiftUIColor
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Share Anonymous Usage Statistics")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(BrandTokens.Surface.textPrimary.swiftUIColor)
+                        Text("Helps improve Prezent: your computer's hardware and macOS version, and which features get used. Never your songs, slides, file names or anything that identifies you or your church. Change anytime in Settings → General.")
+                            .font(.system(size: 11))
+                            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer()
+
+                    Toggle("", isOn: $store.shareAnonymousUsage)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(BrandTokens.BrandAccents.prismCyan.swiftUIColor)
+                }
+                .padding(12)
+                .background(BrandTokens.Surface.surfaceElevated.swiftUIColor)
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
+
                 // Optional Non-Destructive Library Migration (Collapsible)
                 VStack(alignment: .leading, spacing: 10) {
                     Button(action: { withAnimation(.easeInOut(duration: 0.15)) { showImportSection.toggle() } }) {

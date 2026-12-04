@@ -5,8 +5,10 @@ import UniformTypeIdentifiers
 
 public struct ProPresenterSettingsView: View {
     @ObservedObject var store: EngineStore
-    /// nil where Settings is shown without the app's updater (previews, tests).
+    /// nil where Settings is shown without the app's updater / telemetry reporter (previews, tests).
     var updater: AppUpdater?
+    var telemetry: TelemetryReporter?
+    @State private var showTelemetryPayload = false
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var newGroupName: String = ""
     @State private var newGroupColor: String = "#22D3EE"
@@ -21,9 +23,10 @@ public struct ProPresenterSettingsView: View {
         self.store = store
     }
 
-    init(store: EngineStore, updater: AppUpdater) {
+    init(store: EngineStore, updater: AppUpdater, telemetry: TelemetryReporter) {
         self.store = store
         self.updater = updater
+        self.telemetry = telemetry
     }
 
     /// Before opening something that appears on the main window (a sheet), so it is not hidden behind Settings.
@@ -264,6 +267,28 @@ public struct ProPresenterSettingsView: View {
             if let updater, updater.isAvailable {
                 settingsCard("Software Updates", icon: "arrow.down.circle") {
                     UpdatesSettingsContent(updater: updater)
+                }
+            }
+
+            settingsCard("Anonymous Usage Statistics", icon: "chart.bar.xaxis") {
+                Toggle("Share anonymous usage statistics to help improve Prezent", isOn: $store.shareAnonymousUsage)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 12))
+                Text("Your computer's hardware and macOS version, Prezent's version and language, and once a day which features were used and a rough library size. Never library content, titles, file names, device or computer names, network details or anything that identifies you or your church. Turning this off also deletes the random ID used.")
+                    .font(.system(size: 11))
+                    .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let telemetry {
+                    DisclosureGroup("Show what's sent", isExpanded: $showTelemetryPayload) {
+                        ScrollView {
+                            Text(showTelemetryPayload ? telemetry.preview(store: store) : "")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 220)
+                    }
+                    .font(.system(size: 11.5))
                 }
             }
 

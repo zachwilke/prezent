@@ -912,6 +912,17 @@ public final class EngineStore: ObservableObject {
     @Published public var hasCompletedOnboarding: Bool = UserDefaults.standard.bool(forKey: "prezent.onboarding.completed") {
         didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "prezent.onboarding.completed") }
     }
+    /// Anonymous usage statistics (Support/Telemetry.swift). On unless turned off; nothing is sent until the
+    /// choice has been shown (onboarding, or the one-time notice for installs that finished onboarding before).
+    @Published public var shareAnonymousUsage: Bool = UserDefaults.standard.object(forKey: TelemetryKeys.enabled) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(shareAnonymousUsage, forKey: TelemetryKeys.enabled)
+            if !shareAnonymousUsage { TelemetryKeys.clearLocalData() }   // also forgets the install ID
+        }
+    }
+    @Published public var telemetryNoticeShown: Bool = UserDefaults.standard.bool(forKey: TelemetryKeys.noticeShown) {
+        didSet { UserDefaults.standard.set(telemetryNoticeShown, forKey: TelemetryKeys.noticeShown) }
+    }
     @Published public var showSongSelect: Bool = false
     @Published public var showLyricEditor: Bool = false
     /// Set to open the Settings window (the main window opens it and clears this); not a sheet any more.
@@ -2472,6 +2483,7 @@ public final class EngineStore: ObservableObject {
             applySleepPreventionSetting()
         }
         hasCompletedOnboarding = true
+        telemetryNoticeShown = true   // the onboarding screen showed the usage-statistics choice
         showOnboarding = false
     }
 

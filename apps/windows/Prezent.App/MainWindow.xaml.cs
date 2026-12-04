@@ -88,6 +88,7 @@ public sealed partial class MainWindow : Window
 
         LoadAppearancePreferences();
         InitializeUpdates(appDataDir);
+        InitializeTelemetry(appDataDir);
         ApplyWorkspaceMode(_vm.WorkspaceMode);
         ApplyAppearanceVisuals();
         UpdateGpuBadge();
@@ -133,6 +134,7 @@ public sealed partial class MainWindow : Window
             _watchTimer.Stop();
             _frameTimer.Stop();
             StopUpdates();
+            StopTelemetry();
             _vm.PropertyChanged -= OnViewModelPropertyChanged;
             _vm.Dispose();
         };
@@ -549,9 +551,12 @@ public sealed partial class MainWindow : Window
             IsOn = _vm.PreventSleepWhileOpen
         };
 
+        var telemetryToggle = BuildTelemetryOnboardingToggle();
+
         var onboardingPanel = new StackPanel { Spacing = 14 };
         onboardingPanel.Children.Add(modeBox);
         onboardingPanel.Children.Add(keepAwakeToggle);
+        onboardingPanel.Children.Add(telemetryToggle);
 
         var dlg = new ContentDialog
         {
@@ -564,6 +569,7 @@ public sealed partial class MainWindow : Window
         ApplyWorkspaceMode(modeBox.SelectedIndex == 1 ? PrezentWorkspaceMode.Classic : PrezentWorkspaceMode.Studio);
         _vm.SetPreventSleepWhileOpen(keepAwakeToggle.IsOn);
         SaveAppearancePreferences();
+        ApplyTelemetryOnboardingChoice(telemetryToggle.IsOn);
         try { File.WriteAllText(_onboardingMarkerPath, DateTime.UtcNow.ToString("O")); } catch { }
     }
 
@@ -1690,6 +1696,7 @@ public sealed partial class MainWindow : Window
         var generalPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
         generalPanel.Children.Add(keepAwakeSettingsToggle);
         generalPanel.Children.Add(BuildUpdateSettingsPanel());
+        generalPanel.Children.Add(BuildTelemetrySettingsPanel());
         generalPanel.Children.Add(appearanceCombo);
         generalPanel.Children.Add(dimSlider);
         generalPanel.Children.Add(warmToggle);

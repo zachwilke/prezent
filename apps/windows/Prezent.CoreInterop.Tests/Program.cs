@@ -1555,4 +1555,47 @@ finally
     Console.WriteLine("[C# Updates] Windows update feed, version comparison & preferences tests passed");
 }
 
+// Anonymous usage statistics: exactly the documented fields (docs/TELEMETRY.md), nothing else.
+{
+    var common = new HashSet<string> { "distinct_id", "$process_person_profile", "$geoip_disable", "$lib", "$lib_version", "platform", "app_version" };
+    var device = new TelemetryDevice("10.0.22631.0", "x64", "Intel(R) Core(TM) i7", 8, 16, "NVIDIA GeForce RTX 3060", ["1920x1080", "3840x2160"], "1.7.0", "en");
+    var started = TelemetryPayload.AppStarted("id", device, "studio", DateTimeOffset.Now);
+    var sp = started["properties"]!.AsObject();
+    var expectedStarted = new HashSet<string>(common) { "$os", "$os_version", "cpu_arch", "cpu_model", "cpu_cores", "ram_gb", "gpu_model", "display_count", "displays", "app_language", "workspace_mode" };
+    AssertTrue(sp.Select(kv => kv.Key).ToHashSet().SetEquals(expectedStarted), $"app_started fields changed: {string.Join(",", sp.Select(kv => kv.Key))}");
+    AssertTrue(sp["$process_person_profile"]!.GetValue<bool>() == false && sp["$geoip_disable"]!.GetValue<bool>(), "Events must be anonymous and skip GeoIP");
+
+    var daily = TelemetryPayload.DailyUsage("id", "1.7.0", "2026-12-04", [TelemetryFeatures.Ndi], 2, "50-199", DateTimeOffset.Now);
+    var dp = daily["properties"]!.AsObject();
+    var expectedDaily = new HashSet<string>(common) { "day", "max_open_screens", "library_size" };
+    foreach (var f in TelemetryFeatures.All) expectedDaily.Add($"used_{f}");
+    AssertTrue(dp.Select(kv => kv.Key).ToHashSet().SetEquals(expectedDaily), "daily_usage fields changed");
+    AssertTrue(dp["used_ndi_output"]!.GetValue<bool>() && !dp["used_recording"]!.GetValue<bool>(), "Features are reported as yes/no");
+    AssertTrue(TelemetryPayload.LibrarySizeBucket(0, false) == "0" && TelemetryPayload.LibrarySizeBucket(49, false) == "1-49"
+               && TelemetryPayload.LibrarySizeBucket(999, false) == "500-999" && TelemetryPayload.LibrarySizeBucket(5, true) == "1000+",
+               "Library size is only a bucket");
+    AssertTrue(TelemetryPayload.BatchBody(started)["api_key"]!.GetValue<string>().StartsWith("phc_"), "Batch body carries the public project key");
+
+    var state = new TelemetryState();
+    AssertTrue(state.Enabled && !state.NoticeShown && !state.IsActive, "On by default, but nothing is sent before the choice was shown");
+    state = (state with { NoticeShown = true }).EnsureInstallId().ForDay("2026-12-04") with { UsageFeatures = ["ndi_output"], UsageMaxScreens = 2 };
+    AssertTrue(state.IsActive && state.InstallId is not null, "Active once shown");
+    var off = state.WithEnabled(false);
+    AssertTrue(!off.IsActive && off.InstallId is null && off.UsageFeatures is null && off.NoticeShown, "Turning sharing off forgets the ID and the tally");
+    var nextDay = state.ForDay("2026-12-05");
+    AssertTrue(nextDay.InstallId == state.InstallId && nextDay.UsageFeatures!.Length == 0 && nextDay.UsageMaxScreens == 0, "A new day keeps the ID and resets the tally");
+
+    var telemetryPath = Path.Combine(Path.GetTempPath(), $"prezent-telemetry-{Guid.NewGuid():N}.json");
+    try
+    {
+        state.Save(telemetryPath);
+        AssertTrue(TelemetryState.Load(telemetryPath).InstallId == state.InstallId, "Telemetry state must round-trip");
+    }
+    finally
+    {
+        File.Delete(telemetryPath);
+    }
+    Console.WriteLine("[C# Telemetry] Anonymous usage statistics payload & consent tests passed");
+}
+
 Console.WriteLine("All Prezent v1.6 (ABI v16 + Phase D + Phase C + Phase B + Phase A) C# tests passed!");
