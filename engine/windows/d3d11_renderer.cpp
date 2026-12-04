@@ -1,4 +1,5 @@
 #include "prezent_render_c.h"
+#include "av_audio_sync.hpp"
 #include "hap_decoder.hpp"
 #include "overlay_cache.hpp"
 
@@ -14,6 +15,12 @@
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <ksmedia.h>
+#ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+#define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
+#endif
+#ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+#define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+#endif
 #include <codecapi.h>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
@@ -964,6 +971,24 @@ bool select_output_type(IMFSourceReader* reader, const GUID& subtype) {
     return SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, type.Get()));
 }
 
+// Shared bridge between MediaFoundationVideoPlayer (video + audio decoders) and WinWasapiAudioEngine
+// (hardware WASAPI output). Carries bounded float32 stereo PCM plus the hardware-audio master clock
+// so Windows video playback has click-free audio locked to the DAC with zero long-term quartz drift.
+struct VideoAudioBridge {
+    prezent::av::StereoAudioPcmFifo fifo{48000};
+    prezent::av::AudioMasterClock master_clock;
+    std::atomic<uint64_t> epoch{1};
+    std::atomic<bool> has_audio_stream{false};
+    std::atomic<bool> audio_probed{false};
+    std::atomic<bool> active{false};
+    std::atomic<bool> playing{false};
+    std::atomic<bool> audio_primed{false};
+    std::atomic<bool> video_primed{false};
+    std::atomic<float> target_gain{0.0f};
+    std::atomic<uint32_t> target_sample_rate{48000};
+    std::atomic<uint64_t> flush_epoch{0};
+};
+
 // What a reader thread is asked to open. It owns its copy, including the reference on the device manager.
 struct FrameSourceRequest {
     bool camera = false;                         // false: the video file at `path`
@@ -972,6 +997,7 @@ struct FrameSourceRequest {
     bool prefer_10bit = false;
     bool hw_decode = true;
     bool loop_enabled = true;
+    std::shared_ptr<VideoAudioBridge> audio_bridge;
 };
 
 // Creating a source reader blocks for as long as the disk, network share or codec takes (seconds on a
@@ -1066,18 +1092,202 @@ struct FrameReaderState : WorkerSignal {
     std::atomic<int64_t> duration_100ns{0};
     std::atomic<int64_t> trim_in_100ns{0};
     std::atomic<int64_t> trim_out_100ns{0};
-    int64_t pending_seek_100ns = -1;     // guarded by `mu`
+    int64_t pending_seek_100ns = -1;       // guarded by `mu` (video stream)
+    int64_t pending_audio_seek_100ns = -1; // guarded by `mu` (audio stream)
+    std::shared_ptr<VideoAudioBridge> audio_bridge;
 };
+
+bool configure_mf_audio_pcm_type(IMFSourceReader* reader, uint32_t sample_rate) {
+    ComPtr<IMFMediaType> pcm_type;
+    if (FAILED(MFCreateMediaType(&pcm_type)) || !pcm_type) return false;
+    if (FAILED(pcm_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio)) ||
+        FAILED(pcm_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float)) ||
+        FAILED(pcm_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2)) ||
+        FAILED(pcm_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)) ||
+        FAILED(pcm_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32))) {
+        return false;
+    }
+    return SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, pcm_type.Get()));
+}
+
+// Dedicated audio decoder thread for video files. Feeds float32 stereo PCM at the active WASAPI sample
+// rate into VideoAudioBridge so slow 4K/8K video decode spikes or VFR frames can never starve audio.
+void video_audio_reader_main(
+    std::shared_ptr<WorkerSignal> audio_sig,
+    std::shared_ptr<FrameReaderState> st,
+    std::wstring path) {
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::shared_ptr<VideoAudioBridge> bridge = st ? st->audio_bridge : nullptr;
+    {
+        ComPtr<IMFSourceReader> reader;
+        try {
+            if (bridge && !path.empty()) {
+                const DWORD audio_stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
+                uint32_t cur_sr = std::max<uint32_t>(8000u, bridge->target_sample_rate.load(std::memory_order_acquire));
+                const bool opened =
+                    SUCCEEDED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader)) && reader &&
+                    SUCCEEDED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) &&
+                    SUCCEEDED(reader->SetStreamSelection(audio_stream, TRUE)) &&
+                    configure_mf_audio_pcm_type(reader.Get(), cur_sr);
+                bridge->has_audio_stream.store(opened, std::memory_order_release);
+                bridge->audio_probed.store(true, std::memory_order_release);
+                if (!opened) {
+                    bridge->audio_primed.store(true, std::memory_order_release);
+                } else {
+                    using clock = std::chrono::steady_clock;
+                    bool audio_eof_waiting = false;
+                    uint64_t local_epoch = bridge->epoch.load(std::memory_order_acquire);
+                    clock::time_point prime_wait_start = clock::now();
+
+                    for (;;) {
+                        int64_t seek_req = -1;
+                        bool should_stop = false;
+                        {
+                            std::lock_guard<std::mutex> slk(audio_sig->mu);
+                            should_stop = audio_sig->stop;
+                        }
+                        if (should_stop) break;
+
+                        {
+                            std::lock_guard<std::mutex> lk(st->mu);
+                            if (st->stop) break;
+                            if (st->pending_audio_seek_100ns >= 0) {
+                                seek_req = st->pending_audio_seek_100ns;
+                                st->pending_audio_seek_100ns = -1;
+                            }
+                        }
+
+                        if (seek_req >= 0) {
+                            PROPVARIANT pos{};
+                            pos.vt = VT_I8;
+                            pos.hVal.QuadPart = seek_req;
+                            if (SUCCEEDED(reader->SetCurrentPosition(GUID_NULL, pos))) {
+                                audio_eof_waiting = false;
+                                local_epoch = bridge->epoch.load(std::memory_order_acquire);
+                                prime_wait_start = clock::now();
+                            }
+                        }
+
+                        const uint64_t cur_ep = bridge->epoch.load(std::memory_order_acquire);
+                        if (cur_ep != local_epoch) {
+                            local_epoch = cur_ep;
+                            prime_wait_start = clock::now();
+                        }
+
+                        const bool paused_or_done =
+                            st->paused.load(std::memory_order_acquire) ||
+                            st->eof_stopped.load(std::memory_order_acquire);
+                        if (paused_or_done) {
+                            bridge->playing.store(false, std::memory_order_release);
+                            std::unique_lock<std::mutex> lk(audio_sig->mu);
+                            audio_sig->cv.wait_for(lk, std::chrono::milliseconds(10), [&] { return audio_sig->stop; });
+                            continue;
+                        }
+
+                        const uint32_t want_sr = std::max<uint32_t>(8000u, bridge->target_sample_rate.load(std::memory_order_acquire));
+                        if (want_sr != cur_sr) {
+                            if (configure_mf_audio_pcm_type(reader.Get(), want_sr)) {
+                                cur_sr = want_sr;
+                                bridge->fifo.reset(local_epoch);
+                            }
+                        }
+
+                        if (!bridge->playing.load(std::memory_order_acquire) &&
+                            bridge->audio_primed.load(std::memory_order_acquire)) {
+                            const bool vid_ready = bridge->video_primed.load(std::memory_order_acquire);
+                            const bool timed_out = (clock::now() - prime_wait_start) >= std::chrono::milliseconds(250);
+                            if (vid_ready || timed_out) {
+                                bridge->playing.store(true, std::memory_order_release);
+                            }
+                        }
+
+                        const size_t target_fill = static_cast<size_t>(cur_sr) / 4u; // 250 ms bounded lookahead
+                        if (audio_eof_waiting || bridge->fifo.buffered_frames() >= target_fill) {
+                            bridge->audio_primed.store(true, std::memory_order_release);
+                            std::unique_lock<std::mutex> lk(audio_sig->mu);
+                            audio_sig->cv.wait_for(lk, std::chrono::milliseconds(6), [&] { return audio_sig->stop; });
+                            continue;
+                        }
+
+                        DWORD flags = 0;
+                        LONGLONG ts = 0;
+                        ComPtr<IMFSample> sample;
+                        const HRESULT hr = reader->ReadSample(audio_stream, 0, nullptr, &flags, &ts, &sample);
+                        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR) != 0) {
+                            audio_eof_waiting = true;
+                            bridge->audio_primed.store(true, std::memory_order_release);
+                            continue;
+                        }
+                        const int64_t trim_in = st->trim_in_100ns.load(std::memory_order_acquire);
+                        const int64_t trim_out = st->trim_out_100ns.load(std::memory_order_acquire);
+                        const bool hit_trim_out = sample && trim_out > trim_in + 1000000LL && ts >= trim_out;
+                        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 || hit_trim_out) {
+                            audio_eof_waiting = true;
+                            bridge->audio_primed.store(true, std::memory_order_release);
+                            continue;
+                        }
+                        if (!sample) continue;
+
+                        ComPtr<IMFMediaBuffer> buf;
+                        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                            BYTE* ptr = nullptr;
+                            DWORD cur_len = 0;
+                            if (SUCCEEDED(buf->Lock(&ptr, nullptr, &cur_len)) && ptr && cur_len >= sizeof(float) * 2u) {
+                                const size_t total_frames = static_cast<size_t>(cur_len) / (sizeof(float) * 2u);
+                                const auto* fp = reinterpret_cast<const float*>(ptr);
+                                size_t offset = 0;
+                                while (offset < total_frames) {
+                                    if (bridge->epoch.load(std::memory_order_acquire) != local_epoch) break;
+                                    const int64_t chunk_pts = ts + prezent::av::StereoAudioPcmFifo::frames_to_100ns(offset, cur_sr);
+                                    const size_t pushed = bridge->fifo.push(
+                                        fp + offset * 2u, total_frames - offset, chunk_pts, cur_sr, local_epoch);
+                                    if (pushed == 0) {
+                                        std::unique_lock<std::mutex> lk(audio_sig->mu);
+                                        if (audio_sig->stop) break;
+                                        audio_sig->cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return audio_sig->stop; });
+                                        continue;
+                                    }
+                                    offset += pushed;
+                                }
+                                buf->Unlock();
+                            }
+                        }
+
+                        const size_t prime_threshold = std::max<size_t>(512u, static_cast<size_t>(cur_sr) / 25u); // 40 ms
+                        if (bridge->fifo.buffered_frames() >= prime_threshold) {
+                            bridge->audio_primed.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+            log_caught("video audio reader thread");
+            if (bridge) {
+                bridge->has_audio_stream.store(false, std::memory_order_release);
+                bridge->audio_probed.store(true, std::memory_order_release);
+                bridge->audio_primed.store(true, std::memory_order_release);
+            }
+        }
+        if (bridge) {
+            bridge->playing.store(false, std::memory_order_release);
+        }
+        reader.Reset();
+    }
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+    if (audio_sig) mark_worker_done(*audio_sig);
+}
 
 // IMFSourceReader::ReadSample is synchronous: it blocks for as long as the file, network share or
 // camera takes. It therefore runs here, on a worker, and the UI thread only ever picks up the
 // newest finished frame.
-//   paced_loop = true : a video file, paced to exact 1.0x speed, with pause / seek / trim / loop support
+//   paced_loop = true : a video file, locked to the WASAPI hardware audio master clock (falling back
+//                       to steady_clock for silent videos / headless devices), with pause/seek/trim/loop
 //   paced_loop = false: a live source, each frame published as soon as it arrives
 void frame_reader_loop(FrameReaderState& st, IMFSourceReader* reader, bool paced_loop, FrameFormat format) {
     using clock = std::chrono::steady_clock;
     using hns = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;   // Media Foundation's 100 ns units
     const DWORD stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    std::shared_ptr<VideoAudioBridge> bridge = paced_loop ? st.audio_bridge : nullptr;
 
     bool clock_started = false;
     clock::time_point start{};
@@ -1138,6 +1348,17 @@ void frame_reader_loop(FrameReaderState& st, IMFSourceReader* reader, bool paced
             if (!paced_loop) return;                              // a live source ended
             if (!frame_since_seek && !hit_trim_out && ++failures >= 5) return;
             if (st.looping.load(std::memory_order_acquire)) {
+                if (bridge) {
+                    const uint64_t next_ep = bridge->epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    bridge->playing.store(false, std::memory_order_release);
+                    bridge->audio_primed.store(false, std::memory_order_release);
+                    bridge->video_primed.store(false, std::memory_order_release);
+                    bridge->fifo.reset(next_ep);
+                    bridge->master_clock.invalidate(next_ep);
+                    bridge->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+                    std::lock_guard<std::mutex> lk(st.mu);
+                    st.pending_audio_seek_100ns = trim_in;
+                }
                 PROPVARIANT pos{};
                 pos.vt = VT_I8;
                 pos.hVal.QuadPart = trim_in;
@@ -1145,45 +1366,107 @@ void frame_reader_loop(FrameReaderState& st, IMFSourceReader* reader, bool paced
                 st.position_100ns.store(trim_in, std::memory_order_release);
                 frame_since_seek = false;
                 clock_started = false;
+                st.cv.notify_all();
             } else {
                 st.eof_stopped.store(true, std::memory_order_release);
                 st.eof_notify_pending.store(true, std::memory_order_release);
+                if (bridge) {
+                    const uint64_t cur_ep = bridge->epoch.load(std::memory_order_acquire);
+                    bridge->playing.store(false, std::memory_order_release);
+                    bridge->master_clock.invalidate(cur_ep);
+                }
                 clock_started = false;
             }
             continue;
         }
         if (!sample) continue;   // stream tick or format notification without a frame
         failures = 0;
+        const bool is_first_after_seek = !frame_since_seek;
         frame_since_seek = true;
         if (paced_loop && ts >= 0) {
             st.position_100ns.store(ts, std::memory_order_release);
         }
 
-        if (paced_loop) {
-            const auto now = clock::now();
-            if (!clock_started) {
-                clock_started = true;
-                // After the loop seek, the first frame waits until the last one has had its full time.
-                start = std::max(now, resume_at);
-                first_pts = ts;
-                late_run = 0;
+        // First decoded frame of a clip or seek: publish immediately so the display is never blank,
+        // signal `video_primed` for the A/V preroll barrier, then wait briefly for audio prime.
+        if (paced_loop && is_first_after_seek && bridge) {
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                if (st.stop) return;
+                st.latest.Swap(sample);
+                st.latest_format = format;
             }
-            const auto due = std::chrono::time_point_cast<clock::duration>(start + hns(ts - first_pts));
-            resume_at = due + std::chrono::duration_cast<clock::duration>(hns(format.frame_duration_100ns));
-            if (now > due + hns(format.frame_duration_100ns * 2)) {
-                if (late_run < 3) {
-                    // More than two frames behind after a hitch: skip ahead to catch up.
-                    ++late_run;
-                    st.dropped.fetch_add(1, std::memory_order_relaxed);
-                    continue;
+            bridge->video_primed.store(true, std::memory_order_release);
+            const auto barrier_deadline = clock::now() + std::chrono::milliseconds(250);
+            while (clock::now() < barrier_deadline) {
+                if (bridge->audio_probed.load(std::memory_order_acquire) &&
+                    (!bridge->has_audio_stream.load(std::memory_order_acquire) ||
+                     bridge->audio_primed.load(std::memory_order_acquire))) {
+                    break;
                 }
-                // Decoding cannot keep up at all: restart the clock here rather than drop for ever.
-                start = now;
-                first_pts = ts;
-                late_run = 0;
+                if (!worker_sleep_until(st, clock::now() + std::chrono::milliseconds(5))) return;
+            }
+            clock_started = false;
+            resume_at = clock::now();
+            continue;
+        }
+
+        if (paced_loop) {
+            const uint64_t cur_epoch = bridge ? bridge->epoch.load(std::memory_order_acquire) : 0;
+            int64_t audio_pts_100ns = 0;
+            const bool audio_locked = bridge &&
+                                      bridge->has_audio_stream.load(std::memory_order_acquire) &&
+                                      bridge->master_clock.query(clock::now(), cur_epoch, audio_pts_100ns);
+            if (audio_locked) {
+                // Hardware audio master-clock pacing: video stays locked to the WASAPI DAC clock with zero drift.
+                bool drop_frame = false;
+                for (;;) {
+                    if (!bridge->master_clock.query(clock::now(), cur_epoch, audio_pts_100ns)) break;
+                    const int64_t diff_100ns = ts - audio_pts_100ns;
+                    if (diff_100ns > 0) {
+                        late_run = 0;
+                        const int64_t step_100ns = std::min<int64_t>(diff_100ns, 80000LL); // re-check every <= 8 ms
+                        if (!worker_sleep_until(st, clock::now() + std::chrono::duration_cast<clock::duration>(hns(step_100ns)))) return;
+                        if (st.paused.load(std::memory_order_acquire) || bridge->epoch.load(std::memory_order_acquire) != cur_epoch) break;
+                        continue;
+                    }
+                    if (diff_100ns < -(format.frame_duration_100ns * 2) && (late_run < 4 || diff_100ns < -5000000LL)) {
+                        ++late_run;
+                        st.dropped.fetch_add(1, std::memory_order_relaxed);
+                        drop_frame = true;
+                    } else {
+                        late_run = 0;
+                    }
+                    break;
+                }
+                clock_started = false; // keep steady_clock fallback seamlessly anchored if audio stops early
+                if (drop_frame) continue;
             } else {
-                late_run = 0;
-                if (!worker_sleep_until(st, due)) return;
+                const auto now = clock::now();
+                if (!clock_started) {
+                    clock_started = true;
+                    // After the loop seek, the first frame waits until the last one has had its full time.
+                    start = std::max(now, resume_at);
+                    first_pts = ts;
+                    late_run = 0;
+                }
+                const auto due = std::chrono::time_point_cast<clock::duration>(start + hns(ts - first_pts));
+                resume_at = due + std::chrono::duration_cast<clock::duration>(hns(format.frame_duration_100ns));
+                if (now > due + hns(format.frame_duration_100ns * 2)) {
+                    if (late_run < 3) {
+                        // More than two frames behind after a hitch: skip ahead to catch up.
+                        ++late_run;
+                        st.dropped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    // Decoding cannot keep up at all: restart the clock here rather than drop for ever.
+                    start = now;
+                    first_pts = ts;
+                    late_run = 0;
+                } else {
+                    late_run = 0;
+                    if (!worker_sleep_until(st, due)) return;
+                }
             }
         }
 
@@ -1241,18 +1524,33 @@ struct FrameReader {
 
     std::shared_ptr<FrameReaderState> state;
     std::thread thread;
+    std::shared_ptr<WorkerSignal> audio_signal;
+    std::thread audio_thread;
 
     // Must be stopped (or never started) when called. Returns at once: the source is opened on the new
-    // thread, and status() / take_latest() report how it went.
+    // thread(s), and status() / take_latest() report how it went.
     void start(FrameSourceRequest req) {
         auto st = std::make_shared<FrameReaderState>();
+        st->audio_bridge = req.audio_bridge;
+        const bool start_audio = (!req.camera && req.audio_bridge != nullptr && !req.path.empty());
+        std::wstring audio_path = start_audio ? req.path : std::wstring();
         thread = std::thread(frame_reader_main, st, std::move(req));
+        if (start_audio) {
+            auto asig = std::make_shared<WorkerSignal>();
+            audio_thread = std::thread(video_audio_reader_main, asig, st, std::move(audio_path));
+            audio_signal = std::move(asig);
+        }
         state = std::move(st);
     }
 
     // Returns false when the thread had to be abandoned (see stop_worker).
     bool stop() {
-        if (!state) return true;
+        bool clean = true;
+        if (audio_signal) {
+            clean = stop_worker(audio_thread, *audio_signal, std::chrono::milliseconds(250)) && clean;
+            audio_signal.reset();
+        }
+        if (!state) return clean;
         ComPtr<IMFMediaSource> source;
         bool opened = false;
         {
@@ -1264,7 +1562,7 @@ struct FrameReader {
         if (source) source->Shutdown();   // makes a camera read the worker is blocked in return at once
         // A source that is still being opened cannot be interrupted, and may take seconds: the UI
         // thread does not wait for that.
-        const bool clean = stop_worker(thread, *state, std::chrono::milliseconds(opened ? 500 : 50));
+        clean = stop_worker(thread, *state, std::chrono::milliseconds(opened ? 500 : 50)) && clean;
         state.reset();
         return clean;
     }
@@ -1594,8 +1892,8 @@ struct D3D11VideoSurface {
     }
 };
 
-// A video file with full Foreground/Background transport controls. start() returns at once;
-// the file is opened and decoded on a reader thread.
+// A video file with full Foreground/Background transport controls & WASAPI-locked A/V sync.
+// start() returns at once; video & audio streams open and decode on dedicated reader threads.
 struct MediaFoundationVideoPlayer {
     FrameReader frames;
     D3D11VideoSurface surface;
@@ -1603,18 +1901,41 @@ struct MediaFoundationVideoPlayer {
     uint64_t dropped_before = 0;            // frames dropped by clips that have since been stopped
     std::string active_path;                // set from start() to stop(), while the file is still opening too
     std::chrono::steady_clock::time_point started_at{};
+    std::shared_ptr<VideoAudioBridge> audio_bridge = std::make_shared<VideoAudioBridge>();
     // Tier 1.4 Transport State
     bool is_foreground = false;
     bool is_looping = true;
     bool user_paused = false;
     bool user_muted = true;
+    bool system_muted = false;
     float volume = 1.0f;
     double trim_in_sec = 0.0;
     double trim_out_sec = 0.0;
     uint8_t end_action = PREZENT_MEDIA_END_HOLD;
 
+    void apply_audio_state(bool sys_mute) {
+        system_muted = sys_mute;
+        if (audio_bridge) {
+            const float g = (system_muted || user_muted) ? 0.0f : volume;
+            audio_bridge->target_gain.store(g, std::memory_order_release);
+        }
+    }
+
     // Returns false when the decode thread had to be abandoned (see stop_worker).
     bool stop() {
+        if (audio_bridge) {
+            const uint64_t next_ep = audio_bridge->epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+            audio_bridge->playing.store(false, std::memory_order_release);
+            audio_bridge->active.store(false, std::memory_order_release);
+            audio_bridge->has_audio_stream.store(false, std::memory_order_release);
+            audio_bridge->audio_probed.store(false, std::memory_order_release);
+            audio_bridge->audio_primed.store(false, std::memory_order_release);
+            audio_bridge->video_primed.store(false, std::memory_order_release);
+            audio_bridge->target_gain.store(0.0f, std::memory_order_release);
+            audio_bridge->fifo.reset(next_ep);
+            audio_bridge->master_clock.invalidate(next_ep);
+            audio_bridge->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
         dropped_before += frames.dropped();
         const bool clean = frames.stop();
         surface.reset();
@@ -1633,7 +1954,7 @@ struct MediaFoundationVideoPlayer {
     uint64_t dropped_video_frames() const { return dropped_before + frames.dropped(); }
 
     bool start(const std::string& path, IMFDXGIDeviceManager* dxgi_manager, bool prefer_10bit, bool hw_decode,
-               bool foreground = false, uint8_t end_act = PREZENT_MEDIA_END_HOLD) {
+               bool foreground = false, uint8_t end_act = PREZENT_MEDIA_END_HOLD, bool initial_system_muted = false) {
         dropped_before += frames.dropped();
         const bool clean = frames.stop();
         format = FrameFormat{};
@@ -1641,15 +1962,32 @@ struct MediaFoundationVideoPlayer {
         is_looping = !foreground;
         user_paused = false;
         user_muted = !foreground;
+        system_muted = initial_system_muted;
         trim_in_sec = 0.0;
         trim_out_sec = 0.0;
         end_action = end_act;
+
+        if (audio_bridge) {
+            const uint64_t next_ep = audio_bridge->epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+            audio_bridge->playing.store(false, std::memory_order_release);
+            audio_bridge->has_audio_stream.store(false, std::memory_order_release);
+            audio_bridge->audio_probed.store(false, std::memory_order_release);
+            audio_bridge->audio_primed.store(false, std::memory_order_release);
+            audio_bridge->video_primed.store(false, std::memory_order_release);
+            audio_bridge->fifo.reset(next_ep);
+            audio_bridge->master_clock.invalidate(next_ep);
+            audio_bridge->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+            audio_bridge->active.store(true, std::memory_order_release);
+            apply_audio_state(system_muted);
+        }
+
         FrameSourceRequest req;
         req.path = utf8_to_wide(path.c_str());
         req.dxgi_manager = dxgi_manager;
         req.prefer_10bit = prefer_10bit;
         req.hw_decode = hw_decode;
         req.loop_enabled = is_looping;
+        req.audio_bridge = audio_bridge;
         frames.start(std::move(req));
         active_path = path;
         started_at = std::chrono::steady_clock::now();
@@ -1662,35 +2000,64 @@ struct MediaFoundationVideoPlayer {
             if (st->eof_stopped.load(std::memory_order_acquire)) {
                 seek(trim_in_sec);
             }
+            if (audio_bridge) {
+                audio_bridge->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+            }
             st->paused.store(false, std::memory_order_release);
             st->cv.notify_all();
         }
+        if (frames.audio_signal) frames.audio_signal->cv.notify_all();
     }
 
     void pause() {
         user_paused = true;
+        if (audio_bridge) {
+            const uint64_t ep = audio_bridge->epoch.load(std::memory_order_acquire);
+            audio_bridge->playing.store(false, std::memory_order_release);
+            audio_bridge->master_clock.invalidate(ep);
+        }
         if (auto st = frames.state) {
             st->paused.store(true, std::memory_order_release);
             st->cv.notify_all();
         }
+        if (frames.audio_signal) frames.audio_signal->cv.notify_all();
     }
 
     void seek(double seconds) {
         double target = std::max(0.0, seconds);
         const double dur = duration_sec();
         if (dur > 0.0) target = std::min(target, dur);
+        const int64_t target_100ns = static_cast<int64_t>(target * 10000000.0);
+        if (audio_bridge) {
+            const uint64_t next_ep = audio_bridge->epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+            audio_bridge->playing.store(false, std::memory_order_release);
+            audio_bridge->audio_primed.store(false, std::memory_order_release);
+            audio_bridge->video_primed.store(false, std::memory_order_release);
+            audio_bridge->fifo.reset(next_ep);
+            audio_bridge->master_clock.invalidate(next_ep);
+            audio_bridge->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
         if (auto st = frames.state) {
             {
                 std::lock_guard<std::mutex> lk(st->mu);
-                st->pending_seek_100ns = static_cast<int64_t>(target * 10000000.0);
+                st->pending_seek_100ns = target_100ns;
+                st->pending_audio_seek_100ns = target_100ns;
             }
             st->eof_stopped.store(false, std::memory_order_release);
             st->cv.notify_all();
         }
+        if (frames.audio_signal) frames.audio_signal->cv.notify_all();
     }
 
-    void set_volume(float v) { volume = std::clamp(v, 0.0f, 1.0f); }
-    void set_user_muted(bool m) { user_muted = m; }
+    void set_volume(float v) {
+        volume = std::clamp(v, 0.0f, 1.0f);
+        apply_audio_state(system_muted);
+    }
+
+    void set_user_muted(bool m) {
+        user_muted = m;
+        apply_audio_state(system_muted);
+    }
 
     void set_loop(bool l) {
         is_looping = l;
@@ -2147,6 +2514,7 @@ struct PrezentRenderer {
         BusParams track_bus{};
         bool pad_active = false;
         BusParams pad_bus{};
+        std::shared_ptr<VideoAudioBridge> video_bridge;
         int32_t delay_ms = 0;
         bool ndi_embed = false;
         uint64_t track_generation = 0;
@@ -2168,7 +2536,8 @@ struct PrezentRenderer {
             return out;
         }
 
-        void sync(PrezentEngine* c, bool mf_ok, const PrezentBroadcastStatus& bstatus) {
+        void sync(PrezentEngine* c, bool mf_ok, const PrezentBroadcastStatus& bstatus,
+                  const std::shared_ptr<VideoAudioBridge>& vbridge = nullptr) {
             if (!c) return;
             PrezentWorshipPadState pad{};
             const bool have_pad = (prezent_get_worship_pad_state(c, &pad) == PREZENT_OK && pad.active != 0);
@@ -2177,6 +2546,9 @@ struct PrezentRenderer {
             const BusParams p_bus = resolve_bus(c, pad.bus_id);
             const int32_t d_ms = prezent_get_audio_output_delay_ms(c);
             const bool ndi = prezent_get_audio_ndi_embed(c);
+            const bool have_video_audio = vbridge && vbridge->active.load(std::memory_order_acquire) &&
+                                          (!vbridge->audio_probed.load(std::memory_order_acquire) ||
+                                           vbridge->has_audio_stream.load(std::memory_order_acquire));
 
             bool should_run = false;
             {
@@ -2190,9 +2562,10 @@ struct PrezentRenderer {
                 track_bus = t_bus;
                 pad_active = have_pad;
                 pad_bus = p_bus;
+                video_bridge = vbridge;
                 delay_ms = d_ms;
                 ndi_embed = ndi;
-                should_run = (!track_path.empty() || pad_active);
+                should_run = (!track_path.empty() || pad_active || have_video_audio);
             }
 
             if (should_run && !running.load(std::memory_order_acquire)) {
@@ -2230,199 +2603,349 @@ struct PrezentRenderer {
                 const float r = stereo[i * 2 + 1] * g;
                 float* dst = multi_out + static_cast<size_t>(i) * out_ch;
                 if (cnt == 1) {
-                    dst[start0] = std::clamp(dst[start0] + 0.5f * (l + r), -1.0f, 1.0f);
+                    dst[start0] = prezent::av::soft_limit_sample(dst[start0] + 0.5f * (l + r));
                 } else {
                     for (int32_t c = 0; c < cnt; ++c) {
-                        dst[start0 + c] = std::clamp(dst[start0 + c] + ((c % 2 == 0) ? l : r), -1.0f, 1.0f);
+                        dst[start0 + c] = prezent::av::soft_limit_sample(dst[start0 + c] + ((c % 2 == 0) ? l : r));
                     }
                 }
             }
         }
 
+        bool interruptible_sleep_ms(uint32_t total_ms) const {
+            uint32_t slept = 0;
+            while (slept < total_ms) {
+                if (stop_flag.load(std::memory_order_acquire)) return false;
+                const uint32_t step = std::min<uint32_t>(20u, total_ms - slept);
+                Sleep(step);
+                slept += step;
+            }
+            return !stop_flag.load(std::memory_order_acquire);
+        }
+
         void run_loop() {
             const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            ComPtr<IMMDeviceEnumerator> enumerator;
-            ComPtr<IMMDevice> audio_device;
-            ComPtr<IAudioClient> audio_client;
-            ComPtr<IAudioRenderClient> render_client;
 
-            WAVEFORMATEX* mix_fmt = nullptr;
-            bool ok = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
-                      SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &audio_device)) &&
-                      SUCCEEDED(audio_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audio_client.GetAddressOf()))) &&
-                      SUCCEEDED(audio_client->GetMixFormat(&mix_fmt)) && mix_fmt != nullptr;
-
-            UINT32 buffer_frames = 0;
-            uint32_t sample_rate = 48000;
-            uint32_t out_channels = 2;
-            if (ok) {
-                sample_rate = std::max<uint32_t>(8000, mix_fmt->nSamplesPerSec);
-                out_channels = std::max<uint32_t>(1, mix_fmt->nChannels);
-                const REFERENCE_TIME hns_buf = 400000; // 40 ms low-latency shared buffer
-                ok = SUCCEEDED(audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns_buf, 0, mix_fmt, nullptr)) &&
-                     SUCCEEDED(audio_client->GetBufferSize(&buffer_frames)) &&
-                     SUCCEEDED(audio_client->GetService(IID_PPV_ARGS(&render_client))) &&
-                     SUCCEEDED(audio_client->Start());
-            }
-            if (mix_fmt) CoTaskMemFree(mix_fmt);
-
-            if (!ok || buffer_frames == 0) {
-                running.store(false, std::memory_order_release);
-                if (com_hr == S_OK || com_hr == S_FALSE) CoUninitialize();
-                return;
+            // Elevate audio render thread to Windows MMCSS "Pro Audio" real-time priority (optional, dynamic load).
+            using AvSetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+            using AvRevertFn = BOOL(WINAPI*)(HANDLE);
+            HMODULE avrt_dll = LoadLibraryW(L"avrt.dll");
+            AvRevertFn av_revert = nullptr;
+            HANDLE mmcss_handle = nullptr;
+            if (avrt_dll) {
+                auto av_set = reinterpret_cast<AvSetFn>(GetProcAddress(avrt_dll, "AvSetMmThreadCharacteristicsW"));
+                av_revert = reinterpret_cast<AvRevertFn>(GetProcAddress(avrt_dll, "AvRevertMmThreadCharacteristics"));
+                if (av_set) {
+                    DWORD task_idx = 0;
+                    mmcss_handle = av_set(L"Pro Audio", &task_idx);
+                }
             }
 
-            ComPtr<IMFSourceReader> track_reader;
-            uint64_t opened_gen = 0;
-            std::deque<float> track_fifo;
-            std::vector<float> pad_stereo(buffer_frames * 2, 0.0f);
-            std::vector<float> track_stereo(buffer_frames * 2, 0.0f);
-            std::vector<float> ndi_mix(buffer_frames * 2, 0.0f);
-            const size_t max_delay_frames = static_cast<size_t>(sample_rate * 0.55) + 64;
-            std::vector<float> delay_ring(max_delay_frames * 2, 0.0f);
-            size_t delay_write = 0;
-
+            // Outer hot-swap recovery loop: automatically reopens the new default audio device on
+            // HDMI / USB / Bluetooth endpoint changes (AUDCLNT_E_DEVICE_INVALIDATED).
             while (!stop_flag.load(std::memory_order_acquire)) {
-                UINT32 padding = 0;
-                if (FAILED(audio_client->GetCurrentPadding(&padding))) break;
-                const UINT32 avail = (buffer_frames > padding) ? (buffer_frames - padding) : 0;
-                if (avail < 128) {
-                    Sleep(6);
+                ComPtr<IMMDeviceEnumerator> enumerator;
+                ComPtr<IMMDevice> audio_device;
+                ComPtr<IAudioClient> audio_client;
+                ComPtr<IAudioRenderClient> render_client;
+
+                WAVEFORMATEX* mix_fmt = nullptr;
+                HRESULT ep_hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+                if (SUCCEEDED(ep_hr)) {
+                    ep_hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &audio_device);
+                }
+                if (FAILED(ep_hr) || !audio_device) {
+                    // No active audio endpoint (e.g. headless server / CI VM or all outputs unplugged):
+                    // exit quietly if no device exists rather than spinning.
+                    break;
+                }
+                bool ok = SUCCEEDED(audio_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audio_client.GetAddressOf()))) &&
+                          SUCCEEDED(audio_client->GetMixFormat(&mix_fmt)) && mix_fmt != nullptr;
+
+                UINT32 buffer_frames = 0;
+                uint32_t sample_rate = 48000;
+                uint32_t out_channels = 2;
+                DWORD ch_mask = 0;
+                HANDLE buffer_event = nullptr;
+                bool event_driven = false;
+
+                if (ok) {
+                    sample_rate = std::max<uint32_t>(8000u, mix_fmt->nSamplesPerSec);
+                    out_channels = std::clamp<uint32_t>(mix_fmt->nChannels, 1u, 16u);
+                    if (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix_fmt->cbSize >= 22) {
+                        ch_mask = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt)->dwChannelMask;
+                    }
+                    // Explicitly request 32-bit IEEE float with WASAPI auto-conversion so 16/24-bit integer
+                    // endpoints never corrupt or produce static when we write float samples.
+                    WAVEFORMATEXTENSIBLE float_fmt{};
+                    float_fmt.Format.wFormatTag = (out_channels <= 2u) ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_EXTENSIBLE;
+                    float_fmt.Format.nChannels = static_cast<WORD>(out_channels);
+                    float_fmt.Format.nSamplesPerSec = sample_rate;
+                    float_fmt.Format.wBitsPerSample = 32;
+                    float_fmt.Format.nBlockAlign = static_cast<WORD>(out_channels * 4u);
+                    float_fmt.Format.nAvgBytesPerSec = sample_rate * float_fmt.Format.nBlockAlign;
+                    float_fmt.Format.cbSize = (out_channels <= 2u) ? 0 : 22;
+                    float_fmt.Samples.wValidBitsPerSample = 32;
+                    float_fmt.dwChannelMask = ch_mask;
+                    float_fmt.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+                    const REFERENCE_TIME hns_buf = 400000; // 40 ms shared low-latency buffer
+                    const DWORD conv_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    buffer_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    HRESULT init_hr = E_FAIL;
+                    if (buffer_event) {
+                        init_hr = audio_client->Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            conv_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            hns_buf, 0, &float_fmt.Format, nullptr);
+                        if (SUCCEEDED(init_hr) && SUCCEEDED(audio_client->SetEventHandle(buffer_event))) {
+                            event_driven = true;
+                        } else {
+                            CloseHandle(buffer_event);
+                            buffer_event = nullptr;
+                            audio_client.Reset();
+                            if (SUCCEEDED(audio_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audio_client.GetAddressOf())))) {
+                                init_hr = audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, conv_flags, hns_buf, 0, &float_fmt.Format, nullptr);
+                            }
+                        }
+                    } else {
+                        init_hr = audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, conv_flags, hns_buf, 0, &float_fmt.Format, nullptr);
+                    }
+                    ok = SUCCEEDED(init_hr) &&
+                         SUCCEEDED(audio_client->GetBufferSize(&buffer_frames)) &&
+                         SUCCEEDED(audio_client->GetService(IID_PPV_ARGS(&render_client))) &&
+                         SUCCEEDED(audio_client->Start());
+                }
+                if (mix_fmt) CoTaskMemFree(mix_fmt);
+
+                if (!ok || buffer_frames == 0) {
+                    if (buffer_event) CloseHandle(buffer_event);
+                    if (!interruptible_sleep_ms(200)) break;
                     continue;
                 }
 
-                PrezentEngine* c = nullptr;
-                std::string want_path;
-                uint64_t want_gen = 0;
-                BusParams t_bus{}, p_bus{};
-                bool want_pad = false;
-                bool want_ndi = false;
-                bool mf_ok = false;
-                int32_t d_ms = 0;
-                {
-                    std::lock_guard<std::mutex> lock(mu);
-                    c = core;
-                    want_path = track_path;
-                    want_gen = track_generation;
-                    t_bus = track_bus;
-                    p_bus = pad_bus;
-                    want_pad = pad_active;
-                    want_ndi = ndi_embed;
-                    mf_ok = mf_ready;
-                    d_ms = delay_ms;
-                }
+                ComPtr<IMFSourceReader> track_reader;
+                uint64_t opened_gen = 0;
+                std::deque<float> track_fifo;
+                std::vector<float> video_stereo(static_cast<size_t>(buffer_frames) * 2u, 0.0f);
+                std::vector<float> pad_stereo(static_cast<size_t>(buffer_frames) * 2u, 0.0f);
+                std::vector<float> track_stereo(static_cast<size_t>(buffer_frames) * 2u, 0.0f);
+                std::vector<float> ndi_mix(static_cast<size_t>(buffer_frames) * 2u, 0.0f);
 
-                // Open or close Media Foundation audio track reader on track change
-                if (want_gen != opened_gen) {
-                    opened_gen = want_gen;
-                    track_reader.Reset();
-                    track_fifo.clear();
-                    if (mf_ok && !want_path.empty()) {
-                        const std::wstring wpath = utf8_to_wide_local(want_path);
-                        ComPtr<IMFSourceReader> sr;
-                        if (SUCCEEDED(MFCreateSourceReaderFromURL(wpath.c_str(), nullptr, &sr)) && sr) {
-                            ComPtr<IMFMediaType> pcm_type;
-                            if (SUCCEEDED(MFCreateMediaType(&pcm_type))) {
-                                pcm_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                                pcm_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-                                pcm_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-                                pcm_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate);
-                                pcm_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-                                if (SUCCEEDED(sr->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, pcm_type.Get()))) {
+                prezent::av::AudioDelayLine video_delay_line;
+                prezent::av::AudioDelayLine track_delay_line;
+                prezent::av::AudioDelayLine pad_delay_line;
+                prezent::av::SmoothGainRamp video_gain_ramp;
+                video_delay_line.prepare(static_cast<double>(sample_rate), 2, 500);
+                track_delay_line.prepare(static_cast<double>(sample_rate), 2, 500);
+                pad_delay_line.prepare(static_cast<double>(sample_rate), 2, 500);
+                video_gain_ramp.prepare(static_cast<double>(sample_rate), 15.0);
+                video_gain_ramp.snap_to_zero();
+                uint64_t seen_video_flush = 0;
+                bool device_invalidated = false;
+
+                while (!stop_flag.load(std::memory_order_acquire)) {
+                    if (event_driven && buffer_event) {
+                        WaitForSingleObject(buffer_event, 35);
+                        if (stop_flag.load(std::memory_order_acquire)) break;
+                    }
+
+                    UINT32 padding = 0;
+                    const HRESULT pad_hr = audio_client->GetCurrentPadding(&padding);
+                    if (FAILED(pad_hr)) {
+                        device_invalidated = (pad_hr == AUDCLNT_E_DEVICE_INVALIDATED);
+                        break;
+                    }
+                    const UINT32 avail = (buffer_frames > padding) ? (buffer_frames - padding) : 0;
+                    if (avail < 64) {
+                        if (!event_driven) Sleep(4);
+                        continue;
+                    }
+
+                    PrezentEngine* c = nullptr;
+                    std::string want_path;
+                    uint64_t want_gen = 0;
+                    BusParams t_bus{}, p_bus{};
+                    std::shared_ptr<VideoAudioBridge> vbridge;
+                    bool want_pad = false;
+                    bool want_ndi = false;
+                    bool mf_ok = false;
+                    int32_t d_ms = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        c = core;
+                        want_path = track_path;
+                        want_gen = track_generation;
+                        t_bus = track_bus;
+                        p_bus = pad_bus;
+                        vbridge = video_bridge;
+                        want_pad = pad_active;
+                        want_ndi = ndi_embed;
+                        mf_ok = mf_ready;
+                        d_ms = delay_ms;
+                    }
+
+                    // 1. Pull decoded video stereo PCM, publish hardware-locked master clock, apply delay & 15 ms ramp
+                    video_stereo.assign(static_cast<size_t>(avail) * 2u, 0.0f);
+                    bool have_video_audio_out = false;
+                    if (vbridge) {
+                        vbridge->target_sample_rate.store(sample_rate, std::memory_order_release);
+                        const uint64_t vflush = vbridge->flush_epoch.load(std::memory_order_acquire);
+                        if (vflush != seen_video_flush) {
+                            seen_video_flush = vflush;
+                            video_delay_line.clear();
+                            video_gain_ramp.snap_to_zero();
+                        }
+                        const bool v_playing = vbridge->playing.load(std::memory_order_acquire) &&
+                                               vbridge->has_audio_stream.load(std::memory_order_acquire);
+                        const float v_target_gain = v_playing ? vbridge->target_gain.load(std::memory_order_acquire) : 0.0f;
+                        if (v_playing) {
+                            const uint64_t cur_ep = vbridge->epoch.load(std::memory_order_acquire);
+                            int64_t end_pts_100ns = 0;
+                            bool has_pts = false;
+                            const size_t popped = vbridge->fifo.pop(
+                                video_stereo.data(), avail, sample_rate, cur_ep, end_pts_100ns, has_pts);
+                            if (popped > 0 && has_pts) {
+                                // Pre-delay PTS currently reaching the speakers (excluding the user's intentional lip-sync delay
+                                // so video presentation leads the delayed speakers by exact `d_ms`!).
+                                const int64_t queued_100ns = prezent::av::StereoAudioPcmFifo::frames_to_100ns(
+                                    static_cast<size_t>(padding) + popped, sample_rate);
+                                vbridge->master_clock.update(
+                                    end_pts_100ns - queued_100ns, std::chrono::steady_clock::now(), cur_ep);
+                            }
+                            video_delay_line.process_interleaved(video_stereo.data(), avail, d_ms);
+                            have_video_audio_out = true;
+                        } else if (video_gain_ramp.current() > 1e-4f) {
+                            // Finish smooth 15 ms ramp-down to zero on pause/stop so pausing never clicks.
+                            video_delay_line.process_interleaved(video_stereo.data(), avail, d_ms);
+                            have_video_audio_out = true;
+                        }
+                        if (have_video_audio_out) {
+                            for (UINT32 i = 0; i < avail; ++i) {
+                                const float g = video_gain_ramp.next(v_target_gain);
+                                video_stereo[i * 2u + 0u] = prezent::av::soft_limit_sample(video_stereo[i * 2u + 0u] * g);
+                                video_stereo[i * 2u + 1u] = prezent::av::soft_limit_sample(video_stereo[i * 2u + 1u] * g);
+                            }
+                        }
+                    }
+
+                    // 2. Open or close Media Foundation audio playlist track reader on track change
+                    if (want_gen != opened_gen) {
+                        opened_gen = want_gen;
+                        track_reader.Reset();
+                        track_fifo.clear();
+                        track_delay_line.clear();
+                        if (mf_ok && !want_path.empty()) {
+                            const std::wstring wpath = utf8_to_wide_local(want_path);
+                            ComPtr<IMFSourceReader> sr;
+                            if (SUCCEEDED(MFCreateSourceReaderFromURL(wpath.c_str(), nullptr, &sr)) && sr) {
+                                if (configure_mf_audio_pcm_type(sr.Get(), sample_rate)) {
                                     track_reader = sr;
                                 }
                             }
                         }
                     }
-                }
 
-                // Pull stereo PCM frames from Media Foundation audio track
-                track_stereo.assign(static_cast<size_t>(avail) * 2, 0.0f);
-                if (track_reader) {
-                    while (track_fifo.size() < static_cast<size_t>(avail) * 2) {
-                        DWORD flags = 0;
-                        ComPtr<IMFSample> sample;
-                        if (FAILED(track_reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, nullptr, &sample))) {
-                            track_reader.Reset();
-                            break;
-                        }
-                        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-                            PROPVARIANT zero{};
-                            zero.vt = VT_I8;
-                            zero.hVal.QuadPart = 0;
-                            if (FAILED(track_reader->SetCurrentPosition(GUID_NULL, zero))) {
+                    // Pull stereo PCM frames from Media Foundation audio playlist track
+                    track_stereo.assign(static_cast<size_t>(avail) * 2u, 0.0f);
+                    if (track_reader) {
+                        while (track_fifo.size() < static_cast<size_t>(avail) * 2u) {
+                            DWORD flags = 0;
+                            ComPtr<IMFSample> sample;
+                            if (FAILED(track_reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, nullptr, &sample))) {
                                 track_reader.Reset();
+                                break;
                             }
+                            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                                PROPVARIANT zero{};
+                                zero.vt = VT_I8;
+                                zero.hVal.QuadPart = 0;
+                                if (FAILED(track_reader->SetCurrentPosition(GUID_NULL, zero))) {
+                                    track_reader.Reset();
+                                }
+                                break;
+                            }
+                            if (!sample) break;
+                            ComPtr<IMFMediaBuffer> buf;
+                            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                                BYTE* ptr = nullptr;
+                                DWORD len = 0;
+                                if (SUCCEEDED(buf->Lock(&ptr, nullptr, &len)) && ptr && len >= sizeof(float) * 2u) {
+                                    const size_t count = len / sizeof(float);
+                                    const auto* fp = reinterpret_cast<const float*>(ptr);
+                                    track_fifo.insert(track_fifo.end(), fp, fp + count);
+                                    buf->Unlock();
+                                }
+                            }
+                        }
+                        const size_t take = std::min(track_fifo.size(), static_cast<size_t>(avail) * 2u);
+                        for (size_t i = 0; i < take; ++i) {
+                            track_stereo[i] = track_fifo.front();
+                            track_fifo.pop_front();
+                        }
+                        track_delay_line.process_interleaved(track_stereo.data(), avail, d_ms);
+                    }
+
+                    // 3. Synthesize ambient worship pad PCM directly from core + click-free delay
+                    pad_stereo.assign(static_cast<size_t>(avail) * 2u, 0.0f);
+                    if (c && want_pad) {
+                        prezent_render_worship_pad_pcm(c, pad_stereo.data(), static_cast<int32_t>(avail), static_cast<int32_t>(sample_rate));
+                        pad_delay_line.process_interleaved(pad_stereo.data(), avail, d_ms);
+                    }
+
+                    BYTE* out_bytes = nullptr;
+                    const HRESULT buf_hr = render_client->GetBuffer(avail, &out_bytes);
+                    if (SUCCEEDED(buf_hr) && out_bytes) {
+                        auto* dst = reinterpret_cast<float*>(out_bytes);
+                        std::memset(dst, 0, static_cast<size_t>(avail) * out_channels * sizeof(float));
+                        if (have_video_audio_out) {
+                            BusParams video_bus{};
+                            video_bus.channel_start = 1;
+                            video_bus.channel_count = 2;
+                            video_bus.gain_lin = 1.0f;
+                            video_bus.muted = false;
+                            mix_stereo_onto_bus(video_stereo.data(), dst, avail, out_channels, video_bus);
+                        }
+                        if (track_reader || !track_fifo.empty()) {
+                            mix_stereo_onto_bus(track_stereo.data(), dst, avail, out_channels, t_bus);
+                        }
+                        if (want_pad) {
+                            mix_stereo_onto_bus(pad_stereo.data(), dst, avail, out_channels, p_bus);
+                        }
+                        const HRESULT rel_hr = render_client->ReleaseBuffer(avail, 0);
+                        if (FAILED(rel_hr)) {
+                            device_invalidated = (rel_hr == AUDCLNT_E_DEVICE_INVALIDATED);
                             break;
                         }
-                        if (!sample) break;
-                        ComPtr<IMFMediaBuffer> buf;
-                        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-                            BYTE* ptr = nullptr;
-                            DWORD len = 0;
-                            if (SUCCEEDED(buf->Lock(&ptr, nullptr, &len)) && ptr && len >= sizeof(float) * 2) {
-                                const size_t count = len / sizeof(float);
-                                const auto* fp = reinterpret_cast<const float*>(ptr);
-                                track_fifo.insert(track_fifo.end(), fp, fp + count);
-                                buf->Unlock();
-                            }
+                    } else if (FAILED(buf_hr)) {
+                        device_invalidated = (buf_hr == AUDCLNT_E_DEVICE_INVALIDATED);
+                        break;
+                    }
+
+                    if (c && want_ndi) {
+                        ndi_mix.resize(static_cast<size_t>(avail) * 2u);
+                        for (size_t i = 0; i < static_cast<size_t>(avail) * 2u; ++i) {
+                            ndi_mix[i] = prezent::av::soft_limit_sample(video_stereo[i] + track_stereo[i] + pad_stereo[i]);
                         }
-                    }
-                    const size_t take = std::min(track_fifo.size(), static_cast<size_t>(avail) * 2);
-                    for (size_t i = 0; i < take; ++i) {
-                        track_stereo[i] = track_fifo.front();
-                        track_fifo.pop_front();
+                        prezent_ndi_submit_audio_f32(c, ndi_mix.data(), static_cast<int32_t>(sample_rate), 2, static_cast<int32_t>(avail));
                     }
                 }
 
-                // Synthesize ambient worship pad PCM directly from core
-                pad_stereo.assign(static_cast<size_t>(avail) * 2, 0.0f);
-                if (c && want_pad) {
-                    prezent_render_worship_pad_pcm(c, pad_stereo.data(), static_cast<int32_t>(avail), static_cast<int32_t>(sample_rate));
-                }
+                audio_client->Stop();
+                track_reader.Reset();
+                render_client.Reset();
+                audio_client.Reset();
+                audio_device.Reset();
+                enumerator.Reset();
+                if (buffer_event) CloseHandle(buffer_event);
 
-                // Apply configurable 0..500 ms A/V lip-sync delay ring buffer to stereo stems
-                const size_t cap = delay_ring.size() / 2;
-                const size_t d_frames = std::min<size_t>(cap > 1 ? cap - 1 : 0, static_cast<size_t>((static_cast<uint64_t>(sample_rate) * std::clamp(d_ms, 0, 500)) / 1000u));
-                if (d_frames > 0 && cap > 1) {
-                    for (UINT32 i = 0; i < avail; ++i) {
-                        const size_t ridx = (delay_write + cap - d_frames) % cap;
-                        const float in_l = pad_stereo[i * 2 + 0];
-                        const float in_r = pad_stereo[i * 2 + 1];
-                        pad_stereo[i * 2 + 0] = delay_ring[ridx * 2 + 0];
-                        pad_stereo[i * 2 + 1] = delay_ring[ridx * 2 + 1];
-                        delay_ring[delay_write * 2 + 0] = in_l;
-                        delay_ring[delay_write * 2 + 1] = in_r;
-                        delay_write = (delay_write + 1) % cap;
-                    }
-                }
-
-                BYTE* out_bytes = nullptr;
-                if (SUCCEEDED(render_client->GetBuffer(avail, &out_bytes)) && out_bytes) {
-                    auto* dst = reinterpret_cast<float*>(out_bytes);
-                    std::memset(dst, 0, static_cast<size_t>(avail) * out_channels * sizeof(float));
-                    if (track_reader || !track_fifo.empty()) {
-                        mix_stereo_onto_bus(track_stereo.data(), dst, avail, out_channels, t_bus);
-                    }
-                    if (want_pad) {
-                        mix_stereo_onto_bus(pad_stereo.data(), dst, avail, out_channels, p_bus);
-                    }
-                    render_client->ReleaseBuffer(avail, 0);
-                }
-
-                if (c && want_ndi) {
-                    ndi_mix.resize(static_cast<size_t>(avail) * 2);
-                    for (size_t i = 0; i < static_cast<size_t>(avail) * 2; ++i) {
-                        ndi_mix[i] = std::clamp(track_stereo[i] + pad_stereo[i], -1.0f, 1.0f);
-                    }
-                    prezent_ndi_submit_audio_f32(c, ndi_mix.data(), static_cast<int32_t>(sample_rate), 2, static_cast<int32_t>(avail));
-                }
+                if (stop_flag.load(std::memory_order_acquire)) break;
+                if (!device_invalidated) break;
+                if (!interruptible_sleep_ms(150)) break;
             }
 
-            audio_client->Stop();
-            track_reader.Reset();
-            render_client.Reset();
-            audio_client.Reset();
+            if (mmcss_handle && av_revert) av_revert(mmcss_handle);
+            if (avrt_dll) FreeLibrary(avrt_dll);
             running.store(false, std::memory_order_release);
             if (com_hr == S_OK || com_hr == S_FALSE) CoUninitialize();
         }
@@ -3436,9 +3959,11 @@ struct PrezentRenderer {
                     }
                 } else if (is_video && mf_started) {
                     clear_still_on_video_frame = (still_bg_srv != nullptr || hap_srv != nullptr);
+                    const bool initial_sys_mute = snap.is_blackout || snap.is_logo_active ||
+                                                  (snap.active_layers_mask & PREZENT_LAYER_MEDIA) == 0;
                     if (!video_player.start(
                             path, dxgi_manager.Get(), video_config.high_quality_10bit != 0, video_config.hw_video_decode != 0,
-                            snap.media_is_foreground != 0, snap.media_end_action)) {
+                            snap.media_is_foreground != 0, snap.media_end_action, initial_sys_mute)) {
                         mf_worker_abandoned = true;
                     }
                 } else if (is_video) {
@@ -3489,7 +4014,7 @@ struct PrezentRenderer {
         PrezentBroadcastStatus bstatus{};
         if (prezent_get_broadcast_status(core, &bstatus) != PREZENT_OK) return;
 
-        wasapi_audio.sync(core, mf_started, bstatus);
+        wasapi_audio.sync(core, mf_started, bstatus, video_player.audio_bridge);
 
         PrezentProductionStatus prod{};
         if (prezent_get_production_status(core, &prod) == PREZENT_OK) {
@@ -4251,6 +4776,9 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) try {
     renderer->rebind_missing_outputs();
     renderer->sync_media_and_slide(snap);
     renderer->drain_remote_media_commands();
+    const bool mute_video = snap.is_blackout || snap.is_logo_active ||
+                            (snap.active_layers_mask & PREZENT_LAYER_MEDIA) == 0;
+    renderer->video_player.apply_audio_state(mute_video);
     renderer->sync_broadcast(snap);
     renderer->pump_video();
     if (renderer->video_player.consume_nonlooping_finished() && renderer->core) {

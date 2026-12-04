@@ -18,6 +18,7 @@ if(APPLE)
             "-framework AVFoundation"
             "-framework CoreAudio"
             "-framework CoreMedia"
+            "-framework MediaToolbox"
             "-framework CoreVideo"
             "-framework CoreGraphics"
             "-framework CoreText"

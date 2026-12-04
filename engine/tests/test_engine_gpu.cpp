@@ -1,5 +1,6 @@
 #include "prezent/prezent_c.h"
 #include "prezent_render_c.h"
+#include "av_audio_sync.hpp"
 #include "overlay_cache.hpp"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -850,6 +852,108 @@ int main() {
         stage_worker.reset_pending();
         stage_worker.stop();
         EXPECT_TRUE(!stage_worker.has_work_or_ready());
+    }
+
+    // ---- Broadcast Video Audio DSP & Hardware Master-Clock Sync Primitives ----
+    {
+        // 1. Soft limiter: unity below knee, bounded below 1.0 above knee, NaN/Inf safe.
+        EXPECT_TRUE(std::fabs(prezent::av::soft_limit_sample(0.5f) - 0.5f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(prezent::av::soft_limit_sample(-0.90f) + 0.90f) < 1e-6f);
+        const float hot = prezent::av::soft_limit_sample(2.5f);
+        EXPECT_TRUE(hot > 0.95f && hot <= 1.0f);
+        EXPECT_TRUE(prezent::av::soft_limit_sample(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+        EXPECT_TRUE(prezent::av::soft_limit_sample(std::numeric_limits<float>::infinity()) == 0.0f);
+
+        // 2. Smooth 15 ms de-click gain ramp (48 kHz => 720 samples, max per-sample delta <= 1/720).
+        prezent::av::SmoothGainRamp ramp;
+        ramp.prepare(48000.0, 15.0);
+        ramp.snap_to_zero();
+        float prev_g = 0.0f;
+        float max_step = 0.0f;
+        for (int i = 0; i < 800; ++i) {
+            const float g = ramp.next(1.0f);
+            max_step = std::max(max_step, std::fabs(g - prev_g));
+            prev_g = g;
+        }
+        EXPECT_TRUE(std::fabs(ramp.current() - 1.0f) < 1e-5f);
+        EXPECT_TRUE(max_step < 0.002f); // smooth ramp: zero waveform step clicks
+        // Reverse cleanly toward mute = 0.0
+        for (int i = 0; i < 800; ++i) (void)ramp.next(0.0f);
+        EXPECT_TRUE(ramp.current() == 0.0f);
+
+        // 3. AudioDelayLine: exact 120 ms impulse shift (5760 frames at 48 kHz), both interleaved & planar.
+        prezent::av::AudioDelayLine dline;
+        dline.prepare(48000.0, 2, 500);
+        EXPECT_TRUE(dline.delay_frames_for_ms(120) == 5760u);
+        std::vector<float> buf(9000u * 2u, 0.0f);
+        // Prime steady state at 120 ms delay first so crossfade finishes before impulse
+        dline.process_interleaved(buf.data(), 1000, 120);
+        buf.assign(9000u * 2u, 0.0f);
+        buf[0] = 0.8f;
+        buf[1] = -0.6f;
+        dline.process_interleaved(buf.data(), 9000, 120);
+        EXPECT_TRUE(std::fabs(buf[0]) < 1e-5f);
+        EXPECT_TRUE(std::fabs(buf[5760u * 2u + 0u] - 0.8f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(buf[5760u * 2u + 1u] + 0.6f) < 1e-5f);
+        // Live delay slider drag (120 ms -> 0 ms) crossfades smoothly on a constant signal without a jump.
+        std::vector<float> dc(7000u * 2u, 0.5f); // > 5760 frames so the 120 ms tap is filled with 0.5f
+        dline.process_interleaved(dc.data(), 7000, 120);
+        std::vector<float> drag(1000u * 2u, 0.5f);
+        dline.process_interleaved(drag.data(), 1000, 0);
+        for (size_t i = 0; i < 1000u * 2u; ++i) {
+            EXPECT_TRUE(std::fabs(drag[i] - 0.5f) < 1e-4f);
+        }
+        // Non-interleaved (CoreAudio planar) exact impulse shift.
+        dline.clear();
+        std::vector<float> chL(8000, 0.0f), chR(8000, 0.0f);
+        float* ptrs[2] = {chL.data(), chR.data()};
+        dline.process_non_interleaved(ptrs, 2, 1000, 100); // settle at 100 ms = 4800 frames
+        std::fill(chL.begin(), chL.end(), 0.0f);
+        std::fill(chR.begin(), chR.end(), 0.0f);
+        chL[0] = 0.75f;
+        chR[0] = 0.25f;
+        dline.process_non_interleaved(ptrs, 2, 8000, 100);
+        EXPECT_TRUE(std::fabs(chL[4800] - 0.75f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(chR[4800] - 0.25f) < 1e-5f);
+
+        // 4. AudioMasterClock: smooth interpolation + bounded 100 ms runaway clamp + epoch guard.
+        prezent::av::AudioMasterClock clk;
+        const auto t_anchor = prezent::av::AudioMasterClock::SteadyClock::now();
+        int64_t q_pts = 0;
+        EXPECT_TRUE(!clk.query(t_anchor, 1, q_pts));
+        clk.update(10000000LL, t_anchor, 1); // 1.000 s
+        EXPECT_TRUE(clk.query(t_anchor + std::chrono::milliseconds(25), 1, q_pts));
+        EXPECT_TRUE(std::abs(q_pts - 10250000LL) < 2000LL); // 1.025 s
+        // Stall > 500 ms must clamp extrapolation at +100 ms (1.100 s) so video never runs away.
+        EXPECT_TRUE(clk.query(t_anchor + std::chrono::milliseconds(600), 1, q_pts));
+        EXPECT_TRUE(q_pts == 11000000LL);
+        // Stale epoch rejected after seek/loop.
+        EXPECT_TRUE(!clk.query(t_anchor, 2, q_pts));
+        clk.invalidate(2);
+        EXPECT_TRUE(!clk.query(t_anchor, 2, q_pts));
+
+        // 5. StereoAudioPcmFifo: exact ring-wrap preservation, PTS progression, and epoch flush.
+        prezent::av::StereoAudioPcmFifo fifo(4096);
+        fifo.reset(7);
+        std::vector<float> in_pcm(3000u * 2u);
+        for (size_t i = 0; i < 3000u; ++i) {
+            in_pcm[i * 2u + 0u] = static_cast<float>(i) * 0.0001f;
+            in_pcm[i * 2u + 1u] = -static_cast<float>(i) * 0.0001f;
+        }
+        EXPECT_TRUE(fifo.push(in_pcm.data(), 3000, 5000000LL, 48000, 7) == 3000u); // start at 0.500s
+        std::vector<float> out_pcm(2000u * 2u, 1.0f);
+        int64_t end_pts = 0;
+        bool has_pts = false;
+        EXPECT_TRUE(fifo.pop(out_pcm.data(), 2000, 48000, 7, end_pts, has_pts) == 2000u);
+        EXPECT_TRUE(has_pts);
+        EXPECT_TRUE(std::abs(end_pts - (5000000LL + prezent::av::StereoAudioPcmFifo::frames_to_100ns(2000, 48000))) < 500LL);
+        EXPECT_TRUE(std::fabs(out_pcm[1999u * 2u + 0u] - 0.1999f) < 1e-5f);
+        // Push another 2500 frames across ring wrap boundary & verify continuity.
+        EXPECT_TRUE(fifo.push(in_pcm.data(), 2500, end_pts + prezent::av::StereoAudioPcmFifo::frames_to_100ns(1000, 48000), 48000, 7) == 2500u);
+        EXPECT_TRUE(fifo.buffered_frames() == 3500u);
+        // Epoch mismatch after seek returns 0 frames and zeroes output buffer cleanly.
+        EXPECT_TRUE(fifo.pop(out_pcm.data(), 100, 48000, 8, end_pts, has_pts) == 0u);
+        EXPECT_TRUE(!has_pts && out_pcm[0] == 0.0f && out_pcm[1] == 0.0f);
     }
 
     prezent_render_destroy(renderer);

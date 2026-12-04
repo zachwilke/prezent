@@ -1,4 +1,5 @@
 #import "prezent_render_c.h"
+#import "av_audio_sync.hpp"
 #import "hap_decoder.hpp"
 #import "overlay_cache.hpp"
 
@@ -9,6 +10,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <MediaToolbox/MediaToolbox.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -39,8 +41,11 @@ struct MetalVideoFrame {
 // frame arrives lets CoreVideo recycle the IOSurface while up to three in-flight command buffers
 // still sample it (torn frames).
 @interface PrezentVideoFrameBacking : NSObject
-// Retains `pixelBuffer`; takes ownership of the two CVMetalTextures (either may be NULL).
+// Retains `pixelBuffer` and `cache`; takes ownership of the two CVMetalTextures (either may be NULL).
+// Retaining `cache` guarantees CVMetalTextureCacheRef outlives every CVMetalTextureRef still held by
+// in-flight Metal command buffers during shutdown or GPU adapter switches.
 - (instancetype)initWithPixelBuffer:(CVPixelBufferRef)pixelBuffer
+                              cache:(CVMetalTextureCacheRef)cache
                                 cvY:(CVMetalTextureRef)cvY
                                cvUV:(CVMetalTextureRef)cvUV;
 - (CVPixelBufferRef)pixelBuffer;
@@ -48,16 +53,19 @@ struct MetalVideoFrame {
 
 @implementation PrezentVideoFrameBacking {
     CVPixelBufferRef _pixelBuffer;
+    CVMetalTextureCacheRef _cache;
     CVMetalTextureRef _cvY;
     CVMetalTextureRef _cvUV;
 }
 
 - (instancetype)initWithPixelBuffer:(CVPixelBufferRef)pixelBuffer
+                              cache:(CVMetalTextureCacheRef)cache
                                 cvY:(CVMetalTextureRef)cvY
                                cvUV:(CVMetalTextureRef)cvUV {
     self = [super init];
     if (self) {
         _pixelBuffer = pixelBuffer ? CVPixelBufferRetain(pixelBuffer) : nullptr;
+        _cache = cache ? reinterpret_cast<CVMetalTextureCacheRef>(const_cast<void*>(CFRetain(cache))) : nullptr;
         _cvY = cvY;
         _cvUV = cvUV;
     } else {
@@ -75,6 +83,7 @@ struct MetalVideoFrame {
     if (_cvY) CFRelease(_cvY);
     if (_cvUV) CFRelease(_cvUV);
     if (_pixelBuffer) CVPixelBufferRelease(_pixelBuffer);
+    if (_cache) CFRelease(_cache);
 }
 
 @end
@@ -116,7 +125,7 @@ static MetalVideoFrame prezent_wrap_pixel_buffer(CVMetalTextureCacheRef cache, C
     frame.y_or_bgra = CVMetalTextureGetTexture(cvY);
     frame.uv = cvUV ? CVMetalTextureGetTexture(cvUV) : nil;
     frame.is_nv12 = (cvUV != nullptr);
-    frame.backing = [[PrezentVideoFrameBacking alloc] initWithPixelBuffer:pb cvY:cvY cvUV:cvUV];
+    frame.backing = [[PrezentVideoFrameBacking alloc] initWithPixelBuffer:pb cache:cache cvY:cvY cvUV:cvUV];
     if (out_is_p010) *out_is_p010 = is_p010;
     return frame;
 }
@@ -1307,7 +1316,7 @@ struct MacProgramRecorder {
             return nil;
         }
         *out_mtl_tex = CVMetalTextureGetTexture(cvTex);
-        PrezentVideoFrameBacking* target = [[PrezentVideoFrameBacking alloc] initWithPixelBuffer:pb cvY:cvTex cvUV:nullptr];
+        PrezentVideoFrameBacking* target = [[PrezentVideoFrameBacking alloc] initWithPixelBuffer:pb cache:tex_cache cvY:cvTex cvUV:nullptr];
         CVPixelBufferRelease(pb);
         return target;
     }
@@ -1497,13 +1506,15 @@ struct MacWorshipPadAudioEngine {
         std::atomic<bool> pad_active{false};
         std::atomic<uint32_t> silent_callbacks{0};
         // Audio-thread-only delay ring buffer & scratch (zero allocations after init)
-        std::vector<float> delay_buf;
-        size_t delay_write = 0;
+        prezent::av::AudioDelayLine delay_line;
+        prezent::av::SmoothGainRamp gain_ramp;
         std::vector<float> stereo_scratch;
+        std::atomic<bool> config_changed{false};
     };
 
     AVAudioEngine* engine = nil;
     AVAudioSourceNode* source_node = nil;
+    id config_observer = nil;
     std::shared_ptr<SharedRenderState> state = std::make_shared<SharedRenderState>();
     bool running = false;
 
@@ -1536,6 +1547,13 @@ struct MacWorshipPadAudioEngine {
         state->ndi_embed.store(prezent_get_audio_ndi_embed(core), std::memory_order_release);
         state->pad_active.store(pad.active != 0, std::memory_order_release);
 
+        // Hot-swap recovery: rebuild AVAudioEngine cleanly if hardware device or sample rate changed.
+        if (running && state->config_changed.exchange(false, std::memory_order_acq_rel)) {
+            stop();
+            if (pad.active != 0) start();
+            return;
+        }
+
         if (pad.active != 0) {
             state->silent_callbacks.store(0, std::memory_order_release);
             if (!running) start();
@@ -1554,10 +1572,11 @@ struct MacWorshipPadAudioEngine {
             }
             const double sr = outFmt.sampleRate;
             const uint32_t out_ch = static_cast<uint32_t>(outFmt.channelCount);
-            const size_t max_delay_frames = static_cast<size_t>(sr * 0.55) + 64;
-            state->delay_buf.assign(max_delay_frames * 2, 0.0f);
-            state->delay_write = 0;
+            state->delay_line.prepare(sr, 2, 500);
+            state->gain_ramp.prepare(sr, 15.0);
+            state->gain_ramp.snap_to_zero();
             state->stereo_scratch.assign(4096 * 2, 0.0f);
+            state->config_changed.store(false, std::memory_order_release);
 
             std::shared_ptr<SharedRenderState> st = state;
             AVAudioSourceNode* node = [[AVAudioSourceNode alloc]
@@ -1579,27 +1598,18 @@ struct MacWorshipPadAudioEngine {
                 prezent_render_worship_pad_pcm(c, stereo, frames, static_cast<int32_t>(sr));
 
                 const int32_t d_ms = std::clamp(st->delay_ms.load(std::memory_order_acquire), 0, 500);
-                const size_t cap = st->delay_buf.size() / 2;
-                const size_t d_frames = std::min<size_t>(cap > 1 ? cap - 1 : 0, static_cast<size_t>((sr * d_ms) / 1000.0));
-                if (d_frames > 0 && cap > 1) {
-                    for (int32_t i = 0; i < frames; ++i) {
-                        const size_t ridx = (st->delay_write + cap - d_frames) % cap;
-                        const float in_l = stereo[i * 2 + 0];
-                        const float in_r = stereo[i * 2 + 1];
-                        stereo[i * 2 + 0] = st->delay_buf[ridx * 2 + 0];
-                        stereo[i * 2 + 1] = st->delay_buf[ridx * 2 + 1];
-                        st->delay_buf[st->delay_write * 2 + 0] = in_l;
-                        st->delay_buf[st->delay_write * 2 + 1] = in_r;
-                        st->delay_write = (st->delay_write + 1) % cap;
-                    }
-                }
+                st->delay_line.process_interleaved(stereo, static_cast<size_t>(frames), d_ms);
 
                 const bool is_muted = st->muted.load(std::memory_order_acquire);
-                const float gain = is_muted ? 0.0f : st->gain_lin.load(std::memory_order_acquire);
+                const float target_gain = is_muted ? 0.0f : st->gain_lin.load(std::memory_order_acquire);
                 float peak = 0.0f;
-                for (int32_t i = 0; i < frames * 2; ++i) {
-                    stereo[i] = std::clamp(stereo[i] * gain, -1.0f, 1.0f);
-                    peak = std::max(peak, std::fabs(stereo[i]));
+                for (int32_t i = 0; i < frames; ++i) {
+                    const float g = st->gain_ramp.next(target_gain);
+                    const float l = prezent::av::soft_limit_sample(stereo[i * 2 + 0] * g);
+                    const float r = prezent::av::soft_limit_sample(stereo[i * 2 + 1] * g);
+                    stereo[i * 2 + 0] = l;
+                    stereo[i * 2 + 1] = r;
+                    peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
                 }
                 if (peak < 1e-5f && !st->pad_active.load(std::memory_order_acquire)) {
                     st->silent_callbacks.fetch_add(1, std::memory_order_relaxed);
@@ -1652,6 +1662,13 @@ struct MacWorshipPadAudioEngine {
             if ([eng startAndReturnError:&err]) {
                 engine = eng;
                 source_node = node;
+                config_observer = [[NSNotificationCenter defaultCenter]
+                    addObserverForName:AVAudioEngineConfigurationChangeNotification
+                                object:eng
+                                 queue:nil
+                            usingBlock:^(__unused NSNotification* note) {
+                                st->config_changed.store(true, std::memory_order_release);
+                            }];
                 running = true;
             }
         }
@@ -1659,6 +1676,10 @@ struct MacWorshipPadAudioEngine {
 
     void stop() {
         state->core.store(nullptr, std::memory_order_release);
+        if (config_observer) {
+            [[NSNotificationCenter defaultCenter] removeObserver:config_observer];
+            config_observer = nil;
+        }
         if (engine) {
             [engine stop];
             if (source_node) {
@@ -1681,6 +1702,7 @@ struct PreparedMacVideo {
     uint32_t video_width = 0;
     uint32_t video_height = 0;
     bool prefers_10bit = false;
+    bool has_audio = false;
     bool is_foreground = false;
     uint8_t end_action = PREZENT_MEDIA_END_HOLD;
     bool valid = false;
@@ -1703,8 +1725,8 @@ PreparedMacVideo prepare_video_asset_background(
             return out;
         }
 
-        // Instant constant-time moov header open even on 50 GB+ ProRes / HEVC / network files!
-        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @NO}];
+        // Precise duration & sample-accurate timing for video containers (MP4/MOV/M4V) prevents VBR AAC seek drift.
+        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         NSArray<AVAssetTrack*>* vtracks = [asset tracksWithMediaType:AVMediaTypeVideo];
@@ -1719,6 +1741,7 @@ PreparedMacVideo prepare_video_asset_background(
             out.error = "unsupported format";
             return out;
         }
+        out.has_audio = ([asset tracksWithMediaType:AVMediaTypeAudio].count > 0);
         const CMTime dur = asset.duration;
         if (CMTIME_IS_NUMERIC(dur)) {
             const double sec = CMTimeGetSeconds(dur);
@@ -1745,17 +1768,277 @@ PreparedMacVideo prepare_video_asset_background(
     return out;
 }
 
+// Lock-free control block shared between the render thread and per-item MTAudioProcessingTap instances.
+// Each tap owns its own DSP delay/ramp instance so overlapping gapless loop handoffs are 100% data-race-free.
+struct MacVideoAudioControl {
+    std::atomic<float> target_gain{0.0f};
+    std::atomic<int32_t> delay_ms{0};
+    std::atomic<bool> ndi_embed{false};
+    std::atomic<PrezentEngine*> core{nullptr};
+    std::atomic<uint64_t> flush_epoch{0};
+    // Live audio-render telemetry (also enables deterministic A/V lip-sync verification).
+    std::atomic<uint64_t> processed_frames{0};
+    std::atomic<double> sample_rate{48000.0};
+    std::atomic<float> last_peak{0.0f};
+    std::atomic<double> last_loud_host_time{0.0};
+    std::atomic<double> last_loud_pts_sec{-1.0};
+};
+
+struct MacVideoAudioTapInstance {
+    std::shared_ptr<MacVideoAudioControl> control;
+    bool is_loop_continuation = false;
+    bool is_float = false;
+    bool is_non_interleaved = true;
+    uint32_t channels = 2;
+    double sample_rate = 48000.0;
+    uint64_t seen_flush_epoch = 0;
+    bool prev_loud_burst = false;
+    prezent::av::AudioDelayLine delay_line;
+    prezent::av::SmoothGainRamp gain_ramp;
+    std::vector<float> ndi_stereo;
+};
+
+static void mac_video_tap_init(MTAudioProcessingTapRef tap, void* clientInfo, void** tapStorageOut) {
+    (void)tap;
+    *tapStorageOut = clientInfo;
+}
+
+static void mac_video_tap_finalize(MTAudioProcessingTapRef tap) {
+    auto* inst = static_cast<MacVideoAudioTapInstance*>(MTAudioProcessingTapGetStorage(tap));
+    delete inst;
+}
+
+static void mac_video_tap_prepare(
+    MTAudioProcessingTapRef tap,
+    CMItemCount maxFrames,
+    const AudioStreamBasicDescription* processingFormat) {
+    auto* inst = static_cast<MacVideoAudioTapInstance*>(MTAudioProcessingTapGetStorage(tap));
+    if (!inst || !processingFormat) return;
+    inst->sample_rate = (processingFormat->mSampleRate >= 8000.0 && processingFormat->mSampleRate <= 384000.0)
+        ? processingFormat->mSampleRate : 48000.0;
+    inst->channels = std::clamp<uint32_t>(processingFormat->mChannelsPerFrame, 1u, 8u);
+    inst->is_float = ((processingFormat->mFormatFlags & kAudioFormatFlagIsFloat) != 0) &&
+                     (processingFormat->mBitsPerChannel == 32);
+    inst->is_non_interleaved = ((processingFormat->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0);
+    inst->delay_line.prepare(inst->sample_rate, inst->channels, 500);
+    inst->gain_ramp.prepare(inst->sample_rate, 15.0);
+    if (inst->control) {
+        inst->seen_flush_epoch = inst->control->flush_epoch.load(std::memory_order_acquire);
+        inst->control->sample_rate.store(inst->sample_rate, std::memory_order_release);
+        if (inst->is_loop_continuation) {
+            inst->gain_ramp.snap_to(inst->control->target_gain.load(std::memory_order_acquire));
+        } else {
+            inst->gain_ramp.snap_to_zero();
+        }
+    } else {
+        inst->gain_ramp.snap_to_zero();
+    }
+    const size_t cap = std::max<size_t>(static_cast<size_t>(std::max<CMItemCount>(maxFrames, 512)), 4096u);
+    inst->ndi_stereo.assign(cap * 2u, 0.0f);
+}
+
+static void mac_video_tap_unprepare(MTAudioProcessingTapRef tap) {
+    auto* inst = static_cast<MacVideoAudioTapInstance*>(MTAudioProcessingTapGetStorage(tap));
+    if (!inst) return;
+    inst->delay_line.clear();
+}
+
+static void mac_video_tap_process(
+    MTAudioProcessingTapRef tap,
+    CMItemCount numberFrames,
+    MTAudioProcessingTapFlags flags,
+    AudioBufferList* bufferListInOut,
+    CMItemCount* numberFramesOut,
+    MTAudioProcessingTapFlags* flagsOut) {
+    (void)flags;
+    CMTimeRange timeRange = kCMTimeRangeInvalid;
+    const OSStatus st = MTAudioProcessingTapGetSourceAudio(
+        tap, numberFrames, bufferListInOut, flagsOut, &timeRange, numberFramesOut);
+    if (st != noErr || !bufferListInOut || !numberFramesOut || *numberFramesOut <= 0) return;
+
+    auto* inst = static_cast<MacVideoAudioTapInstance*>(MTAudioProcessingTapGetStorage(tap));
+    if (!inst || !inst->control || !inst->is_float) return;
+
+    const size_t frames = static_cast<size_t>(*numberFramesOut);
+    const uint64_t cur_flush = inst->control->flush_epoch.load(std::memory_order_acquire);
+    if (cur_flush != inst->seen_flush_epoch) {
+        inst->seen_flush_epoch = cur_flush;
+        inst->prev_loud_burst = false;
+        inst->delay_line.clear();
+        inst->gain_ramp.snap_to_zero();
+    }
+
+    const int32_t d_ms = std::clamp(inst->control->delay_ms.load(std::memory_order_acquire), 0, 500);
+    const float target_gain = inst->control->target_gain.load(std::memory_order_acquire);
+    const bool want_ndi = inst->control->ndi_embed.load(std::memory_order_acquire);
+    PrezentEngine* core_ptr = want_ndi ? inst->control->core.load(std::memory_order_acquire) : nullptr;
+    const size_t ndi_frames = (core_ptr && !inst->ndi_stereo.empty())
+        ? std::min(frames, inst->ndi_stereo.size() / 2u) : 0u;
+
+    float quantum_peak = 0.0f;
+    size_t loud_frame_idx = frames;
+
+    if (inst->is_non_interleaved) {
+        const uint32_t num_ch = std::min<uint32_t>(bufferListInOut->mNumberBuffers, inst->channels);
+        float* ch_ptrs[8]{};
+        for (uint32_t ch = 0; ch < num_ch; ++ch) {
+            ch_ptrs[ch] = static_cast<float*>(bufferListInOut->mBuffers[ch].mData);
+        }
+        inst->delay_line.process_non_interleaved(ch_ptrs, num_ch, frames, d_ms);
+
+        for (size_t f = 0; f < frames; ++f) {
+            const float g = inst->gain_ramp.next(target_gain);
+            float f_raw_peak = 0.0f;
+            float f_peak = 0.0f;
+            for (uint32_t ch = 0; ch < num_ch; ++ch) {
+                if (!ch_ptrs[ch]) continue;
+                const float raw = ch_ptrs[ch][f];
+                f_raw_peak = std::max(f_raw_peak, std::fabs(raw));
+                const float v = prezent::av::soft_limit_sample(raw * g);
+                ch_ptrs[ch][f] = v;
+                f_peak = std::max(f_peak, std::fabs(v));
+            }
+            if (f < ndi_frames) {
+                const float l = (num_ch >= 1 && ch_ptrs[0]) ? ch_ptrs[0][f] : 0.0f;
+                const float r = (num_ch >= 2 && ch_ptrs[1]) ? ch_ptrs[1][f] : l;
+                inst->ndi_stereo[f * 2u + 0u] = l;
+                inst->ndi_stereo[f * 2u + 1u] = r;
+            }
+            if (f_peak > quantum_peak) quantum_peak = f_peak;
+            if (!inst->prev_loud_burst && f_raw_peak > 0.25f) {
+                inst->prev_loud_burst = true;
+                if (loud_frame_idx == frames) loud_frame_idx = f;
+            } else if (inst->prev_loud_burst && f_raw_peak < 0.02f) {
+                inst->prev_loud_burst = false;
+            }
+        }
+    } else if (bufferListInOut->mNumberBuffers >= 1 && bufferListInOut->mBuffers[0].mData) {
+        auto* data = static_cast<float*>(bufferListInOut->mBuffers[0].mData);
+        const uint32_t num_ch = inst->channels;
+        inst->delay_line.process_interleaved(data, frames, d_ms);
+
+        for (size_t f = 0; f < frames; ++f) {
+            const float g = inst->gain_ramp.next(target_gain);
+            float* fp = data + f * num_ch;
+            float f_raw_peak = 0.0f;
+            float f_peak = 0.0f;
+            for (uint32_t ch = 0; ch < num_ch; ++ch) {
+                const float raw = fp[ch];
+                f_raw_peak = std::max(f_raw_peak, std::fabs(raw));
+                const float v = prezent::av::soft_limit_sample(raw * g);
+                fp[ch] = v;
+                f_peak = std::max(f_peak, std::fabs(v));
+            }
+            if (f < ndi_frames) {
+                const float l = (num_ch >= 1) ? fp[0] : 0.0f;
+                const float r = (num_ch >= 2) ? fp[1] : l;
+                inst->ndi_stereo[f * 2u + 0u] = l;
+                inst->ndi_stereo[f * 2u + 1u] = r;
+            }
+            if (f_peak > quantum_peak) quantum_peak = f_peak;
+            if (!inst->prev_loud_burst && f_raw_peak > 0.25f) {
+                inst->prev_loud_burst = true;
+                if (loud_frame_idx == frames) loud_frame_idx = f;
+            } else if (inst->prev_loud_burst && f_raw_peak < 0.02f) {
+                inst->prev_loud_burst = false;
+            }
+        }
+    }
+
+    inst->control->processed_frames.fetch_add(frames, std::memory_order_relaxed);
+    inst->control->last_peak.store(quantum_peak, std::memory_order_relaxed);
+    if (loud_frame_idx < frames) {
+        const double host_now = CACurrentMediaTime() + (static_cast<double>(loud_frame_idx) / inst->sample_rate);
+        inst->control->last_loud_host_time.store(host_now, std::memory_order_release);
+        if (CMTIME_IS_NUMERIC(timeRange.start)) {
+            const double pts = CMTimeGetSeconds(timeRange.start) + (static_cast<double>(loud_frame_idx) / inst->sample_rate);
+            if (std::isfinite(pts)) {
+                inst->control->last_loud_pts_sec.store(pts, std::memory_order_release);
+            }
+        }
+    }
+
+    if (ndi_frames > 0 && core_ptr && quantum_peak > 1e-5f) {
+        prezent_ndi_submit_audio_f32(
+            core_ptr, inst->ndi_stereo.data(),
+            static_cast<int32_t>(inst->sample_rate), 2, static_cast<int32_t>(ndi_frames));
+    }
+}
+
+static AVMutableAudioMix* build_video_audio_mix(
+    AVAsset* asset,
+    const std::shared_ptr<MacVideoAudioControl>& control,
+    bool is_loop_continuation,
+    bool* out_tap_attached) {
+    if (out_tap_attached) *out_tap_attached = false;
+    if (!asset || !control) return nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSArray<AVAssetTrack*>* atracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+#pragma clang diagnostic pop
+    if (atracks.count == 0) return nil;
+
+    NSMutableArray<AVAudioMixInputParameters*>* params_list = [NSMutableArray arrayWithCapacity:atracks.count];
+    for (AVAssetTrack* track in atracks) {
+        auto* inst = new MacVideoAudioTapInstance();
+        inst->control = control;
+        inst->is_loop_continuation = is_loop_continuation;
+
+        MTAudioProcessingTapCallbacks callbacks{};
+        callbacks.version = kMTAudioProcessingTapCallbacksVersion_0;
+        callbacks.clientInfo = inst;
+        callbacks.init = mac_video_tap_init;
+        callbacks.finalize = mac_video_tap_finalize;
+        callbacks.prepare = mac_video_tap_prepare;
+        callbacks.unprepare = mac_video_tap_unprepare;
+        callbacks.process = mac_video_tap_process;
+
+        MTAudioProcessingTapRef tap = nullptr;
+        const OSStatus err = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap);
+        if (err != noErr || !tap) {
+            delete inst;
+            continue;
+        }
+        AVMutableAudioMixInputParameters* input_params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+        input_params.audioTapProcessor = tap;
+        CFRelease(tap);
+        [params_list addObject:input_params];
+    }
+    if (params_list.count == 0) return nil;
+    AVMutableAudioMix* mix = [AVMutableAudioMix audioMix];
+    mix.inputParameters = params_list;
+    if (out_tap_attached) *out_tap_attached = true;
+    return mix;
+}
+
 struct ZeroCopyVideoPlayerMac {
+    struct QueuedVideoItem {
+        AVPlayerItem* item = nil;
+        AVPlayerItemVideoOutput* output = nil;
+    };
+
     PrezentFeedbackRef feedback;
     AVQueuePlayer* player = nil;
+    AVURLAsset* cached_asset = nil;
     AVPlayerItem* item = nil;
+    AVPlayerItemVideoOutput* video_output = nil;
+    std::vector<QueuedVideoItem> queued_items;
+    std::shared_ptr<MacVideoAudioControl> audio_control = std::make_shared<MacVideoAudioControl>();
+    bool tap_attached = false;
+    bool has_audio = false;
+    bool system_muted = false;
+
     id loop_observer = nil;  // AVPlayerItemDidPlayToEndTime token
     id fail_observer = nil;  // AVPlayerItemFailedToPlayToEndTime token
     id stall_observer = nil; // AVPlayerItemPlaybackStalled token
     std::shared_ptr<std::atomic<bool>> eof_reached;   // set by loop_observer on item end
     std::shared_ptr<std::atomic<bool>> play_failed;   // set by fail_observer (which may fire after stop())
     std::shared_ptr<std::atomic<bool>> play_stalled;  // set by stall_observer, consumed by the next frame
-    AVPlayerItemVideoOutput* video_output = nil;
+    std::shared_ptr<std::atomic<int>> seek_state;     // 0=idle, 1=in_flight, 2=completed
+    bool has_pending_seek = false;
+    double pending_seek_sec = 0.0;
+
     CVMetalTextureCacheRef texture_cache = nullptr;
     MetalVideoFrame current_frame{};  // owns its CoreVideo backing: held across the loop seam and stalls
     std::string active_path;
@@ -1766,6 +2049,7 @@ struct ZeroCopyVideoPlayerMac {
     uint32_t video_height = 0;
     bool is_10bit_p010 = false;
     bool prefer_10bit = true;
+    bool prefers_10bit_source = false;
 
     // Tier 1.4: Foreground vs Background Transport State
     bool is_foreground = false;
@@ -1793,7 +2077,22 @@ struct ZeroCopyVideoPlayerMac {
         }
     }
 
-    void release_player() {
+    void detach_core() {
+        if (audio_control) {
+            audio_control->core.store(nullptr, std::memory_order_release);
+        }
+    }
+
+    void sync_audio_routing(PrezentEngine* core) {
+        if (!audio_control) return;
+        audio_control->core.store(core, std::memory_order_release);
+        if (core) {
+            audio_control->delay_ms.store(prezent_get_audio_output_delay_ms(core), std::memory_order_release);
+            audio_control->ndi_embed.store(prezent_get_audio_ndi_embed(core), std::memory_order_release);
+        }
+    }
+
+    void remove_item_observers() {
         if (loop_observer) {
             [[NSNotificationCenter defaultCenter] removeObserver:loop_observer];
             loop_observer = nil;
@@ -1806,16 +2105,125 @@ struct ZeroCopyVideoPlayerMac {
             [[NSNotificationCenter defaultCenter] removeObserver:stall_observer];
             stall_observer = nil;
         }
+    }
+
+    void bind_item_observers(AVPlayerItem* target_item) {
+        remove_item_observers();
+        if (!target_item) return;
+
+        std::shared_ptr<std::atomic<bool>> eof_flag = std::make_shared<std::atomic<bool>>(false);
+        eof_reached = eof_flag;
+        loop_observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                        object:target_item
+                         queue:nil
+                    usingBlock:^(__unused NSNotification* note) {
+                        eof_flag->store(true, std::memory_order_release);
+                    }];
+        std::shared_ptr<std::atomic<bool>> failed_flag = std::make_shared<std::atomic<bool>>(false);
+        play_failed = failed_flag;
+        fail_observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification
+                        object:target_item
+                         queue:nil
+                    usingBlock:^(__unused NSNotification* note) {
+                        failed_flag->store(true, std::memory_order_release);
+                    }];
+        std::shared_ptr<std::atomic<bool>> stalled_flag = std::make_shared<std::atomic<bool>>(false);
+        play_stalled = stalled_flag;
+        stall_observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVPlayerItemPlaybackStalledNotification
+                        object:target_item
+                         queue:nil
+                    usingBlock:^(__unused NSNotification* note) {
+                        stalled_flag->store(true, std::memory_order_release);
+                    }];
+    }
+
+    QueuedVideoItem make_player_item(AVURLAsset* asset, bool is_loop_continuation) {
+        QueuedVideoItem q{};
+        if (!asset) return q;
+        AVPlayerItem* pi = [AVPlayerItem playerItemWithAsset:asset];
+        // Bound forward RAM read-ahead to 2 seconds so 50–100 GB 4K/8K videos never hoard Unified Memory!
+        if (@available(macOS 10.12, *)) {
+            pi.preferredForwardBufferDuration = 2.0;
+        }
+        pi.canUseNetworkResourcesForLiveStreamingWhilePaused = NO;
+
+        // Native Apple Media Engine bi-planar P010 (10-bit HDR) or NV12 (8-bit 420v) with IOSurface + Metal zero-copy!
+        const OSType reqFmt = (prefer_10bit && prefers_10bit_source)
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        NSDictionary* attrs = @{
+            (NSString*)kCVPixelBufferPixelFormatTypeKey: @(reqFmt),
+            (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+        AVPlayerItemVideoOutput* vo = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
+        vo.suppressesPlayerRendering = YES;
+        [pi addOutput:vo];
+
+        if (has_audio) {
+            bool attached = false;
+            AVMutableAudioMix* mix = build_video_audio_mix(asset, audio_control, is_loop_continuation, &attached);
+            if (mix && attached) {
+                pi.audioMix = mix;
+                if (!is_loop_continuation) tap_attached = true;
+            }
+        }
+        q.item = pi;
+        q.output = vo;
+        return q;
+    }
+
+    bool can_use_gapless_queue() const {
+        return is_looping && trim_in_sec <= 0.001 && trim_out_sec <= 0.001 && cached_asset != nil;
+    }
+
+    void sync_loop_queue() {
+        if (!player || !item) return;
+        if (can_use_gapless_queue()) {
+            player.actionAtItemEnd = AVPlayerActionAtItemEndAdvance;
+            if (queued_items.size() < 2) {
+                QueuedVideoItem next_q = make_player_item(cached_asset, true);
+                if (next_q.item) {
+                    [player insertItem:next_q.item afterItem:item];
+                    queued_items.push_back(next_q);
+                }
+            }
+        } else {
+            player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+            while (queued_items.size() > 1) {
+                AVPlayerItem* extra = queued_items.back().item;
+                if (extra) [player removeItem:extra];
+                queued_items.pop_back();
+            }
+        }
+    }
+
+    void release_player() {
+        remove_item_observers();
         eof_reached.reset();
         play_failed.reset();
         play_stalled.reset();
+        seek_state.reset();
+        has_pending_seek = false;
+        pending_seek_sec = 0.0;
+        if (audio_control) {
+            audio_control->target_gain.store(0.0f, std::memory_order_release);
+            audio_control->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
         if (player) {
             [player pause];
             [player removeAllItems];
         }
+        queued_items.clear();
         video_output = nil;
         item = nil;
+        cached_asset = nil;
         player = nil;
+        tap_attached = false;
+        has_audio = false;
         active_path.clear();
     }
 
@@ -1831,6 +2239,7 @@ struct ZeroCopyVideoPlayerMac {
         video_width = 0;
         video_height = 0;
         is_10bit_p010 = false;
+        prefers_10bit_source = false;
         is_foreground = false;
         is_looping = true;
         user_paused = false;
@@ -1843,11 +2252,23 @@ struct ZeroCopyVideoPlayerMac {
         end_action_triggered = false;
     }
 
-    void apply_audio_state(bool system_mute) {
+    void apply_audio_state(bool sys_mute) {
+        system_muted = sys_mute;
+        const bool effectively_muted = (system_muted || user_muted);
+        const float desired_gain = effectively_muted ? 0.0f : volume;
+        if (audio_control) {
+            audio_control->target_gain.store(desired_gain, std::memory_order_release);
+        }
         if (player) {
-            if (std::abs(player.volume - volume) > 0.001f) player.volume = volume;
-            const BOOL target = (system_mute || user_muted) ? YES : NO;
-            if (player.muted != target) player.muted = target;
+            if (tap_attached) {
+                // Keep AVPlayer's hardware audio graph continuous & click-free; MTAudioProcessingTap ramps gain/mute smoothly!
+                if (std::abs(player.volume - 1.0f) > 0.001f) player.volume = 1.0f;
+                if (player.muted != NO) player.muted = NO;
+            } else {
+                if (std::abs(player.volume - volume) > 0.001f) player.volume = volume;
+                const BOOL target = effectively_muted ? YES : NO;
+                if (player.muted != target) player.muted = target;
+            }
         }
     }
 
@@ -1860,13 +2281,49 @@ struct ZeroCopyVideoPlayerMac {
         if (end_action_triggered) {
             end_action_triggered = false;
             seek(trim_in_sec);
+            return;
         }
-        if (player) [player play];
+        if (player) {
+            if (audio_control) audio_control->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+            if (!seek_state || seek_state->load(std::memory_order_acquire) == 0) {
+                [player play];
+            }
+        }
     }
 
     void pause() {
         user_paused = true;
-        if (player) [player pause];
+        if (player) {
+            [player pause];
+        }
+    }
+
+    void launch_seek(double target) {
+        if (!player) return;
+        if (audio_control) {
+            audio_control->last_loud_host_time.store(0.0, std::memory_order_release);
+            audio_control->last_loud_pts_sec.store(-1.0, std::memory_order_release);
+            audio_control->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
+        [player pause];
+
+        // Remove any pre-queued next-loop replica before seeking the current item; restored on completion.
+        while (queued_items.size() > 1) {
+            AVPlayerItem* extra = queued_items.back().item;
+            if (extra) [player removeItem:extra];
+            queued_items.pop_back();
+        }
+        player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+
+        std::shared_ptr<std::atomic<int>> ss = std::make_shared<std::atomic<int>>(1);
+        seek_state = ss;
+        const CMTime t = CMTimeMakeWithSeconds(target, 600);
+        [player seekToTime:t
+           toleranceBefore:kCMTimeZero
+            toleranceAfter:kCMTimeZero
+         completionHandler:^(__unused BOOL finished) {
+             ss->store(2, std::memory_order_release);
+         }];
     }
 
     void seek(double seconds) {
@@ -1874,25 +2331,30 @@ struct ZeroCopyVideoPlayerMac {
         if (duration_sec > 0.0) target = std::min(target, duration_sec);
         position_sec = target;
         end_action_triggered = false;
-        if (player) {
-            const CMTime t = CMTimeMakeWithSeconds(target, 600);
-            [player seekToTime:t toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-            if (!user_paused) [player play];
+        if (!player) return;
+        if (seek_state && seek_state->load(std::memory_order_acquire) == 1) {
+            pending_seek_sec = target;
+            has_pending_seek = true;
+            return;
         }
+        has_pending_seek = false;
+        launch_seek(target);
     }
 
     void set_volume(float vol) {
         volume = std::clamp(vol, 0.0f, 1.0f);
-        if (player) player.volume = volume;
+        apply_audio_state(system_muted);
     }
 
     void set_user_muted(bool m) {
         user_muted = m;
+        apply_audio_state(system_muted);
     }
 
     void set_loop(bool l) {
         is_looping = l;
         if (l) end_action_triggered = false;
+        sync_loop_queue();
     }
 
     void set_trim(double in_sec, double out_sec) {
@@ -1903,6 +2365,7 @@ struct ZeroCopyVideoPlayerMac {
         } else {
             trim_out_sec = 0.0;
         }
+        sync_loop_queue();
     }
 
     void set_end_action(uint8_t act) {
@@ -1911,7 +2374,16 @@ struct ZeroCopyVideoPlayerMac {
 
     bool is_playing() const {
         if (!player || user_paused || end_action_triggered) return false;
-        return player.rate > 0.0f || item.status == AVPlayerItemStatusUnknown;
+        return player.rate > 0.0f ||
+               player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate ||
+               item.status == AVPlayerItemStatusUnknown ||
+               (seek_state && seek_state->load(std::memory_order_acquire) != 0);
+    }
+
+    bool needs_present() const {
+        if (is_playing()) return true;
+        // Even while paused, keep presenting until an in-flight scrub seek finishes and renders its new frame.
+        return player && seek_state && seek_state->load(std::memory_order_acquire) != 0;
     }
 
     // The video cannot (or can no longer) be played: stop asking for continuous redraws, keep the last good
@@ -1926,7 +2398,7 @@ struct ZeroCopyVideoPlayerMac {
         failed = true;
     }
 
-    bool attach_prepared(id<MTLDevice> dev, const PreparedMacVideo& prep, bool enable_10bit) {
+    bool attach_prepared(id<MTLDevice> dev, const PreparedMacVideo& prep, bool enable_10bit, bool initial_system_muted = false) {
         // Keep `current_frame` from the previous video alive until the new clip produces its first
         // decoded frame so switching video loops never flashes the backdrop.
         release_player();
@@ -1940,6 +2412,8 @@ struct ZeroCopyVideoPlayerMac {
             init(dev);
         }
         prefer_10bit = enable_10bit;
+        prefers_10bit_source = prep.prefers_10bit;
+        has_audio = prep.has_audio;
         video_fps = prep.video_fps;
         video_width = prep.video_width;
         video_height = prep.video_height;
@@ -1951,90 +2425,94 @@ struct ZeroCopyVideoPlayerMac {
         is_looping = !prep.is_foreground;
         user_paused = false;
         user_muted = !prep.is_foreground;  // Foreground videos play with audio; background loops start quietly muted
+        system_muted = initial_system_muted;
         end_action = prep.end_action;
         end_action_triggered = false;
 
-        item = [AVPlayerItem playerItemWithAsset:prep.asset];
-        // Bound forward RAM read-ahead to 2 seconds so 50–100 GB 4K/8K videos never hoard Unified Memory!
-        if (@available(macOS 10.12, *)) {
-            item.preferredForwardBufferDuration = 2.0;
+        if (audio_control) {
+            audio_control->processed_frames.store(0, std::memory_order_relaxed);
+            audio_control->last_peak.store(0.0f, std::memory_order_relaxed);
+            audio_control->last_loud_host_time.store(0.0, std::memory_order_release);
+            audio_control->last_loud_pts_sec.store(-1.0, std::memory_order_release);
+            audio_control->target_gain.store((system_muted || user_muted) ? 0.0f : volume, std::memory_order_release);
+            audio_control->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
         }
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = NO;
 
-        // Native Apple Media Engine bi-planar P010 (10-bit HDR) or NV12 (8-bit 420v) with IOSurface + Metal zero-copy!
-        const OSType reqFmt = (enable_10bit && prep.prefers_10bit)
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        NSDictionary* attrs = @{
-            (NSString*)kCVPixelBufferPixelFormatTypeKey: @(reqFmt),
-            (NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
-            (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
-        };
-        video_output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
-        video_output.suppressesPlayerRendering = YES;
-        [item addOutput:video_output];
+        cached_asset = prep.asset;
+        QueuedVideoItem first_q = make_player_item(cached_asset, false);
+        item = first_q.item;
+        video_output = first_q.output;
+        queued_items.push_back(first_q);
 
         player = [AVQueuePlayer queuePlayerWithItems:@[item]];
-        player.volume = volume;
-        player.muted = user_muted ? YES : NO;
-        player.automaticallyWaitsToMinimizeStalling = NO;
-        player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+        // Keep automaticallyWaitsToMinimizeStalling = YES so AVFoundation aligns audio & VideoToolbox readiness.
+        player.automaticallyWaitsToMinimizeStalling = YES;
+        apply_audio_state(system_muted);
+        bind_item_observers(item);
+        sync_loop_queue();
 
-        std::shared_ptr<std::atomic<bool>> eof_flag = std::make_shared<std::atomic<bool>>(false);
-        eof_reached = eof_flag;
-        loop_observer = [[NSNotificationCenter defaultCenter]
-            addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
-                        object:item
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(__unused NSNotification* note) {
-                        eof_flag->store(true, std::memory_order_release);
-                    }];
-        // A file that turns out to be damaged part-way through never reaches DidPlayToEndTime.
-        std::shared_ptr<std::atomic<bool>> failed_flag = std::make_shared<std::atomic<bool>>(false);
-        play_failed = failed_flag;
-        fail_observer = [[NSNotificationCenter defaultCenter]
-            addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification
-                        object:item
-                         queue:nil
-                    usingBlock:^(__unused NSNotification* note) {
-                        failed_flag->store(true, std::memory_order_release);
-                    }];
-        // The disk / network share could not deliver data in time. Playback is resumed below (rate == 0).
-        std::shared_ptr<std::atomic<bool>> stalled_flag = std::make_shared<std::atomic<bool>>(false);
-        play_stalled = stalled_flag;
-        stall_observer = [[NSNotificationCenter defaultCenter]
-            addObserverForName:AVPlayerItemPlaybackStalledNotification
-                        object:item
-                         queue:nil
-                    usingBlock:^(__unused NSNotification* note) {
-                        stalled_flag->store(true, std::memory_order_release);
-                    }];
-        [player play];
         active_path = prep.path;
+        // With automaticallyWaitsToMinimizeStalling = YES, [player play] enters WaitingToPlayAtSpecifiedRate
+        // and aligns VideoToolbox + CoreAudio buffers atomically before advancing the clock from t=0.
+        [player play];
         return true;
     }
 
     bool load_looping_video(id<MTLDevice> dev, const std::string& path, bool enable_10bit = true) {
         const PreparedMacVideo prep = prepare_video_asset_background(path, enable_10bit, false, PREZENT_MEDIA_END_HOLD);
-        return attach_prepared(dev, prep, enable_10bit);
+        return attach_prepared(dev, prep, enable_10bit, system_muted);
     }
 
-    MetalVideoFrame acquire_current_frame(bool* out_got_new_frame = nullptr, bool* out_finished_nonlooping = nullptr) {
+    MetalVideoFrame acquire_current_frame(
+        bool* out_got_new_frame = nullptr,
+        bool* out_finished_nonlooping = nullptr,
+        double display_refresh_hz = 60.0) {
         if (out_got_new_frame) *out_got_new_frame = false;
         if (out_finished_nonlooping) *out_finished_nonlooping = false;
         if (!player || !video_output || !texture_cache) return current_frame;
+
+        // Gapless loop handoff: AVQueuePlayer advanced on the exact sample boundary to our pre-buffered next item.
+        if (can_use_gapless_queue() && player.currentItem != nil && player.currentItem != item && queued_items.size() >= 2 &&
+            player.currentItem == queued_items[1].item) {
+            queued_items.erase(queued_items.begin());
+            item = queued_items[0].item;
+            video_output = queued_items[0].output;
+            bind_item_observers(item);
+            sync_loop_queue();
+        }
+
         // A corrupt / unsupported item used to stay "active" forever with no frames and no error.
         if (item.status == AVPlayerItemStatusFailed || player.status == AVPlayerStatusFailed ||
-            play_failed->load(std::memory_order_acquire)) {
+            (play_failed && play_failed->load(std::memory_order_acquire))) {
             NSError* err = item.error ?: player.error;
             const std::string reason = err ? std::string([[err localizedDescription] UTF8String]) : std::string("playback stopped before the end");
             const std::string path = active_path;
             fail(path, reason.c_str(), true);
             return current_frame;
         }
-        if (play_stalled->exchange(false, std::memory_order_acq_rel) && feedback) {
+        if (play_stalled && play_stalled->exchange(false, std::memory_order_acq_rel) && feedback) {
             feedback->post("Video " + prezent_quoted_file_name(active_path) + " stalled (slow disk or network).");
         }
+
+        // 1. Handle completion-gated coalesced seeking (never let audio outrun VideoToolbox keyframe decode).
+        if (seek_state) {
+            const int st = seek_state->load(std::memory_order_acquire);
+            if (st == 2) {
+                seek_state->store(0, std::memory_order_release);
+                if (has_pending_seek) {
+                    const double next_target = pending_seek_sec;
+                    has_pending_seek = false;
+                    launch_seek(next_target);
+                } else {
+                    if (audio_control) audio_control->flush_epoch.fetch_add(1, std::memory_order_acq_rel);
+                    sync_loop_queue();
+                    if (!user_paused && !end_action_triggered) {
+                        [player play];
+                    }
+                }
+            }
+        }
+        const bool seeking = (seek_state && seek_state->load(std::memory_order_acquire) == 1);
 
         const CMTime cur_t = player.currentTime;
         if (CMTIME_IS_NUMERIC(cur_t)) {
@@ -2047,32 +2525,50 @@ struct ZeroCopyVideoPlayerMac {
             if (std::isfinite(d) && d > 0.0) duration_sec = d;
         }
 
-        // Enforce Trim-In / Trim-Out & End-of-Clip Looping vs Play-Once End Action
-        bool reached_end = eof_reached && eof_reached->exchange(false, std::memory_order_acq_rel);
-        if (!reached_end && !user_paused && !end_action_triggered &&
-            trim_out_sec > trim_in_sec + 0.1 && position_sec >= trim_out_sec) {
-            reached_end = true;
-        }
-        if (reached_end) {
-            if (is_looping) {
-                const CMTime target = CMTimeMakeWithSeconds(trim_in_sec, 600);
-                [player seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-                if (!user_paused) [player play];
-                position_sec = trim_in_sec;
-            } else if (!end_action_triggered) {
-                end_action_triggered = true;
-                [player pause];
-                if (out_finished_nonlooping) *out_finished_nonlooping = true;
+        // 2. Enforce Trim-In / Trim-Out & End-of-Clip Looping vs Play-Once End Action
+        if (!seeking) {
+            bool reached_end = eof_reached && eof_reached->exchange(false, std::memory_order_acq_rel);
+            if (!reached_end && !user_paused && !end_action_triggered &&
+                trim_out_sec > trim_in_sec + 0.1 && position_sec >= trim_out_sec) {
+                reached_end = true;
+            }
+            if (reached_end) {
+                if (is_looping) {
+                    if (!can_use_gapless_queue()) {
+                        launch_seek(trim_in_sec);
+                        position_sec = trim_in_sec;
+                    }
+                } else if (!end_action_triggered) {
+                    end_action_triggered = true;
+                    [player pause];
+                    if (out_finished_nonlooping) *out_finished_nonlooping = true;
+                }
             }
         }
 
-        // Resume only if the operator did not explicitly pause and clip has not finished play-once.
-        if (!user_paused && !end_action_triggered && player.rate == 0.0f && item.status == AVPlayerItemStatusReadyToPlay) {
+        // 3. Resume after sleep/wake or stall ONLY when paused unexpectedly (never while seeking or buffering).
+        if (!seeking && !user_paused && !end_action_triggered &&
+            player.rate == 0.0f && item.status == AVPlayerItemStatusReadyToPlay &&
+            player.timeControlStatus == AVPlayerTimeControlStatusPaused) {
             [player play];
         }
-        const CMTime now = [video_output itemTimeForHostTime:CACurrentMediaTime()];
-        if ([video_output hasNewPixelBufferForItemTime:now]) {
-            CVPixelBufferRef pb = [video_output copyPixelBufferForItemTime:now itemTimeForDisplay:nullptr];
+
+        // 5. Query the video frame aligned with the NEXT VSync scanout timestamp (eliminates 1-frame video lag).
+        const double lead_sec = (player.rate > 0.0f && display_refresh_hz >= 24.0 && display_refresh_hz <= 240.0)
+            ? (1.0 / display_refresh_hz) : 0.0;
+        CMTime query_t = [video_output itemTimeForHostTime:(CACurrentMediaTime() + lead_sec)];
+        bool has_new = [video_output hasNewPixelBufferForItemTime:query_t];
+        if (!has_new && (!has_delivered_frame || player.rate == 0.0f)) {
+            const CMTime fallback_t = (player.rate == 0.0f && CMTIME_IS_NUMERIC(cur_t))
+                ? cur_t
+                : [video_output itemTimeForHostTime:CACurrentMediaTime()];
+            if ([video_output hasNewPixelBufferForItemTime:fallback_t]) {
+                query_t = fallback_t;
+                has_new = true;
+            }
+        }
+        if (has_new) {
+            CVPixelBufferRef pb = [video_output copyPixelBufferForItemTime:query_t itemTimeForDisplay:nullptr];
             if (pb) {
                 bool is_p010 = false;
                 const MetalVideoFrame frame = prezent_wrap_pixel_buffer(texture_cache, pb, &is_p010);
@@ -2093,6 +2589,7 @@ struct ZeroCopyVideoPlayerMac {
     }
 
     ~ZeroCopyVideoPlayerMac() {
+        detach_core();
         stop();
         if (texture_cache) CFRelease(texture_cache);
     }
@@ -2491,6 +2988,8 @@ struct PrezentRenderer {
     ~PrezentRenderer() {
         alive->store(false, std::memory_order_release);
         stop_observing_screens();
+        video_player.detach_core();
+        video_player.stop();
         worship_pad_audio.stop();
         stage_worker.stop();
         drain_media_loader();
@@ -2941,7 +3440,7 @@ struct PrezentRenderer {
         return true;
     }
 
-    void consume_pending_async_media() {
+    void consume_pending_async_media(bool initial_system_muted) {
         LoadedStillTexture ready_still{};
         std::string ready_still_path;
         int64_t ready_still_mtime = 0;
@@ -2995,7 +3494,9 @@ struct PrezentRenderer {
         }
         if (apply_video) {
             // An unplayable file is recorded as failed inside attach_prepared (no player, no continuous redraw).
-            const bool attached = video_player.attach_prepared(device, ready_video, video_config.high_quality_10bit != 0);
+            video_player.sync_audio_routing(core);
+            const bool attached = video_player.attach_prepared(
+                device, ready_video, video_config.high_quality_10bit != 0, initial_system_muted);
             clear_still_on_video_frame = attached && (still_bg_tex != nil);
             media->in_flight.store(false, std::memory_order_release);
         }
@@ -3011,8 +3512,8 @@ struct PrezentRenderer {
         video_player.stop();
     }
 
-    void sync_media(const PrezentRenderSnapshot& snap) {
-        consume_pending_async_media();
+    void sync_media(const PrezentRenderSnapshot& snap, bool initial_system_muted) {
+        consume_pending_async_media(initial_system_muted);
         if (snap.media_revision == cached_media_revision) {
             // No answer for 10 s (unreachable network share, dying disk): the operator sees nothing happen.
             if (!slow_load_noticed && media->in_flight.load(std::memory_order_acquire) &&
@@ -3627,12 +4128,13 @@ struct PrezentRenderer {
             return PREZENT_ERR_INVALID_ARG;
         }
 
-        sync_media(snap);
+        const bool mute_video = snap.is_blackout || snap.is_logo_active ||
+                                (snap.active_layers_mask & PREZENT_LAYER_MEDIA) == 0;
+        sync_media(snap, mute_video);
         drain_remote_media_commands();
         sync_broadcast_and_audio(snap);
 
-        const bool mute_video = snap.is_blackout || snap.is_logo_active ||
-                                (snap.active_layers_mask & PREZENT_LAYER_MEDIA) == 0;
+        video_player.sync_audio_routing(core);
         video_player.apply_audio_state(mute_video);
 
         // 1. Decode Camera + Video ONCE per frame (shared across all simultaneous physical outputs + preview + recorder!)
@@ -3641,7 +4143,11 @@ struct PrezentRenderer {
             : MetalVideoFrame{};
         bool video_got_new_frame = false;
         bool video_finished_nonlooping = false;
-        const MetalVideoFrame video_frame = video_player.acquire_current_frame(&video_got_new_frame, &video_finished_nonlooping);
+        const double effective_hz = (video_config.target_refresh_hz > 0)
+            ? static_cast<double>(video_config.target_refresh_hz)
+            : display_refresh_hz;
+        const MetalVideoFrame video_frame = video_player.acquire_current_frame(
+            &video_got_new_frame, &video_finished_nonlooping, effective_hz);
         if (video_got_new_frame && clear_still_on_video_frame) {
             still_bg_tex = nil;
             still_bg_w = 0;
@@ -3979,7 +4485,7 @@ bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) tr
     if (!renderer) return false;
     if (renderer->media->in_flight.load(std::memory_order_acquire)) return true;
     if (renderer->stage_worker.has_work_or_ready()) return true;
-    if (!renderer->video_player.active_path.empty() && renderer->video_player.is_playing()) return true;
+    if (!renderer->video_player.active_path.empty() && renderer->video_player.needs_present()) return true;
     // Also while the camera is still starting, interrupted or being retried: its frames arrive from another
     // queue, so only a running loop shows them the moment it (re)appears. A lost camera costs a plain present.
     if (renderer->camera_wanted) return true;
@@ -4156,7 +4662,6 @@ PrezentStatus prezent_render_media_set_volume(PrezentRenderer* renderer, float v
 PrezentStatus prezent_render_media_set_muted(PrezentRenderer* renderer, bool muted) try {
     if (!renderer) return PREZENT_ERR_INVALID_ARG;
     renderer->video_player.set_user_muted(muted);
-    renderer->video_player.apply_audio_state(false);
     renderer->last_telemetry_publish_time = 0.0;
     renderer->publish_core_media_telemetry();
     return PREZENT_OK;
