@@ -2,6 +2,7 @@
 #import "av_audio_sync.hpp"
 #import "hap_decoder.hpp"
 #import "overlay_cache.hpp"
+#import "test_pattern_generator.hpp"
 
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
@@ -2798,9 +2799,70 @@ struct PrezentRenderer {
     uint64_t stage_tex_hash = 0;
     id<MTLTexture> stage_active_tex = nil;
 
+    // Broadcast Projector Alignment & Test Pattern State + Cached GPU Textures
+    struct ScreenPatternSetting {
+        int32_t pattern = PREZENT_TEST_PATTERN_NONE;
+        std::string custom_path;
+    };
+    struct CachedTestPatternTex {
+        std::string key;
+        id<MTLTexture> tex = nil;
+    };
+    ScreenPatternSetting global_test_pattern{};
+    std::unordered_map<std::string, ScreenPatternSetting> screen_test_patterns;
+    std::unordered_map<std::string, CachedTestPatternTex> test_pattern_tex_cache;
+    std::vector<uint8_t> test_pattern_scratch_rgba;
+
+    void clear_test_pattern_cache() {
+        test_pattern_tex_cache.clear();
+        std::vector<uint8_t>().swap(test_pattern_scratch_rgba);
+    }
+
+    ScreenPatternSetting resolve_test_pattern_for_screen(const std::string& screen_id) const {
+        if (!screen_id.empty()) {
+            if (auto it = screen_test_patterns.find(screen_id); it != screen_test_patterns.end()) {
+                return it->second;
+            }
+        }
+        return global_test_pattern;
+    }
+
+    id<MTLTexture> acquire_test_pattern_texture(
+        const std::string& screen_id,
+        const ScreenPatternSetting& setting,
+        uint32_t target_w,
+        uint32_t target_h) {
+        if (!device || setting.pattern == PREZENT_TEST_PATTERN_NONE) return nil;
+        const uint32_t w = std::clamp<uint32_t>(target_w > 0 ? target_w : 1920u, 320u, 3840u);
+        const uint32_t h = std::clamp<uint32_t>(target_h > 0 ? target_h : 1080u, 180u, 2160u);
+        const std::string slot_id = screen_id.empty() ? std::string("screen_main") : screen_id;
+        const std::string key = std::to_string(setting.pattern) + "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + slot_id + "|" + setting.custom_path;
+        if (auto it = test_pattern_tex_cache.find(slot_id); it != test_pattern_tex_cache.end() && it->second.key == key && it->second.tex != nil) {
+            return it->second.tex;
+        }
+
+        id<MTLTexture> tex = nil;
+        if (setting.pattern == PREZENT_TEST_PATTERN_CUSTOM_IMAGE) {
+            if (!setting.custom_path.empty()) {
+                const LoadedStillTexture loaded = load_still_image_texture(device, setting.custom_path);
+                tex = loaded.tex;
+            }
+        } else {
+            if (prezent::calibration::generate_test_pattern_rgba(
+                    setting.pattern, w, h, slot_id.c_str(), test_pattern_scratch_rgba)) {
+                tex = new_overlay_texture(device, w, h, test_pattern_scratch_rgba.data(), static_cast<size_t>(w) * 4u);
+            }
+        }
+        if (tex) {
+            test_pattern_tex_cache[slot_id] = CachedTestPatternTex{key, tex};
+        }
+        return tex;
+    }
+
     void overlay_cache_clear() {
         overlay_cache.clear();
         overlay_cache_tick = 0;
+        clear_test_pattern_cache();
         stage_worker.reset_pending();
         for (uint32_t i = 0; i < kStageTexRingCount; ++i) stage_tex_ring[i] = nil;
         stage_tex_slot = 0;
@@ -4204,6 +4266,28 @@ struct PrezentRenderer {
             }
             if (target.role == "stage") {
                 has_stage_output = true;
+                const ScreenPatternSetting st_pat = resolve_test_pattern_for_screen(target.screen_id);
+                id<MTLTexture> st_pat_tex = nil;
+                if (!snap.is_blackout && st_pat.pattern != PREZENT_TEST_PATTERN_NONE) {
+                    const CGSize dsz = target.layer.drawableSize;
+                    st_pat_tex = acquire_test_pattern_texture(
+                        target.screen_id, st_pat,
+                        static_cast<uint32_t>(std::max(1.0, dsz.width)),
+                        static_cast<uint32_t>(std::max(1.0, dsz.height)));
+                }
+                if (st_pat_tex != nil) {
+                    PrezentRenderSnapshot pat_snap{};
+                    pat_snap.active_layers_mask = PREZENT_LAYER_MEDIA;
+                    pat_snap.is_blackout = false;
+                    const MetalVideoFrame pat_vf{st_pat_tex, nil, false, nil};
+                    prezent_get_screen_warp(core, target.screen_id.c_str(), &target.warp);
+                    const bool ok = render_to_layer(
+                        target.layer, target.in_flight_sem, target.pacing,
+                        pat_snap, target.warp, empty_vf, pat_vf, false,
+                        nil, nil, 1.0f);
+                    outputs_ok = ok && outputs_ok;
+                    continue;
+                }
                 PrezentStageSnapshot st_snap{};
                 if (prezent_get_stage_snapshot(core, &st_snap) == PREZENT_OK) {
                     const uint64_t sh = stage_snapshot_hash(st_snap);
@@ -4248,16 +4332,37 @@ struct PrezentRenderer {
                     scr_snap = snap;
                 }
                 prezent_get_screen_warp(core, target.screen_id.c_str(), &target.warp);
-                float scr_alpha = 1.0f;
-                const bool scr_overlay_ok = update_screen_overlay(
-                    scr_snap, target.cached_revision, target.has_presented_slide, target.transition_active,
-                    target.prev_slide_tex, target.cached_slide_tex, target.transition_start, target.transition_duration_sec, scr_alpha);
-                overlay_ok = overlay_ok && scr_overlay_ok;
-                const bool ok = render_to_layer(
-                    target.layer, target.in_flight_sem, target.pacing,
-                    scr_snap, target.warp, camera_frame, media_frame, media_is_ycocg,
-                    target.cached_slide_tex, target.prev_slide_tex, scr_alpha);
-                outputs_ok = ok && outputs_ok;
+                const ScreenPatternSetting scr_pat = resolve_test_pattern_for_screen(target.screen_id);
+                id<MTLTexture> scr_pat_tex = nil;
+                if (!scr_snap.is_blackout && scr_pat.pattern != PREZENT_TEST_PATTERN_NONE) {
+                    const CGSize dsz = target.layer.drawableSize;
+                    scr_pat_tex = acquire_test_pattern_texture(
+                        target.screen_id, scr_pat,
+                        static_cast<uint32_t>(std::max(1.0, dsz.width)),
+                        static_cast<uint32_t>(std::max(1.0, dsz.height)));
+                }
+                if (scr_pat_tex != nil) {
+                    PrezentRenderSnapshot pat_snap{};
+                    pat_snap.active_layers_mask = PREZENT_LAYER_MEDIA;
+                    pat_snap.is_blackout = false;
+                    const MetalVideoFrame pat_vf{scr_pat_tex, nil, false, nil};
+                    const bool ok = render_to_layer(
+                        target.layer, target.in_flight_sem, target.pacing,
+                        pat_snap, target.warp, empty_vf, pat_vf, false,
+                        nil, nil, 1.0f);
+                    outputs_ok = ok && outputs_ok;
+                } else {
+                    float scr_alpha = 1.0f;
+                    const bool scr_overlay_ok = update_screen_overlay(
+                        scr_snap, target.cached_revision, target.has_presented_slide, target.transition_active,
+                        target.prev_slide_tex, target.cached_slide_tex, target.transition_start, target.transition_duration_sec, scr_alpha);
+                    overlay_ok = overlay_ok && scr_overlay_ok;
+                    const bool ok = render_to_layer(
+                        target.layer, target.in_flight_sem, target.pacing,
+                        scr_snap, target.warp, camera_frame, media_frame, media_is_ycocg,
+                        target.cached_slide_tex, target.prev_slide_tex, scr_alpha);
+                    outputs_ok = ok && outputs_ok;
+                }
             }
         }
         if (has_stage_output || ndi_screen_id == "screen_stage") {
@@ -4270,10 +4375,26 @@ struct PrezentRenderer {
             if (CGDisplayIsAsleep(CGMainDisplayID())) {
                 outputs_ok = false;
             } else {
-                outputs_ok = render_to_layer(
-                    prev, preview_in_flight_sem, preview_pacing,
-                    snap, cached_warp, camera_frame, media_frame, media_is_ycocg,
-                    cached_slide_tex, prev_slide_tex, preview_alpha) && outputs_ok;
+                const std::string prev_sid(snap.screen_id[0] ? snap.screen_id : "screen_main");
+                const ScreenPatternSetting prev_pat = resolve_test_pattern_for_screen(prev_sid);
+                id<MTLTexture> prev_pat_tex = (!snap.is_blackout && prev_pat.pattern != PREZENT_TEST_PATTERN_NONE)
+                    ? acquire_test_pattern_texture(prev_sid, prev_pat, 1920u, 1080u)
+                    : nil;
+                if (prev_pat_tex != nil) {
+                    PrezentRenderSnapshot pat_snap{};
+                    pat_snap.active_layers_mask = PREZENT_LAYER_MEDIA;
+                    pat_snap.is_blackout = false;
+                    const MetalVideoFrame pat_vf{prev_pat_tex, nil, false, nil};
+                    outputs_ok = render_to_layer(
+                        prev, preview_in_flight_sem, preview_pacing,
+                        pat_snap, cached_warp, empty_vf, pat_vf, false,
+                        nil, nil, 1.0f) && outputs_ok;
+                } else {
+                    outputs_ok = render_to_layer(
+                        prev, preview_in_flight_sem, preview_pacing,
+                        snap, cached_warp, camera_frame, media_frame, media_is_ycocg,
+                        cached_slide_tex, prev_slide_tex, preview_alpha) && outputs_ok;
+                }
             }
         }
 
@@ -4740,6 +4861,70 @@ int32_t prezent_render_list_displays(const PrezentRenderer* renderer, PrezentRen
         return n;
     }
 } catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return 0; }
+
+PrezentStatus prezent_render_set_test_pattern(
+    PrezentRenderer* renderer,
+    const char* screen_id,
+    int32_t pattern,
+    const char* custom_image_path) try {
+    if (!renderer) return PREZENT_ERR_INVALID_ARG;
+    if (pattern < PREZENT_TEST_PATTERN_NONE || pattern > PREZENT_TEST_PATTERN_CUSTOM_IMAGE) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    const std::string cpath = (custom_image_path && custom_image_path[0]) ? std::string(custom_image_path) : std::string();
+    if (pattern == PREZENT_TEST_PATTERN_CUSTOM_IMAGE && cpath.empty()) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    if (!screen_id || screen_id[0] == '\0') {
+        renderer->global_test_pattern = PrezentRenderer::ScreenPatternSetting{pattern, cpath};
+        renderer->screen_test_patterns.clear();
+    } else {
+        const std::string sid(screen_id);
+        if (pattern == PREZENT_TEST_PATTERN_NONE) {
+            renderer->screen_test_patterns.erase(sid);
+            if (renderer->global_test_pattern.pattern != PREZENT_TEST_PATTERN_NONE) {
+                renderer->screen_test_patterns[sid] = PrezentRenderer::ScreenPatternSetting{PREZENT_TEST_PATTERN_NONE, {}};
+            }
+        } else {
+            renderer->screen_test_patterns[sid] = PrezentRenderer::ScreenPatternSetting{pattern, cpath};
+        }
+    }
+    if (renderer->global_test_pattern.pattern == PREZENT_TEST_PATTERN_NONE && renderer->screen_test_patterns.empty()) {
+        renderer->clear_test_pattern_cache();
+    }
+    renderer->rendered_state_revision = UINT64_MAX;
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
+
+int32_t prezent_render_get_test_pattern(
+    const PrezentRenderer* renderer,
+    const char* screen_id) try {
+    if (!renderer) return PREZENT_TEST_PATTERN_NONE;
+    if (!screen_id || screen_id[0] == '\0') {
+        return renderer->global_test_pattern.pattern;
+    }
+    return renderer->resolve_test_pattern_for_screen(std::string(screen_id)).pattern;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_TEST_PATTERN_NONE; }
+
+PrezentStatus prezent_render_export_test_pattern_png(
+    int32_t pattern,
+    uint32_t width,
+    uint32_t height,
+    const char* label,
+    const char* out_png_path) try {
+    if (!out_png_path || out_png_path[0] == '\0') return PREZENT_ERR_INVALID_ARG;
+    if (pattern < PREZENT_TEST_PATTERN_ALIGNMENT_GRID || pattern > PREZENT_TEST_PATTERN_SAFE_AREAS) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    std::vector<uint8_t> rgba;
+    if (!prezent::calibration::generate_test_pattern_rgba(pattern, width, height, label, rgba)) {
+        return PREZENT_ERR_INVALID_ARG;
+    }
+    if (!prezent::calibration::write_rgba_png(std::string(out_png_path), width, height, rgba.data())) {
+        return PREZENT_ERR_IO;
+    }
+    return PREZENT_OK;
+} catch (...) { std::fprintf(stderr, "[prezent-engine] %s: caught exception\n", __func__); return PREZENT_ERR_INTERNAL; }
 
 #ifdef PREZENT_ENABLE_TEST_HOOKS
 // ---- Test-only entry points: declared by engine/tests, deliberately absent from prezent_render_c.h ----

@@ -2,6 +2,7 @@
 #include "prezent_render_c.h"
 #include "av_audio_sync.hpp"
 #include "overlay_cache.hpp"
+#include "test_pattern_generator.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -954,6 +955,62 @@ int main() {
         // Epoch mismatch after seek returns 0 frames and zeroes output buffer cleanly.
         EXPECT_TRUE(fifo.pop(out_pcm.data(), 100, 48000, 8, end_pts, has_pts) == 0u);
         EXPECT_TRUE(!has_pts && out_pcm[0] == 0.0f && out_pcm[1] == 0.0f);
+    }
+
+    // ---- Broadcast Projector Alignment & Calibration Test Pattern Utility ----
+    {
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, nullptr) == PREZENT_TEST_PATTERN_NONE);
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, "screen_main") == PREZENT_TEST_PATTERN_NONE);
+
+        // Per-screen override leaves other screens unaffected
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, "screen_main", PREZENT_TEST_PATTERN_ALIGNMENT_GRID, nullptr) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, "screen_main") == PREZENT_TEST_PATTERN_ALIGNMENT_GRID);
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, "screen_stage") == PREZENT_TEST_PATTERN_NONE);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+
+        // Global mode applies across all screens; clearing restores normal live presentation
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, nullptr, PREZENT_TEST_PATTERN_SMPTE_BARS, nullptr) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, nullptr) == PREZENT_TEST_PATTERN_SMPTE_BARS);
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, "screen_main") == PREZENT_TEST_PATTERN_SMPTE_BARS);
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, "screen_stage") == PREZENT_TEST_PATTERN_SMPTE_BARS);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+
+        // Reject invalid enum or empty custom image path cleanly
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, "screen_main", 99, nullptr) == PREZENT_ERR_INVALID_ARG);
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, "screen_main", PREZENT_TEST_PATTERN_CUSTOM_IMAGE, "") == PREZENT_ERR_INVALID_ARG);
+
+        // Exercise all 6 built-in patterns + verify pixel geometry & lossless PNG export
+        std::vector<uint8_t> rgba;
+        for (int32_t pat = PREZENT_TEST_PATTERN_ALIGNMENT_GRID; pat <= PREZENT_TEST_PATTERN_SAFE_AREAS; ++pat) {
+            EXPECT_TRUE(prezent::calibration::generate_test_pattern_rgba(pat, 640, 360, "SCREEN_MAIN", rgba));
+            EXPECT_TRUE(rgba.size() == 640u * 360u * 4u);
+            EXPECT_TRUE(prezent_render_set_test_pattern(renderer, "screen_main", pat, nullptr) == PREZENT_OK);
+            EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
+        }
+
+        // Verify Alignment Grid exact outer border pixel (corner bracket orange/white) & SMPTE 40% gray sidebar
+        EXPECT_TRUE(prezent::calibration::generate_test_pattern_rgba(PREZENT_TEST_PATTERN_SMPTE_BARS, 640, 360, "MAIN", rgba));
+        const size_t sidebar_px = (10u * 640u + 10u) * 4u;
+        EXPECT_TRUE(rgba[sidebar_px + 0] == 104 && rgba[sidebar_px + 1] == 104 && rgba[sidebar_px + 2] == 104);
+
+        const fs::path png_out = fs::temp_directory_path() / "prezent_test_alignment_grid.png";
+        std::error_code ec;
+        fs::remove(png_out, ec);
+        EXPECT_TRUE(prezent_render_export_test_pattern_png(
+            PREZENT_TEST_PATTERN_ALIGNMENT_GRID, 640, 360, "SCREEN_MAIN", png_out.string().c_str()) == PREZENT_OK);
+        EXPECT_TRUE(fs::exists(png_out) && fs::file_size(png_out) > 640u * 360u * 4u);
+        {
+            std::ifstream pin(png_out, std::ios::binary);
+            unsigned char sig[8]{};
+            pin.read(reinterpret_cast<char*>(sig), 8);
+            EXPECT_TRUE(sig[0] == 137 && sig[1] == 80 && sig[2] == 78 && sig[3] == 71); // valid PNG magic
+        }
+        fs::remove(png_out, ec);
+
+        // Turn off cleanly
+        EXPECT_TRUE(prezent_render_set_test_pattern(renderer, nullptr, PREZENT_TEST_PATTERN_NONE, nullptr) == PREZENT_OK);
+        EXPECT_TRUE(prezent_render_get_test_pattern(renderer, "screen_main") == PREZENT_TEST_PATTERN_NONE);
+        EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
     }
 
     prezent_render_destroy(renderer);

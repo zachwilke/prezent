@@ -1719,7 +1719,8 @@ public sealed partial class MainWindow : Window
                 MoveOpenAudienceOutput();
             },
             toggleAudienceOutput: () => _vm.ToggleAudienceOutput(_vm.IsAudienceOutputOpen ? -1 : ResolveAudienceDisplayIndex(_vm.ListDisplays())),
-            showNotice: ShowNotice);
+            showNotice: ShowNotice,
+            ownerHwnd: WinRT.Interop.WindowNative.GetWindowHandle(this));
 
         var videoInToggle = new ToggleSwitch { Header = "Enable Live Camera / Video Input (Layer 2)", IsOn = _vm.GetBroadcastStatus().LiveVideoInputEnabled != 0 };
         videoInToggle.Toggled += (_, _) => _vm.SetLiveVideoInputEnabled(videoInToggle.IsOn);

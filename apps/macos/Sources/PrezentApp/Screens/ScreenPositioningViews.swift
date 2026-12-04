@@ -938,6 +938,15 @@ public struct OutputGeometryStageView: View {
     @State private var isPanningQuad: Bool = false
     @State private var showCalibrationMesh: Bool = true
     @State private var lastGpuCommitAt: CFTimeInterval = 0
+    @State private var testPatternAllScreens: Bool = false
+
+    private var selectedScreenName: String {
+        store.screens.first(where: { $0.id == selectedScreenId })?.name ?? "Main Sanctuary"
+    }
+
+    private var activeTestPattern: PrezentTestPatternKind {
+        testPatternAllScreens ? store.globalTestPattern : store.activeTestPattern(for: selectedScreenId)
+    }
 
     public init(
         store: EngineStore,
@@ -972,6 +981,8 @@ public struct OutputGeometryStageView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             topControlBar
+
+            testPatternCalibrationStrip
 
             // Interactive 16:9 Optical Projection Stage
             GeometryReader { geo in
@@ -1057,6 +1068,37 @@ public struct OutputGeometryStageView: View {
                         .shadow(color: Color.black.opacity(0.28), radius: 8, y: 3)
                         .position(x: geo.size.width * 0.5, y: 18)
                         .allowsHitTesting(false)
+                    }
+
+                    // Top-right active calibration live badge + 1-click turn-off safety kill switch
+                    let livePattern = store.activeTestPattern(for: selectedScreenId)
+                    if livePattern != .off {
+                        Button(action: {
+                            store.clearAllTestPatterns()
+                        }) {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                                    .frame(width: 6, height: 6)
+                                Text("LIVE: \(livePattern.shortLabel.uppercased())")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.white.opacity(0.85))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color(red: 0.72, green: 0.34, blue: 0.06).opacity(0.92))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(BrandTokens.Semantic.scriptureAmber.swiftUIColor.opacity(0.85), lineWidth: 1))
+                            .shadow(color: Color.black.opacity(0.32), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Test pattern is live on output — click to clear all test patterns")
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.top, 7)
+                        .padding(.trailing, 10)
                     }
                 }
                 .coordinateSpace(name: "geometryStage")
@@ -1234,6 +1276,188 @@ public struct OutputGeometryStageView: View {
         }
     }
 
+    // MARK: Projector Alignment & Broadcast Calibration Utility Strip
+
+    private var testPatternCalibrationStrip: some View {
+        let currentPattern = activeTestPattern
+        let targetScreenId: String? = testPatternAllScreens ? nil : selectedScreenId
+        let exportCandidate: PrezentTestPatternKind = currentPattern.isProcedural ? currentPattern : .alignmentGrid
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Image(systemName: "scope")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(store.hasAnyActiveTestPattern
+                        ? BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                        : palette.accentPrimary.swiftUIColor)
+
+                Text("Projector Calibration")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(palette.textPrimary.swiftUIColor)
+
+                // Scope toggle: This Screen vs All Screens
+                HStack(spacing: 2) {
+                    scopePill(title: "This Screen", active: !testPatternAllScreens) {
+                        testPatternAllScreens = false
+                    }
+                    scopePill(title: "All Screens", active: testPatternAllScreens) {
+                        testPatternAllScreens = true
+                    }
+                }
+                .padding(2)
+                .background(palette.surfaceCanvas.swiftUIColor)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(palette.borderSubtle.swiftUIColor, lineWidth: 1)
+                )
+
+                Spacer()
+
+                // Export lossless calibration chart PNG utility
+                Menu {
+                    Button("Export \(exportCandidate.title) — 1920×1080 (Full HD)") {
+                        store.promptExportTestPatternPNG(
+                            pattern: exportCandidate,
+                            width: 1920,
+                            height: 1080,
+                            screenLabel: selectedScreenName.uppercased()
+                        )
+                    }
+                    Button("Export \(exportCandidate.title) — 3840×2160 (4K UHD)") {
+                        store.promptExportTestPatternPNG(
+                            pattern: exportCandidate,
+                            width: 3840,
+                            height: 2160,
+                            screenLabel: selectedScreenName.uppercased()
+                        )
+                    }
+                    Button("Export \(exportCandidate.title) — 1280×720 (HD)") {
+                        store.promptExportTestPatternPNG(
+                            pattern: exportCandidate,
+                            width: 1280,
+                            height: 720,
+                            screenLabel: selectedScreenName.uppercased()
+                        )
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Export PNG")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundColor(palette.textSecondary.swiftUIColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(palette.surfaceCanvas.swiftUIColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(palette.borderSubtle.swiftUIColor, lineWidth: 1)
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Export the current calibration test pattern as a lossless 1080p or 4K PNG")
+
+                if store.hasAnyActiveTestPattern {
+                    Button(action: { store.clearAllTestPatterns() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("Clear Pattern")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(red: 0.78, green: 0.34, blue: 0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Immediately turn off all active calibration test patterns across every screen")
+                }
+            }
+
+            // Industry-standard test pattern pill selector
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(PrezentTestPatternKind.allCases) { kind in
+                        let selected = (currentPattern == kind)
+                        let isLiveSelected = selected && kind != .off
+                        Button(action: {
+                            if kind == .customImage {
+                                store.promptChooseCustomTestPatternImage(screenId: targetScreenId)
+                            } else if selected && kind != .off {
+                                store.setTestPattern(.off, screenId: targetScreenId)
+                            } else {
+                                store.setTestPattern(kind, screenId: targetScreenId)
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: kind.icon)
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(kind.shortLabel)
+                                    .font(.system(size: 10.5, weight: selected ? .bold : .medium))
+                            }
+                            .foregroundColor(
+                                isLiveSelected
+                                    ? Color(red: 0.06, green: 0.07, blue: 0.10)
+                                    : (selected ? palette.textPrimary.swiftUIColor : palette.textSecondary.swiftUIColor)
+                            )
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                isLiveSelected
+                                    ? BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                                    : (selected ? palette.surfacePanel.swiftUIColor : palette.surfaceCanvas.swiftUIColor)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(
+                                        isLiveSelected
+                                            ? BrandTokens.Semantic.scriptureAmber.swiftUIColor
+                                            : (selected ? palette.accentPrimary.swiftUIColor.opacity(0.6) : palette.borderSubtle.swiftUIColor),
+                                        lineWidth: 1
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help(kind.tooltip)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(palette.surfacePanel.swiftUIColor.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(
+                    store.hasAnyActiveTestPattern
+                        ? BrandTokens.Semantic.scriptureAmber.swiftUIColor.opacity(0.55)
+                        : palette.borderSubtle.swiftUIColor,
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private func scopePill(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: active ? .semibold : .medium))
+                .foregroundColor(active ? palette.textPrimary.swiftUIColor : palette.textMuted.swiftUIColor)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(active ? palette.surfacePanel.swiftUIColor : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: Frame Mapping
 
     private func computeOutputFrameRect(in size: CGSize) -> CGRect {
@@ -1393,14 +1617,26 @@ public struct OutputGeometryStageView: View {
         }
         .allowsHitTesting(false)
 
-        // Miniature live slide text centered inside the warped quad
+        // Miniature live slide text (or active test pattern indicator) centered inside the warped quad
         let approxW = max(60, hypot(pTR.x - pTL.x, pTR.y - pTL.y) * 0.78)
+        let quadPattern = store.activeTestPattern(for: selectedScreenId)
         VStack(spacing: 3) {
-            Text(samplePreviewHeadline)
-                .font(.system(size: min(14, max(9.5, approxW * 0.055)), weight: .bold))
-                .foregroundColor(.white.opacity(0.92))
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
+            if quadPattern != .off {
+                HStack(spacing: 4) {
+                    Image(systemName: quadPattern.icon)
+                        .font(.system(size: 10, weight: .bold))
+                    Text(quadPattern.title.uppercased())
+                        .font(.system(size: min(11.5, max(8.5, approxW * 0.044)), weight: .bold, design: .monospaced))
+                }
+                .foregroundColor(BrandTokens.Semantic.scriptureAmber.swiftUIColor)
+                .lineLimit(1)
+            } else {
+                Text(samplePreviewHeadline)
+                    .font(.system(size: min(14, max(9.5, approxW * 0.055)), weight: .bold))
+                    .foregroundColor(.white.opacity(0.92))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
             Text("Drag interior to move · Corners to keystone")
                 .font(.system(size: 9, weight: .medium))
                 .foregroundColor(Color.white.opacity(0.45))

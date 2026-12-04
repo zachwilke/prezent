@@ -242,6 +242,43 @@ PREZENT_ENGINE_API PrezentStatus prezent_render_get_media_transport_state(
     const PrezentRenderer* renderer,
     PrezentMediaTransportState* out_state);
 
+/* ---- Broadcast Projector Alignment & Screen Calibration Test Pattern Utility ---- */
+
+typedef enum PrezentTestPattern {
+    PREZENT_TEST_PATTERN_NONE           = 0,
+    PREZENT_TEST_PATTERN_ALIGNMENT_GRID = 1, /* 16:9 Keystone Grid, Aspect Circle, Diagonals, Safe Zones & Corner Labels */
+    PREZENT_TEST_PATTERN_SMPTE_BARS     = 2, /* Rec.709 SMPTE RP 219 HD Color Bars + PLUGE + Luminance Ramp */
+    PREZENT_TEST_PATTERN_EDGE_BLEND     = 3, /* Multi-Projector Overlap Rulers (0-50%), Phase Chevrons & 50% Gamma Field */
+    PREZENT_TEST_PATTERN_FOCUS_LED_MAP  = 4, /* 1px/2px Optical Lens Focus Gratings + Numbered LED Cabinet Tile Grid */
+    PREZENT_TEST_PATTERN_GRAYSCALE_RGB  = 5, /* 16-Step Luminance Ramp + Primary/Secondary Color Purity Patches */
+    PREZENT_TEST_PATTERN_SAFE_AREAS     = 6, /* Broadcast Action/Title Safe, 4:3, 2.39:1 Scope, Thirds & Lower-Third Band */
+    PREZENT_TEST_PATTERN_CUSTOM_IMAGE   = 7  /* Custom user-supplied PNG/JPG calibration chart or LED wall pixel map */
+} PrezentTestPattern;
+
+/* Projects a calibration test pattern through the live screen warp / edge-blend / LED crop pipeline.
+ * Pass `screen_id == NULL` or `""` to apply globally across ALL screens (including Preview).
+ * Pass a specific `screen_id` (e.g. "screen_main", "screen_stage") to override that screen only.
+ * `custom_image_path` is used only when `pattern == PREZENT_TEST_PATTERN_CUSTOM_IMAGE`. */
+PREZENT_ENGINE_API PrezentStatus prezent_render_set_test_pattern(
+    PrezentRenderer* renderer,
+    const char* screen_id,
+    int32_t pattern,
+    const char* custom_image_path);
+
+/* Returns the active PrezentTestPattern enum value for `screen_id` (NULL/"" queries global setting). */
+PREZENT_ENGINE_API int32_t prezent_render_get_test_pattern(
+    const PrezentRenderer* renderer,
+    const char* screen_id);
+
+/* Exports any built-in calibration test pattern (1..6) as a lossless RGBA PNG at `width`x`height`
+ * for USB sticks, LED wall processors (Novastar/Brompton), or hardware switchers (ATEM). */
+PREZENT_ENGINE_API PrezentStatus prezent_render_export_test_pattern_png(
+    int32_t pattern,
+    uint32_t width,
+    uint32_t height,
+    const char* label,
+    const char* out_png_path);
+
 #ifdef __cplusplus
 }
 #endif

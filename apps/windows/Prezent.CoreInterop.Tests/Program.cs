@@ -310,6 +310,48 @@ using (var gpuVm = new EngineViewModel(":memory:", enableGpuRenderer: true))
         gpuVm.SetActiveMediaBackground(Path.Combine(Path.GetTempPath(), $"prezent_cs_missing_{Guid.NewGuid():N}.png"));
         for (int i = 0; i < 20; ++i) { gpuVm.PresentGpuFrame(); gpuVm.RefreshStatus(); Thread.Sleep(10); }
         Console.WriteLine($"[C# GPU] last notice: '{gpuVm.Notice}'");
+
+        // Projector Alignment & Broadcast Calibration Test Patterns (GPU + Lossless PNG Export)
+        AssertTrue(gpuVm.GetActiveTestPattern("screen_main") == PrezentTestPattern.None,
+            "Test pattern must default to None");
+        AssertTrue(gpuVm.SetTestPattern(PrezentTestPattern.AlignmentGrid, "screen_main"),
+            "Setting per-screen Alignment Grid must succeed");
+        AssertTrue(gpuVm.GetActiveTestPattern("screen_main") == PrezentTestPattern.AlignmentGrid,
+            "screen_main must report AlignmentGrid");
+        AssertTrue(gpuVm.GetActiveTestPattern("screen_stage") == PrezentTestPattern.None,
+            "Other screens must remain None when setting per-screen pattern");
+        AssertTrue(gpuVm.HasAnyActiveTestPattern, "HasAnyActiveTestPattern must be true");
+        gpuVm.PresentGpuFrame();
+
+        AssertTrue(gpuVm.SetTestPattern(PrezentTestPattern.EdgeBlend, screenId: null),
+            "Setting global EdgeBlend pattern must succeed");
+        AssertTrue(gpuVm.GetActiveTestPattern("screen_main") == PrezentTestPattern.EdgeBlend &&
+                   gpuVm.GetActiveTestPattern("screen_stage") == PrezentTestPattern.EdgeBlend,
+            "Global pattern must apply across all screens");
+        AssertTrue(gpuVm.SetTestPattern(PrezentTestPattern.None, "screen_stage"),
+            "Per-screen Off override under global pattern must succeed");
+        AssertTrue(gpuVm.GetActiveTestPattern("screen_stage") == PrezentTestPattern.None &&
+                   gpuVm.GetActiveTestPattern("screen_main") == PrezentTestPattern.EdgeBlend,
+            "Turning off one screen under global pattern must preserve global on other screens");
+        gpuVm.ClearAllTestPatterns();
+        AssertTrue(!gpuVm.HasAnyActiveTestPattern && gpuVm.GetActiveTestPattern("screen_main") == PrezentTestPattern.None,
+            "ClearAllTestPatterns must clear global and per-screen patterns");
+
+        var pngOut = Path.Combine(Path.GetTempPath(), $"prezent_cs_pattern_{Guid.NewGuid():N}.png");
+        try
+        {
+            AssertTrue(EngineViewModel.ExportTestPatternPng(PrezentTestPattern.SmpteBars, 640, 360, "SANCTUARY", pngOut),
+                "ExportTestPatternPng must succeed");
+            var pngBytes = File.ReadAllBytes(pngOut);
+            AssertTrue(pngBytes.Length > 640 * 360 * 4 &&
+                       pngBytes[0] == 0x89 && pngBytes[1] == 0x50 && pngBytes[2] == 0x4E && pngBytes[3] == 0x47,
+                "Exported test pattern must be a valid lossless PNG");
+        }
+        finally
+        {
+            if (File.Exists(pngOut)) File.Delete(pngOut);
+        }
+        Console.WriteLine("[C# GPU] Projector calibration patterns & PNG export verified.");
     }
     else
     {

@@ -1708,6 +1708,95 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
         return true;
     }
 
+    // ─── Projector Alignment & Calibration Test Patterns ───────────────────
+
+    private PrezentTestPattern _globalTestPattern = PrezentTestPattern.None;
+    private readonly Dictionary<string, PrezentTestPattern> _screenTestPatterns = new(StringComparer.Ordinal);
+    private string _customTestPatternPath = "";
+
+    public PrezentTestPattern GlobalTestPattern => _globalTestPattern;
+    public string CustomTestPatternPath => _customTestPatternPath;
+    public bool HasAnyActiveTestPattern =>
+        _globalTestPattern != PrezentTestPattern.None ||
+        _screenTestPatterns.Values.Any(p => p != PrezentTestPattern.None);
+
+    public PrezentTestPattern GetActiveTestPattern(string? screenId = null)
+    {
+        var sid = string.IsNullOrWhiteSpace(screenId) ? null : screenId.Trim();
+        if (_renderer != 0)
+        {
+            int raw = PrezentNative.RenderGetTestPattern(_renderer, sid);
+            if (raw >= (int)PrezentTestPattern.None && raw <= (int)PrezentTestPattern.CustomImage)
+            {
+                return (PrezentTestPattern)raw;
+            }
+        }
+        if (sid is not null && _screenTestPatterns.TryGetValue(sid, out var specific))
+        {
+            return specific;
+        }
+        return _globalTestPattern;
+    }
+
+    public bool SetTestPattern(PrezentTestPattern pattern, string? screenId = null, string? customImagePath = null)
+    {
+        var sid = string.IsNullOrWhiteSpace(screenId) ? null : screenId.Trim();
+        var path = pattern == PrezentTestPattern.CustomImage
+            ? (string.IsNullOrWhiteSpace(customImagePath) ? _customTestPatternPath : customImagePath.Trim())
+            : null;
+
+        if (pattern == PrezentTestPattern.CustomImage)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            _customTestPatternPath = path;
+        }
+
+        if (_renderer != 0)
+        {
+            var status = PrezentNative.RenderSetTestPattern(_renderer, sid, (int)pattern, path);
+            if (status != PrezentStatus.Ok) return false;
+        }
+
+        if (sid is not null)
+        {
+            if (pattern == PrezentTestPattern.None)
+            {
+                if (_globalTestPattern != PrezentTestPattern.None)
+                    _screenTestPatterns[sid] = PrezentTestPattern.None;
+                else
+                    _screenTestPatterns.Remove(sid);
+            }
+            else
+            {
+                _screenTestPatterns[sid] = pattern;
+            }
+        }
+        else
+        {
+            _globalTestPattern = pattern;
+            _screenTestPatterns.Clear();
+        }
+
+        PresentGpuFrame();
+        OnPropertyChanged(nameof(GlobalTestPattern));
+        OnPropertyChanged(nameof(HasAnyActiveTestPattern));
+        return true;
+    }
+
+    public void ClearAllTestPatterns() => SetTestPattern(PrezentTestPattern.None, screenId: null);
+
+    public static bool ExportTestPatternPng(
+        PrezentTestPattern pattern,
+        uint width,
+        uint height,
+        string label,
+        string outPngPath)
+    {
+        var exportPattern = (int)pattern is >= 1 and <= 6 ? pattern : PrezentTestPattern.AlignmentGrid;
+        if (string.IsNullOrWhiteSpace(outPngPath)) return false;
+        return PrezentNative.RenderExportTestPatternPng((int)exportPattern, width, height, label, outPngPath) == PrezentStatus.Ok;
+    }
+
     public bool StartProgramRecording(string outputMp4Path, uint bitrateKbps = 8000, bool useHevc = false)
     {
         if (!IsProgramRecordingSupported) { Notice = RecordingUnsupportedNotice; return false; }

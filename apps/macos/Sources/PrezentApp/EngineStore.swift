@@ -29,6 +29,88 @@ public enum WorkspaceMode: Int, CaseIterable, Identifiable {
     }
 }
 
+public enum PrezentTestPatternKind: Int32, CaseIterable, Identifiable, Hashable {
+    case off = 0
+    case alignmentGrid = 1
+    case smpteBars = 2
+    case edgeBlend = 3
+    case focusLedMap = 4
+    case grayscaleRgb = 5
+    case safeAreas = 6
+    case customImage = 7
+
+    public var id: Int32 { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .off:           return "Off"
+        case .alignmentGrid: return "Grid"
+        case .smpteBars:     return "SMPTE"
+        case .edgeBlend:     return "Edge Blend"
+        case .focusLedMap:   return "Focus / LED"
+        case .grayscaleRgb:  return "Color"
+        case .safeAreas:     return "Safe Areas"
+        case .customImage:   return "Custom…"
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .off:           return "Off (Normal Output)"
+        case .alignmentGrid: return "Alignment Grid"
+        case .smpteBars:     return "SMPTE RP 219 Color Bars"
+        case .edgeBlend:     return "Edge Blend & Gamma"
+        case .focusLedMap:   return "Focus & LED Pixel Map"
+        case .grayscaleRgb:  return "Grayscale & RGB Purity"
+        case .safeAreas:     return "Broadcast Safe Areas"
+        case .customImage:   return "Custom Calibration Image"
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .off:           return "eye.slash"
+        case .alignmentGrid: return "grid"
+        case .smpteBars:     return "chart.bar.fill"
+        case .edgeBlend:     return "square.on.square.intersection.dashed"
+        case .focusLedMap:   return "scope"
+        case .grayscaleRgb:  return "paintpalette"
+        case .safeAreas:     return "viewfinder"
+        case .customImage:   return "photo"
+        }
+    }
+
+    public var tooltip: String {
+        switch self {
+        case .off:           return "Turn off calibration test pattern and resume normal presentation output"
+        case .alignmentGrid: return "16×9 crosshatch, corner brackets, diagonals & aspect circles for projector alignment & keystone"
+        case .smpteBars:     return "Rec.709 SMPTE RP 219 HD color bars + PLUGE black/white level calibration"
+        case .edgeBlend:     return "50% mid-gray uniformity field, L/R overlap percentage rulers & phase-alignment chevrons"
+        case .focusLedMap:   return "1px/2px Nyquist optical lens focus gratings & numbered LED cabinet tile map"
+        case .grayscaleRgb:  return "16-step luminance patches, RGBCMY purity swatches & continuous banding ramps"
+        case .safeAreas:     return "93% Action / 90% Title / 80% Sanctuary safe zones, 4:3, 2.39:1 scope & lower-third guide"
+        case .customImage:   return "Project a custom PNG/JPEG calibration image through this screen's live warp & blend"
+        }
+    }
+
+    public var fileSlug: String {
+        switch self {
+        case .off:           return "none"
+        case .alignmentGrid: return "alignment_grid"
+        case .smpteBars:     return "smpte_rp219_bars"
+        case .edgeBlend:     return "edge_blend_gamma"
+        case .focusLedMap:   return "focus_led_map"
+        case .grayscaleRgb:  return "grayscale_rgb_match"
+        case .safeAreas:     return "broadcast_safe_areas"
+        case .customImage:   return "custom_pattern"
+        }
+    }
+
+    public var isProcedural: Bool {
+        rawValue >= 1 && rawValue <= 6
+    }
+}
+
 public struct ScheduleItemModel: Identifiable, Hashable {
     public let id: String
     public let index: Int
@@ -698,6 +780,13 @@ public final class EngineStore: ObservableObject {
     @Published public var isBlackout: Bool = false
     @Published public var isLogoActive: Bool = false
     @Published public var isAudienceOutputOpen: Bool = false
+    @Published public private(set) var globalTestPattern: PrezentTestPatternKind = .off
+    @Published public private(set) var screenTestPatterns: [String: PrezentTestPatternKind] = [:]
+    @Published public private(set) var customTestPatternPath: String = ""
+
+    public var hasAnyActiveTestPattern: Bool {
+        globalTestPattern != .off || screenTestPatterns.values.contains(where: { $0 != .off })
+    }
 
     // Reliability status the operator must always be able to see (OperatorStatusViews.swift)
     @Published public private(set) var libraryOpenFailure: LibraryOpenFailureModel?
@@ -5976,6 +6065,146 @@ public final class EngineStore: ObservableObject {
         }
         let name = Self.logicalOutputDefinitions.first(where: { $0.id == screenId })?.name ?? screenId
         statusBanner = "NDI / DeckLink broadcast source set to \(name)"
+    }
+
+    // MARK: - Projector Alignment & Calibration Test Patterns
+
+    public func activeTestPattern(for screenId: String) -> PrezentTestPatternKind {
+        if let explicit = screenTestPatterns[screenId] {
+            return explicit
+        }
+        return globalTestPattern
+    }
+
+    public func setTestPattern(
+        _ pattern: PrezentTestPatternKind,
+        screenId: String?,
+        customImagePath: String? = nil
+    ) {
+        let trimmedScreen = screenId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveScreen: String? = (trimmedScreen?.isEmpty == false) ? trimmedScreen : nil
+        let effectivePath = (pattern == .customImage)
+            ? (customImagePath ?? customTestPatternPath)
+            : nil
+
+        if pattern == .customImage {
+            guard let path = effectivePath, !path.isEmpty else { return }
+            customTestPatternPath = path
+        }
+
+        if let renderer {
+            let status: PrezentStatus
+            if let sid = effectiveScreen {
+                if let path = effectivePath {
+                    status = sid.withCString { sidPtr in
+                        path.withCString { pathPtr in
+                            prezent_render_set_test_pattern(renderer, sidPtr, pattern.rawValue, pathPtr)
+                        }
+                    }
+                } else {
+                    status = sid.withCString { sidPtr in
+                        prezent_render_set_test_pattern(renderer, sidPtr, pattern.rawValue, nil)
+                    }
+                }
+            } else {
+                if let path = effectivePath {
+                    status = path.withCString { pathPtr in
+                        prezent_render_set_test_pattern(renderer, nil, pattern.rawValue, pathPtr)
+                    }
+                } else {
+                    status = prezent_render_set_test_pattern(renderer, nil, pattern.rawValue, nil)
+                }
+            }
+            guard status == PREZENT_OK else {
+                operatorNotice = "Could not apply test pattern '\(pattern.title)'."
+                return
+            }
+        }
+
+        if let sid = effectiveScreen {
+            if pattern == .off {
+                if globalTestPattern != .off {
+                    // Explicit per-screen Off override while other screens keep the global pattern.
+                    screenTestPatterns[sid] = .off
+                } else {
+                    screenTestPatterns.removeValue(forKey: sid)
+                }
+            } else {
+                screenTestPatterns[sid] = pattern
+            }
+        } else {
+            globalTestPattern = pattern
+            screenTestPatterns.removeAll()
+        }
+
+        presentGPUFrame()
+
+        if pattern == .off {
+            statusBanner = "Projector calibration pattern cleared"
+        } else {
+            let scopeName = effectiveScreen.map { sid in
+                screens.first(where: { $0.id == sid })?.name ?? sid
+            } ?? "All Screens"
+            statusBanner = "Calibration pattern live (\(scopeName)): \(pattern.title)"
+        }
+    }
+
+    public func clearAllTestPatterns() {
+        setTestPattern(.off, screenId: nil)
+    }
+
+    @discardableResult
+    public func exportTestPatternPNG(
+        pattern: PrezentTestPatternKind,
+        width: UInt32,
+        height: UInt32,
+        label: String,
+        to path: String
+    ) -> Bool {
+        let exportPattern = pattern.isProcedural ? pattern : .alignmentGrid
+        let ok = label.withCString { lblPtr in
+            path.withCString { pathPtr in
+                prezent_render_export_test_pattern_png(exportPattern.rawValue, width, height, lblPtr, pathPtr) == PREZENT_OK
+            }
+        }
+        if ok {
+            pendingNoticeRevealPath = path
+            operatorNotice = "Exported \(width)×\(height) calibration PNG: \(URL(fileURLWithPath: path).lastPathComponent)"
+        } else {
+            operatorNotice = "Failed to export calibration PNG to \(path)."
+        }
+        return ok
+    }
+
+    public func promptChooseCustomTestPatternImage(screenId: String?) {
+        let panel = NSOpenPanel()
+        panel.title = "Select Custom Calibration Image"
+        panel.message = "Choose a PNG, JPEG, or WebP test chart to project through the screen's live keystone & blend."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg, .tiff, .bmp, .webP]
+        if panel.runModal() == .OK, let url = panel.url {
+            setTestPattern(.customImage, screenId: screenId, customImagePath: url.path)
+        }
+    }
+
+    public func promptExportTestPatternPNG(
+        pattern: PrezentTestPatternKind,
+        width: UInt32 = 1920,
+        height: UInt32 = 1080,
+        screenLabel: String = "MAIN SANCTUARY"
+    ) {
+        let exportPattern = pattern.isProcedural ? pattern : .alignmentGrid
+        let panel = NSSavePanel()
+        panel.title = "Export Projector Calibration PNG (\(width)×\(height))"
+        panel.nameFieldStringValue = "prezent_\(exportPattern.fileSlug)_\(width)x\(height).png"
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            let finalPath = url.pathExtension.lowercased() == "png" ? url.path : url.path + ".png"
+            _ = exportTestPatternPNG(pattern: exportPattern, width: width, height: height, label: screenLabel, to: finalPath)
+        }
     }
 
     public func setActiveMedia(_ path: String, foreground: Bool, endAction: Int = 1) {

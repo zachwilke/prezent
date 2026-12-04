@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import CPrezentEngine
 import XCTest
 @testable import PrezentApp
 
@@ -133,5 +134,33 @@ final class ScreenPositioningTests: XCTestCase {
         let resolvedRect = CGRect(origin: resolved, size: external.frame.size).insetBy(dx: 1, dy: 1)
         XCTAssertFalse(resolvedRect.intersects(primary.frame))
         XCTAssertEqual(resolved.x, primary.frame.maxX, accuracy: 0.5)
+    }
+
+    func testProjectorCalibrationPatternCatalogAndPngExport() throws {
+        XCTAssertEqual(PrezentTestPatternKind.allCases.count, 8)
+        XCTAssertEqual(PrezentTestPatternKind.allCases.filter(\.isProcedural).count, 6)
+        XCTAssertEqual(PrezentTestPatternKind.alignmentGrid.rawValue, Int32(PREZENT_TEST_PATTERN_ALIGNMENT_GRID.rawValue))
+        XCTAssertEqual(PrezentTestPatternKind.smpteBars.rawValue, Int32(PREZENT_TEST_PATTERN_SMPTE_BARS.rawValue))
+        XCTAssertEqual(PrezentTestPatternKind.edgeBlend.rawValue, Int32(PREZENT_TEST_PATTERN_EDGE_BLEND.rawValue))
+        XCTAssertEqual(PrezentTestPatternKind.focusLedMap.rawValue, Int32(PREZENT_TEST_PATTERN_FOCUS_LED_MAP.rawValue))
+        XCTAssertEqual(PrezentTestPatternKind.grayscaleRgb.rawValue, Int32(PREZENT_TEST_PATTERN_GRAYSCALE_RGB.rawValue))
+        XCTAssertEqual(PrezentTestPatternKind.safeAreas.rawValue, Int32(PREZENT_TEST_PATTERN_SAFE_AREAS.rawValue))
+        XCTAssertEqual(PrezentTestPatternKind.customImage.rawValue, Int32(PREZENT_TEST_PATTERN_CUSTOM_IMAGE.rawValue))
+
+        let outUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prezent_swift_pattern_\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: outUrl) }
+
+        let status = prezent_render_export_test_pattern_png(
+            PrezentTestPatternKind.alignmentGrid.rawValue,
+            640,
+            360,
+            "MAIN SANCTUARY",
+            outUrl.path
+        )
+        XCTAssertEqual(status, PREZENT_OK)
+        let data = try Data(contentsOf: outUrl)
+        XCTAssertGreaterThan(data.count, 640 * 360 * 4)
+        XCTAssertEqual(Array(data.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
     }
 }

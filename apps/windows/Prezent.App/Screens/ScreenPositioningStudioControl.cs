@@ -36,7 +36,8 @@ public sealed class ScreenPositioningStudioControl : StackPanel
         Func<AudienceDisplayChoice?> getAudienceChoice,
         Action<AudienceDisplayChoice?> setAudienceChoice,
         Action toggleAudienceOutput,
-        Action<string> showNotice)
+        Action<string> showNotice,
+        nint ownerHwnd = 0)
     {
         Spacing = 14;
 
@@ -49,7 +50,7 @@ public sealed class ScreenPositioningStudioControl : StackPanel
             toggleAudienceOutput,
             showNotice);
 
-        _geometryStage = new OutputGeometryStagePanel(vm);
+        _geometryStage = new OutputGeometryStagePanel(vm, showNotice, ownerHwnd);
 
         Children.Add(_arrangementStage);
         Children.Add(_geometryStage);
@@ -1343,6 +1344,8 @@ internal sealed class DisplayArrangementStagePanel : UserControl
 internal sealed class OutputGeometryStagePanel : UserControl
 {
     private readonly EngineViewModel _vm;
+    private readonly Action<string>? _showNotice;
+    private readonly nint _ownerHwnd;
 
     private OutputGeometryMode _mode = OutputGeometryMode.Position;
     private string _selectedScreenId = "screen_main";
@@ -1350,12 +1353,23 @@ internal sealed class OutputGeometryStagePanel : UserControl
     private bool _showMesh = true;
     private long _lastGpuCommitTimestamp;
     private bool _syncingControls;
+    private bool _testPatternAllScreens;
 
     // Header & screen picker
     private readonly Button[] _modeButtons = new Button[3];
     private readonly Ellipse[] _modeDots = new Ellipse[3];
     private readonly Button _resetBtn;
     private readonly StackPanel _screenPickerRow;
+
+    // Projector Alignment & Calibration Test Pattern Bar
+    private readonly Border _calibrationCard;
+    private readonly FontIcon _calibrationIcon;
+    private readonly Button _scopeThisBtn;
+    private readonly Button _scopeAllBtn;
+    private readonly Button _clearPatternBtn;
+    private readonly Dictionary<PrezentTestPattern, Button> _patternButtons = new();
+    private readonly Button _stageLivePatternPill;
+    private readonly TextBlock _stageLivePatternText;
 
     // Interactive 16:9 optical canvas
     private readonly Grid _stageHost;
@@ -1424,9 +1438,11 @@ internal sealed class OutputGeometryStagePanel : UserControl
     private readonly Dictionary<WarpCorner, Ellipse> _cropCornerHandles = new();
     private readonly Dictionary<WarpEdge, Border> _cropEdgeHandles = new();
 
-    public OutputGeometryStagePanel(EngineViewModel vm)
+    public OutputGeometryStagePanel(EngineViewModel vm, Action<string>? showNotice = null, nint ownerHwnd = 0)
     {
         _vm = vm;
+        _showNotice = showNotice;
+        _ownerHwnd = ownerHwnd;
 
         // Mode segmented bar
         var modeSegmentPanel = new StackPanel
@@ -1514,6 +1530,173 @@ internal sealed class OutputGeometryStagePanel : UserControl
         _screenPickerRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         RebuildScreenPicker();
 
+        // Projector Alignment & Calibration Test Pattern Utility Bar
+        _calibrationIcon = new FontIcon { Glyph = "\uE81D", FontSize = 11.5, Foreground = StudioBrushes.AccentCyan };
+        _scopeThisBtn = new Button
+        {
+            Content = "This Screen",
+            FontSize = 10.5,
+            Padding = new Thickness(7, 3, 7, 3),
+            CornerRadius = new CornerRadius(5),
+            BorderThickness = new Thickness(0)
+        };
+        _scopeAllBtn = new Button
+        {
+            Content = "All Screens",
+            FontSize = 10.5,
+            Padding = new Thickness(7, 3, 7, 3),
+            CornerRadius = new CornerRadius(5),
+            BorderThickness = new Thickness(0)
+        };
+        _scopeThisBtn.Click += (_, _) => { _testPatternAllScreens = false; UpdateTestPatternVisuals(); };
+        _scopeAllBtn.Click += (_, _) => { _testPatternAllScreens = true; UpdateTestPatternVisuals(); };
+
+        var scopeSegment = new Border
+        {
+            Background = StudioBrushes.Canvas,
+            BorderBrush = StudioBrushes.Border,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(2),
+            Child = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 2,
+                Children = { _scopeThisBtn, _scopeAllBtn }
+            }
+        };
+
+        var exportFlyout = new MenuFlyout();
+        var export1080 = new MenuFlyoutItem { Text = "Export PNG — 1920×1080 (Full HD)" };
+        export1080.Click += (_, _) => _ = ExportCalibrationPngAsync(1920, 1080);
+        var export4k = new MenuFlyoutItem { Text = "Export PNG — 3840×2160 (4K UHD)" };
+        export4k.Click += (_, _) => _ = ExportCalibrationPngAsync(3840, 2160);
+        var export720 = new MenuFlyoutItem { Text = "Export PNG — 1280×720 (HD)" };
+        export720.Click += (_, _) => _ = ExportCalibrationPngAsync(1280, 720);
+        exportFlyout.Items.Add(export1080);
+        exportFlyout.Items.Add(export4k);
+        exportFlyout.Items.Add(export720);
+
+        var exportBtn = new DropDownButton
+        {
+            Content = "Export PNG",
+            FontSize = 10.5,
+            Padding = new Thickness(8, 3, 8, 3),
+            CornerRadius = new CornerRadius(6),
+            Flyout = exportFlyout
+        };
+        ToolTipService.SetToolTip(exportBtn, "Export the active calibration test pattern as a lossless 1080p or 4K PNG");
+
+        _clearPatternBtn = new Button
+        {
+            Content = "Clear Pattern",
+            FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold,
+            Padding = new Thickness(8, 3, 8, 3),
+            CornerRadius = new CornerRadius(6),
+            Background = new SolidColorBrush(ColorHelper.FromArgb(255, 199, 86, 20)),
+            Foreground = new SolidColorBrush(Colors.White),
+            BorderThickness = new Thickness(0),
+            Visibility = Visibility.Collapsed
+        };
+        ToolTipService.SetToolTip(_clearPatternBtn, "Immediately turn off all active calibration test patterns across every screen");
+        _clearPatternBtn.Click += (_, _) =>
+        {
+            _vm.ClearAllTestPatterns();
+            UpdateTestPatternVisuals();
+        };
+
+        var calLeft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        calLeft.Children.Add(_calibrationIcon);
+        calLeft.Children.Add(new TextBlock
+        {
+            Text = "Projector Calibration",
+            FontSize = 11.5,
+            FontWeight = FontWeights.Bold,
+            Foreground = StudioBrushes.TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        calLeft.Children.Add(scopeSegment);
+
+        var calRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        calRight.Children.Add(exportBtn);
+        calRight.Children.Add(_clearPatternBtn);
+
+        var calHeader = new Grid();
+        calHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        calHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(calLeft, 0);
+        Grid.SetColumn(calRight, 1);
+        calHeader.Children.Add(calLeft);
+        calHeader.Children.Add(calRight);
+
+        var patternStrip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        foreach (var item in TestPatternDefinitions)
+        {
+            var pat = item.Pattern;
+            var btn = new Button
+            {
+                Content = item.ShortLabel,
+                FontSize = 10.5,
+                Padding = new Thickness(8, 4, 8, 4),
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1)
+            };
+            ToolTipService.SetToolTip(btn, item.Tooltip);
+            btn.Click += (_, _) => OnPatternButtonClicked(pat);
+            _patternButtons[pat] = btn;
+            patternStrip.Children.Add(btn);
+        }
+
+        var patternScroller = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = patternStrip
+        };
+
+        var calStack = new StackPanel { Spacing = 7 };
+        calStack.Children.Add(calHeader);
+        calStack.Children.Add(patternScroller);
+
+        _calibrationCard = new Border
+        {
+            Background = StudioBrushes.Panel,
+            BorderBrush = StudioBrushes.Border,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 8, 10, 8),
+            Child = calStack
+        };
+
+        // Top-right live calibration badge on the optical 16:9 stage (1-click kill switch)
+        _stageLivePatternText = new TextBlock
+        {
+            FontSize = 9.5,
+            FontWeight = FontWeights.Bold,
+            FontFamily = new FontFamily("Consolas"),
+            Foreground = new SolidColorBrush(Colors.White)
+        };
+        _stageLivePatternPill = new Button
+        {
+            Content = _stageLivePatternText,
+            Background = new SolidColorBrush(ColorHelper.FromArgb(236, 184, 86, 15)),
+            BorderBrush = StudioBrushes.Amber,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(99),
+            Padding = new Thickness(9, 3, 9, 3),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 8, 10, 0),
+            Visibility = Visibility.Collapsed
+        };
+        ToolTipService.SetToolTip(_stageLivePatternPill, "Calibration test pattern is live on output — click to turn off");
+        _stageLivePatternPill.Click += (_, _) =>
+        {
+            _vm.ClearAllTestPatterns();
+            UpdateTestPatternVisuals();
+        };
+
         // Optical 16:9 Stage
         _backdropCanvas = new Canvas { IsHitTestVisible = false };
         _contentCanvas = new Canvas { Background = new SolidColorBrush(Colors.Transparent) };
@@ -1593,6 +1776,7 @@ internal sealed class OutputGeometryStagePanel : UserControl
         _stageHost.Children.Add(_guidesCanvas);
         _stageHost.Children.Add(topLeftOverlay);
         _stageHost.Children.Add(_dragHudPill);
+        _stageHost.Children.Add(_stageLivePatternPill);
         _stageHost.SizeChanged += (_, _) => RebuildStageForMode(rebuildBackdrop: true);
 
         var stageBorder = new Border
@@ -1834,6 +2018,7 @@ internal sealed class OutputGeometryStagePanel : UserControl
         var root = new StackPanel { Spacing = 10 };
         root.Children.Add(headerGrid);
         root.Children.Add(_screenPickerRow);
+        root.Children.Add(_calibrationCard);
         root.Children.Add(stageBorder);
         root.Children.Add(_bottomStrip);
         Content = new Border
@@ -1848,6 +2033,163 @@ internal sealed class OutputGeometryStagePanel : UserControl
 
         LoadWarpForSelectedScreen();
         UpdateModeTabsVisuals();
+        UpdateTestPatternVisuals();
+    }
+
+    private static readonly (PrezentTestPattern Pattern, string ShortLabel, string Title, string FileSlug, string Tooltip)[] TestPatternDefinitions =
+    [
+        (PrezentTestPattern.None,          "Off",         "Off (Normal Output)",      "none",                  "Turn off calibration test pattern and resume normal presentation output"),
+        (PrezentTestPattern.AlignmentGrid, "Grid",        "Alignment Grid",           "alignment_grid",        "16×9 crosshatch, corner brackets, diagonals & aspect circles for projector alignment & keystone"),
+        (PrezentTestPattern.SmpteBars,     "SMPTE",       "SMPTE RP 219 Color Bars",  "smpte_rp219_bars",      "Rec.709 SMPTE RP 219 HD color bars + PLUGE black/white level calibration"),
+        (PrezentTestPattern.EdgeBlend,     "Edge Blend",  "Edge Blend & Gamma",       "edge_blend_gamma",      "50% mid-gray uniformity field, L/R overlap percentage rulers & phase-alignment chevrons"),
+        (PrezentTestPattern.FocusLedMap,   "Focus / LED", "Focus & LED Pixel Map",    "focus_led_map",         "1px/2px Nyquist optical lens focus gratings & numbered LED cabinet tile map"),
+        (PrezentTestPattern.GrayscaleRgb,  "Color",       "Grayscale & RGB Purity",   "grayscale_rgb_match",   "16-step luminance patches, RGBCMY purity swatches & continuous banding ramps"),
+        (PrezentTestPattern.SafeAreas,     "Safe Areas",  "Broadcast Safe Areas",     "broadcast_safe_areas",  "93% Action / 90% Title / 80% Sanctuary safe zones, 4:3, 2.39:1 scope & lower-third guide"),
+        (PrezentTestPattern.CustomImage,   "Custom…",     "Custom Calibration Image", "custom_pattern",        "Project a custom PNG/JPEG calibration image through this screen's live warp & blend")
+    ];
+
+    private PrezentTestPattern ActiveScopePattern =>
+        _testPatternAllScreens ? _vm.GlobalTestPattern : _vm.GetActiveTestPattern(_selectedScreenId);
+
+    private void OnPatternButtonClicked(PrezentTestPattern pattern)
+    {
+        var targetScreen = _testPatternAllScreens ? null : _selectedScreenId;
+        if (pattern == PrezentTestPattern.CustomImage)
+        {
+            _ = PickCustomCalibrationImageAsync(targetScreen);
+            return;
+        }
+        var current = ActiveScopePattern;
+        if (pattern != PrezentTestPattern.None && current == pattern)
+        {
+            _vm.SetTestPattern(PrezentTestPattern.None, targetScreen);
+        }
+        else
+        {
+            _vm.SetTestPattern(pattern, targetScreen);
+        }
+        UpdateTestPatternVisuals();
+    }
+
+    private async Task PickCustomCalibrationImageAsync(string? targetScreen)
+    {
+        try
+        {
+            var picker = new global::Windows.Storage.Pickers.FileOpenPicker
+            {
+                SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.PicturesLibrary
+            };
+            picker.FileTypeFilter.Add(".png");
+            picker.FileTypeFilter.Add(".jpg");
+            picker.FileTypeFilter.Add(".jpeg");
+            picker.FileTypeFilter.Add(".bmp");
+            picker.FileTypeFilter.Add(".webp");
+            if (_ownerHwnd != 0)
+            {
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, _ownerHwnd);
+            }
+            var file = await picker.PickSingleFileAsync();
+            if (file is null || string.IsNullOrWhiteSpace(file.Path)) return;
+            if (_vm.SetTestPattern(PrezentTestPattern.CustomImage, targetScreen, file.Path))
+            {
+                _showNotice?.Invoke($"Custom calibration image live: {file.Name}");
+            }
+            else
+            {
+                _showNotice?.Invoke($"Could not load calibration image: {file.Name}");
+            }
+            UpdateTestPatternVisuals();
+        }
+        catch (Exception ex)
+        {
+            _showNotice?.Invoke($"Could not open calibration image picker: {ex.Message}");
+        }
+    }
+
+    private async Task ExportCalibrationPngAsync(uint width, uint height)
+    {
+        try
+        {
+            var current = ActiveScopePattern;
+            var exportPat = (int)current is >= 1 and <= 6 ? current : PrezentTestPattern.AlignmentGrid;
+            var def = TestPatternDefinitions.First(d => d.Pattern == exportPat);
+            var screenName = _vm.ListScreens().FirstOrDefault(s => s.Id == _selectedScreenId)?.Name ?? "MAIN SANCTUARY";
+
+            var picker = new global::Windows.Storage.Pickers.FileSavePicker
+            {
+                SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.PicturesLibrary,
+                SuggestedFileName = $"prezent_{def.FileSlug}_{width}x{height}"
+            };
+            picker.FileTypeChoices.Add("PNG Image", new List<string> { ".png" });
+            if (_ownerHwnd != 0)
+            {
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, _ownerHwnd);
+            }
+            var file = await picker.PickSaveFileAsync();
+            if (file is null || string.IsNullOrWhiteSpace(file.Path)) return;
+
+            bool ok = EngineViewModel.ExportTestPatternPng(exportPat, width, height, screenName.ToUpperInvariant(), file.Path);
+            _showNotice?.Invoke(ok
+                ? $"Exported {width}×{height} calibration PNG: {file.Name}"
+                : $"Failed to export calibration PNG to {file.Path}");
+        }
+        catch (Exception ex)
+        {
+            _showNotice?.Invoke($"Could not export calibration PNG: {ex.Message}");
+        }
+    }
+
+    private void UpdateTestPatternVisuals()
+    {
+        var current = ActiveScopePattern;
+        var screenLive = _vm.GetActiveTestPattern(_selectedScreenId);
+        bool anyLive = _vm.HasAnyActiveTestPattern;
+        var darkFg = new SolidColorBrush(ColorHelper.FromArgb(255, 11, 13, 18));
+
+        _scopeThisBtn.Background = !_testPatternAllScreens ? StudioBrushes.Panel : new SolidColorBrush(Colors.Transparent);
+        _scopeThisBtn.Foreground = !_testPatternAllScreens ? StudioBrushes.TextPrimary : StudioBrushes.TextSecondary;
+        _scopeAllBtn.Background = _testPatternAllScreens ? StudioBrushes.Panel : new SolidColorBrush(Colors.Transparent);
+        _scopeAllBtn.Foreground = _testPatternAllScreens ? StudioBrushes.TextPrimary : StudioBrushes.TextSecondary;
+
+        _calibrationIcon.Foreground = anyLive ? StudioBrushes.Amber : StudioBrushes.AccentCyan;
+        _calibrationCard.BorderBrush = anyLive ? StudioBrushes.Amber : StudioBrushes.Border;
+        _clearPatternBtn.Visibility = anyLive ? Visibility.Visible : Visibility.Collapsed;
+
+        foreach (var item in TestPatternDefinitions)
+        {
+            if (!_patternButtons.TryGetValue(item.Pattern, out var btn)) continue;
+            bool selected = current == item.Pattern;
+            bool liveSelected = selected && item.Pattern != PrezentTestPattern.None;
+            btn.Background = liveSelected
+                ? StudioBrushes.Amber
+                : (selected ? StudioBrushes.Panel : StudioBrushes.Canvas);
+            btn.Foreground = liveSelected
+                ? darkFg
+                : (selected ? StudioBrushes.TextPrimary : StudioBrushes.TextSecondary);
+            btn.BorderBrush = liveSelected
+                ? StudioBrushes.Amber
+                : (selected ? StudioBrushes.AccentCyan : StudioBrushes.Border);
+            btn.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+
+        if (screenLive != PrezentTestPattern.None)
+        {
+            var def = TestPatternDefinitions.FirstOrDefault(d => d.Pattern == screenLive);
+            _stageLivePatternText.Text = $"● LIVE: {(def.ShortLabel ?? screenLive.ToString()).ToUpperInvariant()}  ✕";
+            _stageLivePatternPill.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _stageLivePatternPill.Visibility = Visibility.Collapsed;
+        }
+
+        if (_quadHeadlineText is not null)
+        {
+            _quadHeadlineText.Text = GetPreviewHeadline();
+            _quadHeadlineText.Foreground = screenLive != PrezentTestPattern.None
+                ? StudioBrushes.Amber
+                : new SolidColorBrush(Colors.White);
+        }
     }
 
     public void SyncExternalStatus()
@@ -1859,14 +2201,17 @@ internal sealed class OutputGeometryStagePanel : UserControl
             _cinemaMaskToggle.IsOn = _vm.IsMaskEnabled;
             _syncingControls = false;
         }
-        if (_quadHeadlineText is not null)
-        {
-            _quadHeadlineText.Text = GetPreviewHeadline();
-        }
+        UpdateTestPatternVisuals();
     }
 
     private string GetPreviewHeadline()
     {
+        var livePat = _vm.GetActiveTestPattern(_selectedScreenId);
+        if (livePat != PrezentTestPattern.None)
+        {
+            var def = TestPatternDefinitions.FirstOrDefault(d => d.Pattern == livePat);
+            return $"CALIBRATING · {(def.Title ?? livePat.ToString()).ToUpperInvariant()}";
+        }
         var live = _vm.LiveSlideText?.Trim();
         if (!string.IsNullOrEmpty(live))
         {
@@ -1917,6 +2262,7 @@ internal sealed class OutputGeometryStagePanel : UserControl
                 _vm.SetActivePreviewScreen(s.Id);
                 RebuildScreenPicker();
                 LoadWarpForSelectedScreen();
+                UpdateTestPatternVisuals();
             };
             _screenPickerRow.Children.Add(btn);
         }
@@ -1976,6 +2322,7 @@ internal sealed class OutputGeometryStagePanel : UserControl
             CommitWarpImmediately(_warp);
         }
         UpdateVisualsInPlace();
+        UpdateTestPatternVisuals();
     }
 
     private void LoadWarpForSelectedScreen()
@@ -2084,6 +2431,7 @@ internal sealed class OutputGeometryStagePanel : UserControl
         }
 
         UpdateVisualsInPlace();
+        UpdateTestPatternVisuals();
     }
 
     private void BuildPositionModeVisuals()

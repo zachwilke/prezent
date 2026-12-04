@@ -81,6 +81,19 @@ public enum PrezentTimerState
     Paused = 2
 }
 
+/// <summary>Industry-standard projector alignment &amp; calibration test patterns (PrezentTestPattern in prezent_render_c.h).</summary>
+public enum PrezentTestPattern
+{
+    None = 0,
+    AlignmentGrid = 1,
+    SmpteBars = 2,
+    EdgeBlend = 3,
+    FocusLedMap = 4,
+    GrayscaleRgb = 5,
+    SafeAreas = 6,
+    CustomImage = 7
+}
+
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct PrezentScriptureRef
 {
@@ -2095,6 +2108,25 @@ public static partial class PrezentNative
 
     [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_media_transport_state")]
     public static partial PrezentStatus RenderGetMediaTransportState(nint renderer, out PrezentMediaTransportState outState);
+
+    // Projector Alignment & Broadcast Calibration Test Pattern Engine
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_set_test_pattern", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus RenderSetTestPattern(
+        nint renderer,
+        string? screenId,
+        int pattern,
+        string? customImagePath);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_get_test_pattern", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int RenderGetTestPattern(nint renderer, string? screenId);
+
+    [LibraryImport(EngineLib, EntryPoint = "prezent_render_export_test_pattern_png", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial PrezentStatus RenderExportTestPatternPng(
+        int pattern,
+        uint width,
+        uint height,
+        string? label,
+        string outPngPath);
 
     // ABI v15 (Phase C / Tier 2): Live Preview Render, Real ATEM/DeckLink/NDI Audio, Multi-Bus Audio & Worship Pads, Live PCO & Service Intervals
     [LibraryImport(CoreLib, EntryPoint = "prezent_render_screen_preview_rgba", StringMarshalling = StringMarshalling.Utf8)]
