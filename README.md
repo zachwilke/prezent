@@ -268,11 +268,11 @@ dotnet run --project apps\windows\Prezent.CoreInterop.Tests\Prezent.CoreInterop.
 dotnet build apps\windows\Prezent.App\Prezent.App.csproj -c Release -p:Platform=x64
 ```
 
-### Release Packaging &amp; Auto-Updates
+### Release Packaging, Authoritative Signing &amp; Auto-Updates
 
-- **Automated GitHub Releases (`.github/workflows/release.yml`):** Pushing a version tag (`v*.*.*`) or triggering `workflow_dispatch` builds and publishes signed macOS `.dmg` + Sparkle 2 `appcast.xml`, Windows x64 `.msix` + `Prezent.appinstaller` + portable `.zip`, and combined `SHA256SUMS.txt`.
-- **macOS Local Packager (`.app` + Hardened Runtime `codesign` + `notarytool` + `.dmg`):** `./packaging/macos/build_dmg.sh 1.6.0` (plus `packaging/macos/generate_appcast.py` for Sparkle 2 feeds)
-- **Windows Local Packager (Self-Contained WinUI 3 + Authenticode `signtool` + MSIX):** `pwsh ./packaging/windows/package_msix.ps1 -Version 1.6.0` (plus `packaging/windows/generate_appinstaller.py` for MSIX auto-updates)
+- **Automated Signed Releases (`.github/workflows/release.yml`):** Pushing a version tag (`v*.*.*`) enforces strict authoritative code signing (`PREZENT_REQUIRE_SIGNING=1`) and publishes **Developer ID signed + dual-notarized/offline-stapled** macOS `.dmg` + Sparkle 2 `appcast.xml`, **Microsoft Azure Artifact Signing** Windows x64 `.msix` + `Prezent.appinstaller` + portable `.zip` (every Prezent and vcpkg PE binary Authenticode-signed &amp; RFC 3161 timestamped), `SHA256SUMS.txt`, and **GitHub SLSA Build Provenance attestations**. See [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md) for the complete macOS &amp; Azure Artifact Signing setup and antivirus zero-false-positive checklist.
+- **macOS Local Packager (`.app` + Hardened Runtime `codesign` + dual `notarytool`/`stapler` + `.dmg`):** `./packaging/macos/build_dmg.sh 1.6.0` (plus `packaging/macos/generate_appcast.py` for Sparkle 2 feeds)
+- **Windows Local Packager (Self-Contained WinUI 3 + Azure Artifact Signing / `signtool` + MSIX):** `pwsh ./packaging/windows/package_msix.ps1 -Version 1.6.0` (plus `packaging/windows/generate_appinstaller.py` for MSIX auto-updates)
 
 ---
 

@@ -34,6 +34,14 @@ set(PREZENT_CORE_SOURCES
 )
 
 add_library(prezent_core SHARED ${PREZENT_CORE_SOURCES})
+if(WIN32)
+    configure_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/prezent_core.rc.in
+        ${CMAKE_CURRENT_BINARY_DIR}/prezent_core.rc
+        @ONLY
+    )
+    target_sources(prezent_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/prezent_core.rc)
+endif()
 add_library(prezent_core_static STATIC ${PREZENT_CORE_SOURCES})
 
 foreach(tgt IN ITEMS prezent_core prezent_core_static)

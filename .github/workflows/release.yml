@@ -10,29 +10,44 @@ on:
         description: 'Release version (e.g. 1.6.0)'
         required: false
         default: '1.6.0'
+      allow_unsigned:
+        description: 'Allow unsigned dry-run build (workflow_dispatch only; tagged releases always require signing)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release-macos:
-    name: Build & Package macOS (.dmg + Sparkle appcast.xml)
+    name: Build, Sign & Notarize macOS (.dmg + Sparkle appcast.xml)
     runs-on: macos-15
     outputs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve release version & signing enforcement
         id: meta
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
+            REQ_SIGN="1"
           else
             VER="${{ github.event.inputs.version || '1.6.0' }}"
+            if [[ "${{ github.event.inputs.allow_unsigned }}" == "true" ]]; then
+              REQ_SIGN="0"
+            else
+              REQ_SIGN="1"
+            fi
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "require_signing=${REQ_SIGN}" >> "$GITHUB_OUTPUT"
+          echo "PREZENT_REQUIRE_SIGNING=${REQ_SIGN}" >> "$GITHUB_ENV"
 
       - name: Install native build dependencies
         run: brew install sqlite cmake pkg-config harfbuzz freetype
@@ -40,44 +55,76 @@ jobs:
       - name: Verify brand assets
         run: python3 assets/brand/generate_assets.py
 
-      - name: Import Apple Developer ID signing certificate (if configured)
+      - name: Import Apple Developer ID Application certificate
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
           KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
         run: |
           if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" ]]; then
-            echo "Apple Developer ID signing secrets not configured — continuing with ad-hoc signing."
+            if [[ "${PREZENT_REQUIRE_SIGNING}" == "1" ]]; then
+              echo "ERROR: Tagged/signed macOS release requires MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, and APPLE_DEVELOPER_ID secrets." >&2
+              echo "       See docs/RELEASE_SIGNING.md for setup steps." >&2
+              exit 1
+            fi
+            echo "Apple Developer ID signing secrets not configured — continuing with ad-hoc dry-run."
             exit 0
           fi
           KC_PASS="${KEYCHAIN_PASSWORD:-prezent-temp-keychain}"
+          KC_PATH="$RUNNER_TEMP/prezent-build.keychain-db"
           CERT_PATH="$RUNNER_TEMP/prezent_signing.p12"
           echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KC_PASS" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "$KC_PASS" build.keychain
-          security import "$CERT_PATH" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" build.keychain
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 21600 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          security import "$CERT_PATH" -k "$KC_PATH" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security list-keychains -d user -s "$KC_PATH" login.keychain-db
+          security default-keychain -d user -s "$KC_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH"
           rm -f "$CERT_PATH"
+          echo "PREZENT_TEMP_KEYCHAIN=$KC_PATH" >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning "$KC_PATH"
 
-      - name: Configure Apple Notarization profile (if configured)
+      - name: Configure Apple Notarization credentials (API Key preferred, Apple ID fallback)
         env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
-          if [[ -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
-            echo "Apple Notarization secrets not configured — skipping notarization."
+          if [[ -n "${APPLE_API_KEY_P8_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+            P8_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            echo "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$P8_PATH"
+            chmod 600 "$P8_PATH"
+            echo "APPLE_API_KEY_PATH=$P8_PATH" >> "$GITHUB_ENV"
+            echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID" >> "$GITHUB_ENV"
+            echo "APPLE_API_ISSUER_ID=$APPLE_API_ISSUER_ID" >> "$GITHUB_ENV"
+            echo "Configured App Store Connect API Key for Apple Notarization."
             exit 0
           fi
-          xcrun notarytool store-credentials "prezent-notary" \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-            --keychain build.keychain
-          echo "APPLE_NOTARY_PROFILE=prezent-notary" >> "$GITHUB_ENV"
 
-      - name: Build self-contained Prezent.app & DMG
+          if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+            KC_TARGET="${PREZENT_TEMP_KEYCHAIN:-login.keychain-db}"
+            xcrun notarytool store-credentials "prezent-notary" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --keychain "$KC_TARGET"
+            echo "APPLE_NOTARY_PROFILE=prezent-notary" >> "$GITHUB_ENV"
+            echo "Configured Apple ID keychain profile for Apple Notarization."
+            exit 0
+          fi
+
+          if [[ "${PREZENT_REQUIRE_SIGNING}" == "1" ]]; then
+            echo "ERROR: Signed macOS release requires Apple Notarization secrets (APPLE_API_KEY_P8_BASE64 + ID + ISSUER_ID, or APPLE_ID + APPLE_TEAM_ID + APPLE_APP_SPECIFIC_PASSWORD)." >&2
+            exit 1
+          fi
+          echo "Apple Notarization secrets not configured — skipping notarization for dry-run."
+
+      - name: Build, Sign, Notarize & Staple Prezent.app + DMG
         env:
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
         run: |
@@ -85,6 +132,8 @@ jobs:
           ./packaging/macos/build_dmg.sh "${{ steps.meta.outputs.version }}"
 
       - name: Generate Sparkle 2 appcast.xml & SHA-256 checksum
+        env:
+          SPARKLE_ED_SIGNATURE: ${{ secrets.SPARKLE_ED_SIGNATURE }}
         run: |
           VER="${{ steps.meta.outputs.version }}"
           TAG="${{ steps.meta.outputs.tag }}"
@@ -98,6 +147,16 @@ jobs:
             --output "dist/macos/appcast.xml"
           (cd dist/macos && shasum -a 256 "Prezent-${VER}-macOS.dmg" > "Prezent-${VER}-macOS.dmg.sha256")
 
+      - name: Cleanup ephemeral signing keychain & API key
+        if: always()
+        run: |
+          if [[ -n "${PREZENT_TEMP_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$PREZENT_TEMP_KEYCHAIN" 2>/dev/null || true
+          fi
+          if [[ -n "${APPLE_API_KEY_PATH:-}" ]]; then
+            rm -f "$APPLE_API_KEY_PATH"
+          fi
+
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -108,23 +167,64 @@ jobs:
             dist/macos/appcast.xml
 
   release-windows:
-    name: Build & Package Windows x64 (MSIX + .appinstaller + Portable ZIP)
+    name: Build & Sign Windows x64 (Azure Artifact Signing + MSIX + Portable ZIP)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve release version & signing mode
         id: meta
         shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
         run: |
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+            $reqSign = "1"
           } else {
             $ver = "${{ github.event.inputs.version }}"
             if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.6.0" }
+            $reqSign = if ("${{ github.event.inputs.allow_unsigned }}" -eq "true") { "0" } else { "1" }
           }
+
+          $hasAzureProfile = (-not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT)) `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ACCOUNT)) `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CERT_PROFILE))
+          $useAzureOidc = $hasAzureProfile `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID)) `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID)) `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_SUBSCRIPTION_ID)) `
+            -and ([string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET))
+          $useAzureSecret = $hasAzureProfile `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID)) `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID)) `
+            -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET))
+          $usePfx = (-not $hasAzureProfile) -and (-not [string]::IsNullOrWhiteSpace($env:WIN_CODESIGN_PFX_BASE64))
+
+          if ($reqSign -eq "1" -and -not $useAzureOidc -and -not $useAzureSecret -and -not $usePfx) {
+            throw "Signed Windows release requires Azure Artifact Signing secrets (AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE + AZURE_CLIENT_ID/TENANT_ID/SUBSCRIPTION_ID) or WIN_CODESIGN_PFX_BASE64. See docs/RELEASE_SIGNING.md."
+          }
+
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "require_signing=$reqSign" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "azure_oidc=$(if ($useAzureOidc) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "PREZENT_REQUIRE_SIGNING=$reqSign" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Authenticate to Azure Artifact Signing via OIDC
+        if: ${{ steps.meta.outputs.azure_oidc == 'true' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
@@ -135,23 +235,35 @@ jobs:
         shell: pwsh
         run: vcpkg install "sqlite3[fts5]:x64-windows" harfbuzz:x64-windows freetype:x64-windows
 
-      - name: Decode Windows Authenticode PFX (if configured)
+      - name: Decode fallback Authenticode PFX (if used instead of Azure Artifact Signing)
         shell: pwsh
         env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
           WIN_CODESIGN_PFX_BASE64: ${{ secrets.WIN_CODESIGN_PFX_BASE64 }}
         run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT)) {
+            Write-Host "Using Microsoft Azure Artifact Signing (cloud HSM)."
+            exit 0
+          }
           if ([string]::IsNullOrWhiteSpace($env:WIN_CODESIGN_PFX_BASE64)) {
-            Write-Host "Windows Authenticode signing secret not configured — building unsigned MSIX."
+            Write-Host "No PFX secret configured."
             exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "prezent_codesign.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CODESIGN_PFX_BASE64))
           "WIN_CODESIGN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Package Windows MSIX & portable release
+      - name: Build, Sign & Verify Windows MSIX + Portable Release
         shell: pwsh
         env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           WIN_CODESIGN_PASSWORD: ${{ secrets.WIN_CODESIGN_PASSWORD }}
+          WIN_PUBLISHER_DISPLAY_NAME: ${{ secrets.WIN_PUBLISHER_DISPLAY_NAME }}
         run: |
           pwsh -File packaging/windows/package_msix.ps1 -Version "${{ steps.meta.outputs.version }}"
           $ver = "${{ steps.meta.outputs.version }}"
@@ -166,11 +278,8 @@ jobs:
           $zipDest = Join-Path $outDir "Prezent-$ver-win-x64-portable.zip"
           Compress-Archive -Path "dist/windows/*" -DestinationPath $zipDest -Force
 
-          $publisher = "CN=Prezent"
-          if ($env:WIN_CODESIGN_PFX -and (Test-Path $env:WIN_CODESIGN_PFX)) {
-            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($env:WIN_CODESIGN_PFX, $env:WIN_CODESIGN_PASSWORD)
-            $publisher = $cert.Subject
-          }
+          $publisherFile = "dist/windows-msix/publisher.txt"
+          $publisher = if (Test-Path $publisherFile) { (Get-Content $publisherFile -Raw).Trim() } else { "CN=Prezent" }
           $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
           python packaging/windows/generate_appinstaller.py `
             --version $ver `
@@ -184,6 +293,10 @@ jobs:
             "$hash  $(Split-Path $f -Leaf)" | Out-File -FilePath "$f.sha256" -Encoding ascii
           }
 
+      - name: Cleanup temporary PFX
+        if: always()
+        shell: pwsh
+        run: |
           if ($env:WIN_CODESIGN_PFX -and (Test-Path $env:WIN_CODESIGN_PFX)) {
             Remove-Item $env:WIN_CODESIGN_PFX -Force
           }
@@ -200,7 +313,7 @@ jobs:
             dist/windows-release/Prezent.appinstaller
 
   publish-release:
-    name: Publish GitHub Release & Auto-Update Manifests
+    name: Attest Provenance & Publish GitHub Release
     needs: [ release-macos, release-windows ]
     runs-on: ubuntu-latest
     steps:
@@ -221,6 +334,14 @@ jobs:
           cd release-assets
           cat *.sha256 > SHA256SUMS.txt
           ls -la
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/Prezent-*.dmg
+            release-assets/Prezent-*.msix
+            release-assets/Prezent-*-portable.zip
 
       - name: Publish GitHub Release
         if: ${{ github.ref_type == 'tag' }}

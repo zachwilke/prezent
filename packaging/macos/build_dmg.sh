@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# Prezent macOS Release App Bundle, Self-Contained Dylib Bundler, Code-Signing, Notarization & DMG Packager
+# Prezent macOS Release App Bundle, Self-Contained Dylib Bundler, Developer ID Signing,
+# Dual-Stage Apple Notarization + Offline Stapling & DMG Packager.
+#
 # Usage: ./packaging/macos/build_dmg.sh [VERSION]
+#
+# Signing & Notarization Environment Variables:
+#   PREZENT_REQUIRE_SIGNING=1        Fail hard if Developer ID signing or Notarization is missing
+#   APPLE_DEVELOPER_ID               "Developer ID Application: Pinefall Studios LLC (9U392G5YCV)"
+#   APPLE_API_KEY_PATH               Path to App Store Connect AuthKey_*.p8 (preferred for notarytool)
+#   APPLE_API_KEY_ID                 App Store Connect Key ID (e.g. ABC123DEF4)
+#   APPLE_API_ISSUER_ID              App Store Connect Issuer UUID
+#   APPLE_NOTARY_PROFILE             Alternative: notarytool keychain profile name
 set -euo pipefail
 
-VERSION="${1:-1.3.0}"
+VERSION="${1:-1.6.0}"
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build-release"
 DIST_DIR="${ROOT_DIR}/dist/macos"
@@ -11,6 +21,28 @@ APP_BUNDLE="${DIST_DIR}/Prezent.app"
 FRAMEWORKS_DIR="${APP_BUNDLE}/Contents/Frameworks"
 MAIN_BIN="${APP_BUNDLE}/Contents/MacOS/Prezent"
 ENTITLEMENTS="${ROOT_DIR}/packaging/macos/entitlements.plist"
+REQUIRE_SIGNING="${PREZENT_REQUIRE_SIGNING:-0}"
+
+HAS_API_KEY=0
+if [[ -n "${APPLE_API_KEY_PATH:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+  HAS_API_KEY=1
+fi
+HAS_NOTARY=0
+if (( HAS_API_KEY == 1 )) || [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+  HAS_NOTARY=1
+fi
+
+if [[ "${REQUIRE_SIGNING}" == "1" ]]; then
+  if [[ -z "${APPLE_DEVELOPER_ID:-}" ]]; then
+    echo "ERROR: PREZENT_REQUIRE_SIGNING=1 but APPLE_DEVELOPER_ID is not set." >&2
+    exit 1
+  fi
+  if (( HAS_NOTARY == 0 )); then
+    echo "ERROR: PREZENT_REQUIRE_SIGNING=1 but no Apple Notarization credentials are configured." >&2
+    echo "       Provide APPLE_API_KEY_PATH/ID/ISSUER_ID or APPLE_NOTARY_PROFILE." >&2
+    exit 1
+  fi
+fi
 
 echo "==> Building prezent-core & prezent-engine (Release)..."
 cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release -DPREZENT_BUILD_TESTS=OFF
@@ -123,7 +155,6 @@ while (( idx < ${#SCAN_QUEUE[@]} )); do
 done
 
 echo "==> Rewriting Mach-O install names and stripping developer rpaths..."
-# Strip all non-@executable_path LC_RPATHs from a Mach-O binary.
 strip_dev_rpaths() {
   local bin="$1"
   local rpath
@@ -135,7 +166,6 @@ strip_dev_rpaths() {
   done < <(otool -l "${bin}" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $2; f=0}')
 }
 
-# Rewrite main executable: ensure @executable_path/../Frameworks rpath and rewrite any non-system deps to @rpath/<base>.
 strip_dev_rpaths "${MAIN_BIN}"
 if ! otool -l "${MAIN_BIN}" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $2; f=0}' | grep -qx '@executable_path/../Frameworks'; then
   install_name_tool -add_rpath "@executable_path/../Frameworks" "${MAIN_BIN}"
@@ -151,7 +181,6 @@ while IFS= read -r dep; do
   fi
 done < <(otool -L "${MAIN_BIN}" | tail -n +2 | awk '{print $1}')
 
-# Rewrite every real dylib in Contents/Frameworks/
 for lib in "${FRAMEWORKS_DIR}"/*.dylib; do
   [[ -L "${lib}" ]] && continue
   base="$(basename "${lib}")"
@@ -204,8 +233,10 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>Prezent</string>
   <key>CFBundleIconFile</key><string>Prezent</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Copyright © Pinefall Studios LLC. Licensed under Apache-2.0.</string>
   <key>NSCameraUsageDescription</key><string>Prezent uses live camera input for Stage and Audience Video Layer 2.</string>
   <key>NSMicrophoneUsageDescription</key><string>Prezent uses audio input for live speech captions and production monitoring.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Prezent uses Apple on-device Speech Recognition for free, offline real-time live captions.</string>
@@ -223,31 +254,114 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# Remove any extended attributes (FinderInfo/quarantine/resource forks) that break strict codesign seals.
+xattr -cr "${APP_BUNDLE}"
+
+submit_for_notarization() {
+  local artifact="$1"
+  local label="$2"
+  local -a auth_args=()
+  if (( HAS_API_KEY == 1 )); then
+    auth_args=(--key "${APPLE_API_KEY_PATH}" --key-id "${APPLE_API_KEY_ID}" --issuer "${APPLE_API_ISSUER_ID}")
+  else
+    auth_args=(--keychain-profile "${APPLE_NOTARY_PROFILE}")
+  fi
+
+  echo "==> Submitting ${label} to Apple Notary Service..."
+  local json_out
+  json_out="$(mktemp)"
+  set +e
+  xcrun notarytool submit "${artifact}" "${auth_args[@]}" --wait --output-format json > "${json_out}"
+  local rc=$?
+  set -e
+
+  local sub_id status
+  sub_id="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "${json_out}" 2>/dev/null || true)"
+  status="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "${json_out}" 2>/dev/null || true)"
+  cat "${json_out}"
+  rm -f "${json_out}"
+
+  if (( rc != 0 )) || [[ "${status}" != "Accepted" ]]; then
+    echo "ERROR: Apple Notarization failed for ${label} (status=${status:-unknown}, id=${sub_id:-none})." >&2
+    if [[ -n "${sub_id}" ]]; then
+      echo "==> Fetching Apple Notary diagnostic log (${sub_id})..." >&2
+      xcrun notarytool log "${sub_id}" "${auth_args[@]}" >&2 || true
+    fi
+    exit 1
+  fi
+  echo "    Apple Notarization ACCEPTED for ${label} (submission ${sub_id})."
+}
+
 if [[ -n "${APPLE_DEVELOPER_ID:-}" ]]; then
-  echo "==> Signing Prezent.app inside-out with Hardened Runtime (${APPLE_DEVELOPER_ID})..."
+  echo "==> Signing Prezent.app inside-out with Developer ID + Hardened Runtime (${APPLE_DEVELOPER_ID})..."
   for lib in "${FRAMEWORKS_DIR}"/*.dylib; do
     [[ -L "${lib}" ]] && continue
     codesign --force --options runtime --timestamp --sign "${APPLE_DEVELOPER_ID}" "${lib}"
   done
+  codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${APPLE_DEVELOPER_ID}" "${MAIN_BIN}"
   codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${APPLE_DEVELOPER_ID}" "${APP_BUNDLE}"
+
+  echo "==> Verifying Hardened Runtime signature & secure timestamp on Prezent.app..."
+  codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+  SIG_INFO="$(codesign -dvvv "${APP_BUNDLE}" 2>&1)"
+  if ! grep -q "flags=.*runtime" <<< "${SIG_INFO}"; then
+    echo "ERROR: Prezent.app is missing the Hardened Runtime flag!" >&2
+    exit 1
+  fi
+  if ! grep -q "Timestamp=" <<< "${SIG_INFO}"; then
+    echo "ERROR: Prezent.app is missing a secure Apple timestamp!" >&2
+    exit 1
+  fi
 else
-  echo "==> Ad-hoc signing Prezent.app (APPLE_DEVELOPER_ID not set; required after install_name_tool on Apple Silicon)..."
+  echo "==> Ad-hoc signing Prezent.app (APPLE_DEVELOPER_ID not set; development build only)..."
   for lib in "${FRAMEWORKS_DIR}"/*.dylib; do
     [[ -L "${lib}" ]] && continue
     codesign --force --sign - "${lib}"
   done
+  codesign --force --entitlements "${ENTITLEMENTS}" --sign - "${MAIN_BIN}"
   codesign --force --entitlements "${ENTITLEMENTS}" --sign - "${APP_BUNDLE}"
+  codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 fi
-codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 
+# Stage 1 Notarization: notarize & staple Prezent.app BEFORE building the DMG so dragged apps
+# open cleanly even on 100% offline church booth Macs with no Wi-Fi!
+if [[ -n "${APPLE_DEVELOPER_ID:-}" ]] && (( HAS_NOTARY == 1 )); then
+  APP_ZIP="${DIST_DIR}/Prezent-${VERSION}-notary-app.zip"
+  rm -f "${APP_ZIP}"
+  ditto -c -k --keepParent "${APP_BUNDLE}" "${APP_ZIP}"
+  submit_for_notarization "${APP_ZIP}" "Prezent.app"
+  rm -f "${APP_ZIP}"
+
+  echo "==> Stapling notarization ticket directly to Prezent.app..."
+  xcrun stapler staple "${APP_BUNDLE}"
+  xcrun stapler validate "${APP_BUNDLE}"
+  spctl --assess --type execute --verbose=4 "${APP_BUNDLE}"
+fi
+
+DMG_STAGE="${DIST_DIR}/dmg-stage"
 DMG_PATH="${DIST_DIR}/Prezent-${VERSION}-macOS.dmg"
-echo "==> Creating DMG at ${DMG_PATH}..."
-hdiutil create -volname "Prezent ${VERSION}" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
+rm -rf "${DMG_STAGE}" "${DMG_PATH}"
+mkdir -p "${DMG_STAGE}"
+cp -R "${APP_BUNDLE}" "${DMG_STAGE}/Prezent.app"
+ln -s /Applications "${DMG_STAGE}/Applications"
 
-if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
-  echo "==> Submitting DMG for Apple Notarization..."
-  xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${APPLE_NOTARY_PROFILE}" --wait
-  xcrun stapler staple "${DMG_PATH}"
+echo "==> Creating DMG at ${DMG_PATH}..."
+hdiutil create -volname "Prezent ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}"
+rm -rf "${DMG_STAGE}"
+
+# Stage 2: Sign, Notarize, Staple & Gatekeeper-verify the DMG container itself.
+if [[ -n "${APPLE_DEVELOPER_ID:-}" ]]; then
+  echo "==> Signing DMG container with Developer ID + secure timestamp..."
+  codesign --force --timestamp --sign "${APPLE_DEVELOPER_ID}" "${DMG_PATH}"
+  codesign --verify --verbose=2 "${DMG_PATH}"
+
+  if (( HAS_NOTARY == 1 )); then
+    submit_for_notarization "${DMG_PATH}" "$(basename "${DMG_PATH}")"
+    echo "==> Stapling notarization ticket to DMG..."
+    xcrun stapler staple "${DMG_PATH}"
+    xcrun stapler validate "${DMG_PATH}"
+    spctl --assess --type open --context context:primary-signature --verbose=4 "${DMG_PATH}"
+  fi
 fi
 
 echo "==> Done: ${DMG_PATH}"

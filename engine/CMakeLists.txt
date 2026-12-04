@@ -27,9 +27,15 @@ if(APPLE)
     )
     target_compile_options(prezent_engine PRIVATE -fobjc-arc -Wall -Wextra)
 elseif(WIN32)
+    configure_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/prezent_engine.rc.in
+        ${CMAKE_CURRENT_BINARY_DIR}/prezent_engine.rc
+        @ONLY
+    )
     add_library(prezent_engine SHARED
         common/hap_decoder.cpp
         windows/d3d11_renderer.cpp
+        ${CMAKE_CURRENT_BINARY_DIR}/prezent_engine.rc
     )
     target_include_directories(prezent_engine
         PUBLIC

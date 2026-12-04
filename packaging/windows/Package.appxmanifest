@@ -12,7 +12,7 @@
 
   <Properties>
     <DisplayName>Prezent</DisplayName>
-    <PublisherDisplayName>Prezent</PublisherDisplayName>
+    <PublisherDisplayName>Pinefall Studios LLC</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
@@ -42,5 +42,6 @@
     <!-- A desktop app: Direct3D output windows, the local web remote, MIDI and files anywhere on disk. -->
     <rescap:Capability Name="runFullTrust" />
     <DeviceCapability Name="webcam" />
+    <DeviceCapability Name="microphone" />
   </Capabilities>
 </Package>

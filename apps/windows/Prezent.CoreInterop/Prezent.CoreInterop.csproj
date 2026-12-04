@@ -5,5 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LangVersion>latest</LangVersion>
+    <Product>Prezent</Product>
+    <AssemblyTitle>Prezent Core Interop</AssemblyTitle>
+    <Description>Native C ABI interop bindings for Prezent</Description>
+    <Company>Pinefall Studios LLC</Company>
+    <Authors>Pinefall Studios LLC</Authors>
+    <Copyright>Copyright (c) Pinefall Studios LLC. Licensed under Apache-2.0.</Copyright>
+    <Version Condition="'$(Version)' == ''">1.6.0</Version>
   </PropertyGroup>
 </Project>
