@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Generate a Windows MSIX .appinstaller manifest for automatic WinUI 3 updates."""
+"""Generate the Windows MSIX .appinstaller file Prezent installs and updates from.
+
+Updates are managed by Prezent itself (Settings > General > Updates), never by Windows on its own: the file has
+no UpdateSettings, so App Installer does not check or update in the background. Prezent reads this file at its
+stable URL, compares MainPackage/@Version with its own version and, when the operator allows it, stages the
+update with PackageManager.AddPackageByAppInstallerFileAsync so it applies when Prezent is closed."""
 
 from __future__ import annotations
 
@@ -29,7 +34,6 @@ def build_appinstaller(
     package_name: str = "Prezent.App",
     publisher: str = "CN=Prezent",
     architecture: str = "x64",
-    hours_between_checks: int = 24,
 ) -> ET.ElementTree:
     msix_ver = normalize_msix_version(version)
     root = ET.Element(
@@ -50,17 +54,6 @@ def build_appinstaller(
             "Uri": msix_uri,
         },
     )
-    update_settings = ET.SubElement(root, f"{{{APPINSTALLER_NS}}}UpdateSettings")
-    ET.SubElement(
-        update_settings,
-        f"{{{APPINSTALLER_NS}}}OnLaunch",
-        {
-            "HoursBetweenUpdateChecks": str(max(0, min(255, hours_between_checks))),
-            "ShowPrompt": "true",
-            "UpdateBlocksActivation": "false",
-        },
-    )
-    ET.SubElement(update_settings, f"{{{APPINSTALLER_NS}}}AutomaticBackgroundTask")
 
     tree = ET.ElementTree(root)
     ET.indent(tree, space="  ")
@@ -68,15 +61,14 @@ def build_appinstaller(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate Prezent.appinstaller XML for Windows MSIX auto-updates.")
+    parser = argparse.ArgumentParser(description="Generate Prezent.appinstaller XML (install source and in-app update feed).")
     parser.add_argument("--version", required=True, help="Release version, e.g. 1.6.0 or 1.6.0.0")
-    parser.add_argument("--appinstaller-uri", required=True, help="Public HTTPS URL where Prezent.appinstaller is hosted")
+    parser.add_argument("--appinstaller-uri", required=True, help="Stable public HTTPS URL of Prezent.appinstaller (releases/latest/download/...)")
     parser.add_argument("--msix-uri", required=True, help="Public HTTPS URL where the .msix package is hosted")
     parser.add_argument("--output", required=True, type=Path, help="Destination .appinstaller path")
     parser.add_argument("--package-name", default="Prezent.App")
     parser.add_argument("--publisher", default="CN=Prezent")
     parser.add_argument("--arch", default="x64")
-    parser.add_argument("--hours", type=int, default=24)
     args = parser.parse_args()
 
     tree = build_appinstaller(
@@ -86,7 +78,6 @@ def main() -> int:
         package_name=args.package_name,
         publisher=args.publisher,
         architecture=args.arch,
-        hours_between_checks=args.hours,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tree.write(args.output, encoding="utf-8", xml_declaration=True)

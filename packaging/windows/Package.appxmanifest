@@ -41,6 +41,8 @@
   <Capabilities>
     <!-- A desktop app: Direct3D output windows, the local web remote, MIDI and files anywhere on disk. -->
     <rescap:Capability Name="runFullTrust" />
+    <!-- In-app updates: Prezent stages its own newer package (PackageManager.AddPackageByAppInstallerFileAsync). -->
+    <rescap:Capability Name="packageManagement" />
     <DeviceCapability Name="webcam" />
     <DeviceCapability Name="microphone" />
   </Capabilities>

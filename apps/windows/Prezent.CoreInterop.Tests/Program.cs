@@ -1514,4 +1514,45 @@ finally
     Console.WriteLine("[C# Phase D] Bilingual, Watch Folders, Undo/Redo, Stage Layout, Transitions, LAN Sync, Captions, Chords, Booth Lock & Pre-Flight tests passed");
 }
 
+// In-app updates (Windows): the feed is the .appinstaller generate_appinstaller.py writes.
+{
+    const string feed = """
+        <?xml version='1.0' encoding='utf-8'?>
+        <AppInstaller xmlns="http://schemas.microsoft.com/appx/appinstaller/2018" Uri="https://github.com/zachwilke/prezent/releases/latest/download/Prezent.appinstaller" Version="1.7.0.0">
+          <MainPackage Name="Prezent.App" Publisher="CN=Test" Version="1.7.0.0" ProcessorArchitecture="x64" Uri="https://github.com/zachwilke/prezent/releases/download/v1.7.0/Prezent-1.7.0-win-x64.msix" />
+        </AppInstaller>
+        """;
+    var offer = AppUpdateFeed.ParseAppInstaller(feed);
+    AssertTrue(offer is not null && offer.Version == new Version(1, 7, 0, 0) && offer.DisplayVersion == "1.7.0"
+               && offer.PackageUri.AbsoluteUri.EndsWith("Prezent-1.7.0-win-x64.msix"), "Update feed must parse version and package URL");
+    AssertTrue(AppUpdateFeed.ParseAppInstaller("not xml") is null, "A broken feed must not offer an update");
+    AssertTrue(AppUpdateFeed.ParseAppInstaller(feed.Replace("https://github.com/zachwilke/prezent/releases/download", "http://example.com")) is null,
+               "A package that is not on HTTPS must not be offered");
+    AssertTrue(AppUpdateFeed.IsNewer(new Version(1, 7, 0, 0), new Version(1, 6, 0)), "1.7.0.0 is newer than 1.6.0");
+    AssertTrue(!AppUpdateFeed.IsNewer(new Version(1, 6, 0, 0), new Version(1, 6, 0)), "1.6.0.0 equals 1.6.0");
+    AssertTrue(!AppUpdateFeed.IsNewer(new Version(1, 5, 9, 0), new Version(1, 6, 0, 0)), "An older feed must not offer a downgrade");
+    var now = DateTimeOffset.UtcNow;
+    AssertTrue(AppUpdateFeed.IsCheckDue(null, now) && AppUpdateFeed.IsCheckDue(now.AddHours(-25), now)
+               && !AppUpdateFeed.IsCheckDue(now.AddHours(-2), now) && AppUpdateFeed.IsCheckDue(now.AddDays(3), now),
+               "Checks are due daily (and after the clock went back)");
+
+    var prefsPath = Path.Combine(Path.GetTempPath(), $"prezent-updates-{Guid.NewGuid():N}.json");
+    try
+    {
+        var defaults = AppUpdatePreferences.Load(prefsPath);
+        AssertTrue(defaults.AutomaticallyCheck && !defaults.AutomaticallyInstall && defaults.LastCheck is null,
+                   "Default: check and notify, never install on its own");
+        (defaults with { AutomaticallyInstall = true, LastCheck = now }).Save(prefsPath);
+        var loaded = AppUpdatePreferences.Load(prefsPath);
+        AssertTrue(loaded.AutomaticallyInstall && loaded.LastCheck == now, "Update preferences must round-trip");
+        File.WriteAllText(prefsPath, "{ broken");
+        AssertTrue(AppUpdatePreferences.Load(prefsPath) == new AppUpdatePreferences(), "Unreadable preferences fall back to the defaults");
+    }
+    finally
+    {
+        File.Delete(prefsPath);
+    }
+    Console.WriteLine("[C# Updates] Windows update feed, version comparison & preferences tests passed");
+}
+
 Console.WriteLine("All Prezent v1.6 (ABI v16 + Phase D + Phase C + Phase B + Phase A) C# tests passed!");

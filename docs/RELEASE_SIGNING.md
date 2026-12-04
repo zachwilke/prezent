@@ -98,7 +98,59 @@ Prezent ships **signed, notarized, timestamped, and provenance-attested** native
 
 ---
 
-## 3. Antivirus & SmartScreen Zero-Warning Launch Checklist
+## 3. In-App Updates (optional automatic updates)
+
+Both apps check the **latest GitHub release** themselves. Defaults: check once a day and tell the operator;
+nothing downloads or installs until they choose to, unless they turn on automatic installs in
+*Settings › General › Software Updates*. While a show is in progress (audience output open, recording or
+streaming) no scheduled check runs and no update prompt appears, and an update only ever installs when Prezent
+quits; it never restarts Prezent by itself. *Check for Updates…* (the Prezent menu on macOS, the Edit menu on
+Windows) is always available.
+
+| | macOS | Windows |
+| --- | --- | --- |
+| Feed (stable URL) | `releases/latest/download/appcast.xml` | `releases/latest/download/Prezent.appinstaller` |
+| Updater | Sparkle 2.10.1 (embedded by `build_dmg.sh`) | Prezent itself (`MainWindow.Updates.cs`), staged with `PackageManager.AddPackageByAppInstallerFileAsync` |
+| Trust | EdDSA signature on every DMG, checked against `SUPublicEDKey` in the app, plus Developer ID | MSIX Authenticode signature (publisher must match the installed package) |
+| Portable ZIP | — | Notified only; the button opens the download page |
+
+### One-time Sparkle key setup (macOS)
+
+The private key signs each release; the public key ships in every copy of the app. **Losing the private key
+means installed copies can never update again**, so keep the exported file in your password manager.
+
+```bash
+# 1. Sparkle's tools (same version as the app; fetched by any `swift build` of apps/macos).
+swift build --package-path apps/macos
+SPARKLE_BIN=apps/macos/.build/artifacts/sparkle/Sparkle/bin
+
+# 2. Create the key pair (private key goes into your login keychain; macOS may ask to allow it).
+"$SPARKLE_BIN/generate_keys"
+
+# 3. Commit the public key: the release build refuses to run without it.
+"$SPARKLE_BIN/generate_keys" -p > packaging/macos/sparkle_public_ed_key.txt
+
+# 4. Give the private key to the release workflow, then back it up and delete the export.
+"$SPARKLE_BIN/generate_keys" -x sparkle_private_key.txt
+gh secret set SPARKLE_PRIVATE_KEY < sparkle_private_key.txt
+#    (store sparkle_private_key.txt in your password manager)
+rm -P sparkle_private_key.txt
+```
+
+Each tagged release then signs the DMG with `sign_update`, checks that signature against
+`packaging/macos/sparkle_public_ed_key.txt` (`packaging/macos/verify_update_signature.swift`; a mismatched
+secret fails the release instead of shipping an update nobody can install) and writes it into `appcast.xml`.
+
+### Windows
+
+No extra secret. `Prezent.appinstaller` names its stable `latest` URL and carries no `UpdateSettings`, so Windows
+never updates Prezent on its own; Prezent reads it, compares `MainPackage/@Version` with its own version and
+stages the update, which Windows applies when Prezent is closed. The package declares the `packageManagement`
+capability for this.
+
+---
+
+## 4. Antivirus & SmartScreen Zero-Warning Launch Checklist
 
 Even with authoritative Apple Notarization and Microsoft Azure Artifact Signing, follow these two quick steps on your **very first public release** (`v1.6.0`) to eliminate third-party heuristic AV flags before announcing:
 
@@ -125,7 +177,7 @@ Even with authoritative Apple Notarization and Microsoft Azure Artifact Signing,
 
 ---
 
-## 4. Secret Inventory Summary
+## 5. Secret Inventory Summary
 
 | Platform | GitHub Repository Secret | Purpose |
 | --- | --- | --- |
@@ -135,6 +187,7 @@ Even with authoritative Apple Notarization and Microsoft Azure Artifact Signing,
 | **macOS** | `APPLE_API_KEY_P8_BASE64` | Base64-encoded App Store Connect `.p8` key for `notarytool` |
 | **macOS** | `APPLE_API_KEY_ID` | App Store Connect API Key ID |
 | **macOS** | `APPLE_API_ISSUER_ID` | App Store Connect API Issuer UUID |
+| **macOS** | `SPARKLE_PRIVATE_KEY` | Sparkle EdDSA private key (`generate_keys -x`) that signs each update; its public key is `packaging/macos/sparkle_public_ed_key.txt` |
 | **Windows** | `AZURE_SIGNING_ENDPOINT` | Azure Artifact Signing regional endpoint (e.g. `https://eus.codesigning.azure.net/`) |
 | **Windows** | `AZURE_SIGNING_ACCOUNT` | Azure Artifact Signing account name |
 | **Windows** | `AZURE_CERT_PROFILE` | Public Trust certificate profile name |

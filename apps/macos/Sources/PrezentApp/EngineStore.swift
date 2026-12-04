@@ -914,6 +914,7 @@ public final class EngineStore: ObservableObject {
     }
     @Published public var showSongSelect: Bool = false
     @Published public var showLyricEditor: Bool = false
+    /// Set to open the Settings window (the main window opens it and clears this); not a sheet any more.
     @Published public var showSettingsSheet: Bool = false
     @Published public var selectedSettingsTab: PrezentSettingsTab = .general
     @Published public var currentScheduleFilePath: String = ""
@@ -1789,6 +1790,12 @@ public final class EngineStore: ObservableObject {
         return true
     }
 
+    /// Something the audience sees or hears is running (output open, recording or streaming); the updater
+    /// neither checks in the background nor pops up while this is true.
+    public var isShowInProgress: Bool {
+        isAudienceOutputOpen || productionStatus.isRecording || productionStatus.isStreamingRtmp
+    }
+
     /// Non-nil when quitting would interrupt something live; asked from applicationShouldTerminate.
     public func terminationWarning() -> String? {
         refreshAudienceOutputStatus()
@@ -2037,6 +2044,22 @@ public final class EngineStore: ObservableObject {
         setCoreAudioDelayMs(avSyncMeasurement.suggestedAudioDelayMs)
         setScreenVideoDelayMs(avSyncMeasurement.suggestedVideoDelayMs, screenId: screenId)
     }
+
+    #if DEBUG
+    /// README screenshots only (ReadmeScreenshotTests): shows the A/V sync panel with neutral demo devices
+    /// and a sample result, without starting the test pattern (no beep) or touching real capture devices.
+    func stageAvSyncPreviewForScreenshots(screenId: String, effectiveVideoDelayMs: Int, measurement: AvSyncMeasurementModel) {
+        screenTestPatterns[screenId] = .avSync
+        avSyncCameras = [AvCaptureDeviceOption(id: "demo-cam", name: "iPhone Camera (Continuity)", isVideo: true)]
+        avSyncMicrophones = [AvCaptureDeviceOption(id: "demo-mic", name: "iPhone Microphone", isVideo: false)]
+        avSyncCameraId = "demo-cam"
+        avSyncMicrophoneId = "demo-mic"
+        avSyncMeasurement = measurement
+        avSyncMeasurementScreenId = screenId
+        screenEffectiveVideoDelayMs[screenId] = effectiveVideoDelayMs
+        avSyncPanelsVisible = 0  // stop the measurement poll so the sample result stays on screen
+    }
+    #endif
 
     /// Problems the renderer hit on its own (video unplayable, camera lost, recording stopped
     /// because the disk filled, …): shown once per new serial, and kept in the notice history.

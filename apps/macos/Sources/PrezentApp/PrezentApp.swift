@@ -7,11 +7,15 @@ import UniformTypeIdentifiers
 struct PrezentMacApp: App {
     @NSApplicationDelegateAdaptor(PrezentAppDelegate.self) private var appDelegate
     @StateObject private var store = EngineStore()
+    @StateObject private var updater = AppUpdater()
 
     var body: some Scene {
         WindowGroup("Prezent") {
             PrezentMainWindowContent(store: store)
-                .onAppear { appDelegate.store = store }
+                .onAppear {
+                    appDelegate.store = store
+                    updater.start { [weak store] in store?.isShowInProgress ?? false }
+                }
         }
         .windowStyle(.titleBar)
         .commands {
@@ -345,14 +349,54 @@ struct PrezentMacApp: App {
             }
         }
 
-        Settings {
-            ProPresenterSettingsView(store: store, isStandaloneWindow: true)
+        // Settings is a real window (standard close / minimize / zoom buttons), opened by ⌘, and by every
+        // in-app Settings button (EngineStore.openSettings), never a sheet with a custom close button.
+        Window("Settings", id: PrezentWindowID.settings) {
+            ProPresenterSettingsView(store: store, updater: updater)
+        }
+        .defaultSize(width: 1100, height: 760)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                SettingsMenuItem()
+            }
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesMenuItem(updater: updater)
+            }
+        }
+    }
+}
+
+enum PrezentWindowID {
+    static let settings = "settings"
+}
+
+/// App menu "Settings…" (⌘,) for the Settings window scene.
+private struct SettingsMenuItem: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Settings…") { openWindow(id: PrezentWindowID.settings) }
+            .keyboardShortcut(",", modifiers: .command)
+    }
+}
+
+/// App menu "Check for Updates…" (or "Update to <version>…" once one is waiting). Hidden in development builds.
+private struct CheckForUpdatesMenuItem: View {
+    @ObservedObject var updater: AppUpdater
+
+    var body: some View {
+        if updater.isAvailable {
+            Button(updater.pendingUpdateVersion.isEmpty ? "Check for Updates…" : "Update to Prezent \(updater.pendingUpdateVersion)…") {
+                updater.checkForUpdates()
+            }
+            .disabled(!updater.canCheckForUpdates)
         }
     }
 }
 
 struct PrezentMainWindowContent: View {
     @ObservedObject var store: EngineStore
+    @Environment(\.openWindow) private var openWindow
     @State private var showGpuPopover = false
 
     private var isCaptureActive: Bool {
@@ -612,6 +656,12 @@ struct PrezentMainWindowContent: View {
             }
         }
         .prezentAppearance(store: store)
+        // In-app Settings buttons request the Settings window through the store (EngineStore.openSettings).
+        .onChange(of: store.showSettingsSheet) { _, requested in
+            guard requested else { return }
+            store.showSettingsSheet = false
+            openWindow(id: PrezentWindowID.settings)
+        }
         .onAppear {
             NSApp?.appearance = NSAppearance(named: store.appearanceMode == .light ? .aqua : .darkAqua)
         }
@@ -626,9 +676,6 @@ struct PrezentMainWindowContent: View {
         .sheet(isPresented: $store.showLyricEditor) {
             LyricEditorView(store: store)
                 .prezentAppearance(store: store)
-        }
-        .sheet(isPresented: $store.showSettingsSheet) {
-            ProPresenterSettingsView(store: store)
         }
         .sheet(isPresented: $store.showConfigureScreens) {
             ConfigureScreensView(store: store)

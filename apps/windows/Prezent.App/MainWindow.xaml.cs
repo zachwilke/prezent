@@ -56,6 +56,8 @@ public sealed partial class MainWindow : Window
     private Action? _refreshDisplayPicker;             // set while Settings is showing the screen positioning studio
     private Action? _refreshPhoneRemoteFlyout;         // updates the top-bar QR remote flyout
     private Action? _refreshPhoneRemoteSettings;       // set while Settings > Audio & Network is open
+    private Window? _settingsWindow;                   // the open Settings window (its own top-level window)
+    private Pivot? _settingsPivot;
     private FirewallDiagnosis _firewallDiagnosis = FirewallDiagnosis.Unchecked;
     private bool _checkingFirewall;
     private bool _fixingFirewall;
@@ -85,6 +87,7 @@ public sealed partial class MainWindow : Window
         });
 
         LoadAppearancePreferences();
+        InitializeUpdates(appDataDir);
         ApplyWorkspaceMode(_vm.WorkspaceMode);
         ApplyAppearanceVisuals();
         UpdateGpuBadge();
@@ -124,10 +127,12 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            _settingsWindow?.Close();   // Settings is a separate window: it goes with the main window
             _identifyManager.DismissAll();
             _liveCaptionsBridge.Dispose();
             _watchTimer.Stop();
             _frameTimer.Stop();
+            StopUpdates();
             _vm.PropertyChanged -= OnViewModelPropertyChanged;
             _vm.Dispose();
         };
@@ -427,6 +432,7 @@ public sealed partial class MainWindow : Window
     {
         var mode = _vm.AppearanceMode;
         RootGrid.RequestedTheme = mode == PrezentAppearanceMode.Light ? ElementTheme.Light : ElementTheme.Dark;
+        if (_settingsWindow?.Content is FrameworkElement settingsContent) settingsContent.RequestedTheme = RootGrid.RequestedTheme;
 
         if (mode == PrezentAppearanceMode.Light)
         {
@@ -1476,6 +1482,14 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowSettingsDialogAsync(int initialPivotIndex)
     {
+        // Already open: bring it forward on the requested page instead of building a second one.
+        if (_settingsWindow is not null)
+        {
+            if (_settingsPivot is not null && initialPivotIndex >= 0 && initialPivotIndex < _settingsPivot.Items.Count)
+                _settingsPivot.SelectedIndex = initialPivotIndex;
+            _settingsWindow.Activate();
+            return;
+        }
         double hostW = RootGrid.ActualWidth > 200 ? RootGrid.ActualWidth : 1200;
         double hostH = RootGrid.ActualHeight > 200 ? RootGrid.ActualHeight : 800;
         double pivotW = Math.Clamp(hostW - 120, 680, 900);
@@ -1589,24 +1603,24 @@ public sealed partial class MainWindow : Window
         bool launchThemeDesignerAfterSettings = false;
         bool launchStageLayoutAfterSettings = false;
         bool launchWatchFoldersAfterSettings = false;
-        ContentDialog? settingsDialogRef = null;
+        Window? settingsWindowRef = null;
         var openThemeDesignerBtn = new Button { Content = "Open Visual Theme & Slide Designer…" };
         openThemeDesignerBtn.Click += (_, _) =>
         {
             launchThemeDesignerAfterSettings = true;
-            settingsDialogRef?.Hide();
+            settingsWindowRef?.Close();
         };
         var openStageLayoutBtn = new Button { Content = "Open Custom Stage Display Layout Editor…" };
         openStageLayoutBtn.Click += (_, _) =>
         {
             launchStageLayoutAfterSettings = true;
-            settingsDialogRef?.Hide();
+            settingsWindowRef?.Close();
         };
         var openWatchFoldersBtn = new Button { Content = "Open Watch Folders & Smart Media Library…" };
         openWatchFoldersBtn.Click += (_, _) =>
         {
             launchWatchFoldersAfterSettings = true;
-            settingsDialogRef?.Hide();
+            settingsWindowRef?.Close();
         };
 
         var transitionKindCombo = new ComboBox { Header = "Global Slide Transition Effect", Width = 280 };
@@ -1674,6 +1688,7 @@ public sealed partial class MainWindow : Window
 
         var generalPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 10, 0, 0) };
         generalPanel.Children.Add(keepAwakeSettingsToggle);
+        generalPanel.Children.Add(BuildUpdateSettingsPanel());
         generalPanel.Children.Add(appearanceCombo);
         generalPanel.Children.Add(dimSlider);
         generalPanel.Children.Add(warmToggle);
@@ -2854,35 +2869,46 @@ public sealed partial class MainWindow : Window
         pcoIntervalsPanel.Children.Add(MakeSettingsCard(intervalsCardStack));
         pivot.Items.Add(new PivotItem { Header = "PCO & Intervals", Content = new ScrollViewer { Content = pcoIntervalsPanel } });
 
-        var dlg = new ContentDialog
+        // Settings is its own top-level window, so it has the standard Windows caption buttons (minimize,
+        // maximize, close) rather than an in-app close button, and the main window stays usable beside it.
+        pivot.Width = double.NaN;
+        pivot.Height = double.NaN;
+        var settingsRoot = new Grid
         {
-            Title = "Prezent Settings",
-            Content = pivot,
-            CloseButtonText = "Done"
+            Padding = new Thickness(16, 8, 16, 16),
+            RequestedTheme = RootGrid.RequestedTheme,
         };
-        dlg.Resources["ContentDialogMaxWidth"] = pivotW + 64;
-        dlg.Resources["ContentDialogMaxHeight"] = pivotH + 140;
-        // Another dialog is up, so this one will not be shown: the hook belongs to the Settings already open.
-        if (_dialogOpen)
-        {
-            pcoOAuthCts.Dispose();
-            return;
-        }
+        if (Application.Current.Resources.TryGetValue("BoothCanvasBrush", out var canvasObj) && canvasObj is Brush canvas)
+            settingsRoot.Background = canvas;
+        settingsRoot.Children.Add(pivot);
+        var win = new Window { Title = "Prezent Settings", Content = settingsRoot };
+        double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;   // AppWindow sizes are physical pixels
+        win.AppWindow.Resize(new global::Windows.Graphics.SizeInt32(
+            (int)Math.Round((pivotW + 64) * scale), (int)Math.Round((pivotH + 140) * scale)));
+        var settingsClosed = new TaskCompletionSource();
+        win.Closed += (_, _) => settingsClosed.TrySetResult();
+
         _refreshDisplayPicker = screenStudio.RefreshExternalState;
         _refreshPhoneRemoteSettings = refreshNetQr;
-        settingsDialogRef = dlg;
+        settingsWindowRef = win;
+        _settingsWindow = win;
+        _settingsPivot = pivot;
         try
         {
-            await ShowDialogAsync(dlg);
+            win.Activate();
+            await settingsClosed.Task;
         }
         finally
         {
+            _settingsWindow = null;
+            _settingsPivot = null;
             pcoOAuthCts.Cancel();
             pcoOAuthCts.Dispose();
-            _vm.StopPcoOAuthListener();
+            if (!_closed) _vm.StopPcoOAuthListener();   // the main window closing disposes the view model
             _refreshDisplayPicker = null;
             _refreshPhoneRemoteSettings = null;
         }
+        if (_closed) return;
         if (launchThemeDesignerAfterSettings)
         {
             await ShowThemeDesignerAsync();

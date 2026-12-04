@@ -131,19 +131,34 @@ jobs:
           chmod +x packaging/macos/build_dmg.sh
           ./packaging/macos/build_dmg.sh "${{ steps.meta.outputs.version }}"
 
-      - name: Generate Sparkle 2 appcast.xml & SHA-256 checksum
+      # The app reads releases/latest/download/appcast.xml, so publishing this release updates the feed.
+      # Each DMG is signed with the Sparkle private key (sign_update from the same Sparkle version the app
+      # embeds) and the signature is checked against the public key inside the app before it is published.
+      - name: Sign the DMG for Sparkle & generate appcast.xml + SHA-256 checksum
         env:
-          SPARKLE_ED_SIGNATURE: ${{ secrets.SPARKLE_ED_SIGNATURE }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           VER="${{ steps.meta.outputs.version }}"
           TAG="${{ steps.meta.outputs.tag }}"
           DMG="dist/macos/Prezent-${VER}-macOS.dmg"
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          SIGNATURE=""
+          if [[ -n "${SPARKLE_PRIVATE_KEY:-}" ]]; then
+            SIGNATURE="$(printf '%s' "${SPARKLE_PRIVATE_KEY}" | apps/macos/.build/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file - -p "${DMG}")"
+            swift packaging/macos/verify_update_signature.swift \
+              "$(tr -d '[:space:]' < packaging/macos/sparkle_public_ed_key.txt)" "${SIGNATURE}" "${DMG}"
+          elif [[ "${PREZENT_REQUIRE_SIGNING}" == "1" ]]; then
+            echo "ERROR: Signed releases need the SPARKLE_PRIVATE_KEY secret to sign the update. See docs/RELEASE_SIGNING.md." >&2
+            exit 1
+          else
+            echo "SPARKLE_PRIVATE_KEY not configured: unsigned dry-run appcast (installed apps would reject it)."
+          fi
           python3 packaging/macos/generate_appcast.py \
             --version "${VER}" \
             --dmg "${DMG}" \
             --download-url "${BASE_URL}/Prezent-${VER}-macOS.dmg" \
             --channel-link "https://github.com/${GITHUB_REPOSITORY}/releases" \
+            --ed-signature "${SIGNATURE}" \
             --output "dist/macos/appcast.xml"
           (cd dist/macos && shasum -a 256 "Prezent-${VER}-macOS.dmg" > "Prezent-${VER}-macOS.dmg.sha256")
 
@@ -281,10 +296,13 @@ jobs:
           $publisherFile = "dist/windows-msix/publisher.txt"
           $publisher = if (Test-Path $publisherFile) { (Get-Content $publisherFile -Raw).Trim() } else { "CN=Prezent" }
           $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
+          # Prezent checks releases/latest/download/Prezent.appinstaller itself (Settings > General > Updates),
+          # so the file names that stable URL as its own location; the package URL stays tag-specific.
+          $latestUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download"
           python packaging/windows/generate_appinstaller.py `
             --version $ver `
             --publisher "$publisher" `
-            --appinstaller-uri "$baseUrl/Prezent.appinstaller" `
+            --appinstaller-uri "$latestUrl/Prezent.appinstaller" `
             --msix-uri "$baseUrl/Prezent-$ver-win-x64.msix" `
             --output (Join-Path $outDir "Prezent.appinstaller")
 

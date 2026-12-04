@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import email.utils
 import hashlib
-import os
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,7 +79,7 @@ def main() -> int:
     parser.add_argument("--download-url", required=True, help="Public HTTPS download URL of the .dmg")
     parser.add_argument("--output", required=True, type=Path, help="Destination appcast.xml path")
     parser.add_argument("--min-macos", default="14.0", help="Minimum supported macOS version (default: 14.0)")
-    parser.add_argument("--ed-signature", default=os.environ.get("SPARKLE_ED_SIGNATURE", ""), help="Optional Sparkle EdDSA signature")
+    parser.add_argument("--ed-signature", default="", help="Sparkle EdDSA signature of this DMG (sign_update -p); installed apps reject an item without one")
     parser.add_argument("--notes", default="", help="Optional release notes text")
     parser.add_argument("--channel-link", default="https://github.com/prezent/prezent/releases")
     args = parser.parse_args()

@@ -11,6 +11,11 @@
 #   APPLE_API_KEY_ID                 App Store Connect Key ID (e.g. ABC123DEF4)
 #   APPLE_API_ISSUER_ID              App Store Connect Issuer UUID
 #   APPLE_NOTARY_PROFILE             Alternative: notarytool keychain profile name
+#
+# In-app updates (Sparkle):
+#   SPARKLE_PUBLIC_ED_KEY            Overrides packaging/macos/sparkle_public_ed_key.txt (the EdDSA public key the
+#                                    app trusts). Without a key the app is built with updates turned off, which
+#                                    PREZENT_REQUIRE_SIGNING=1 refuses.
 set -euo pipefail
 
 VERSION="${1:-1.6.0}"
@@ -22,6 +27,14 @@ FRAMEWORKS_DIR="${APP_BUNDLE}/Contents/Frameworks"
 MAIN_BIN="${APP_BUNDLE}/Contents/MacOS/Prezent"
 ENTITLEMENTS="${ROOT_DIR}/packaging/macos/entitlements.plist"
 REQUIRE_SIGNING="${PREZENT_REQUIRE_SIGNING:-0}"
+SPARKLE_FRAMEWORK_SRC="${ROOT_DIR}/apps/macos/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+SPARKLE_FRAMEWORK="${FRAMEWORKS_DIR}/Sparkle.framework"
+UPDATE_FEED_URL="https://github.com/zachwilke/prezent/releases/latest/download/appcast.xml"
+SPARKLE_KEY_FILE="${ROOT_DIR}/packaging/macos/sparkle_public_ed_key.txt"
+SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
+if [[ -z "${SPARKLE_PUBLIC_ED_KEY}" && -f "${SPARKLE_KEY_FILE}" ]]; then
+  SPARKLE_PUBLIC_ED_KEY="$(tr -d '[:space:]' < "${SPARKLE_KEY_FILE}")"
+fi
 
 HAS_API_KEY=0
 if [[ -n "${APPLE_API_KEY_PATH:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
@@ -40,6 +53,11 @@ if [[ "${REQUIRE_SIGNING}" == "1" ]]; then
   if (( HAS_NOTARY == 0 )); then
     echo "ERROR: PREZENT_REQUIRE_SIGNING=1 but no Apple Notarization credentials are configured." >&2
     echo "       Provide APPLE_API_KEY_PATH/ID/ISSUER_ID or APPLE_NOTARY_PROFILE." >&2
+    exit 1
+  fi
+  if [[ -z "${SPARKLE_PUBLIC_ED_KEY}" ]]; then
+    echo "ERROR: PREZENT_REQUIRE_SIGNING=1 but no Sparkle public key (packaging/macos/sparkle_public_ed_key.txt)." >&2
+    echo "       A release without it could never update itself. See docs/RELEASE_SIGNING.md." >&2
     exit 1
   fi
 fi
@@ -62,6 +80,10 @@ cp -L "${BUILD_DIR}/core/libprezent_core.0.dylib" "${FRAMEWORKS_DIR}/libprezent_
 ln -sf "libprezent_core.0.dylib" "${FRAMEWORKS_DIR}/libprezent_core.dylib"
 cp -L "${BUILD_DIR}/engine/libprezent_engine.dylib" "${FRAMEWORKS_DIR}/libprezent_engine.dylib"
 cp "${ROOT_DIR}/assets/brand/generated/macos/Prezent.icns" "${APP_BUNDLE}/Contents/Resources/Prezent.icns"
+# Sparkle (in-app updates) is embedded whole; the app links @rpath/Sparkle.framework/Versions/B/Sparkle.
+# Its XPC services exist only for sandboxed apps, and Prezent is not sandboxed.
+ditto "${SPARKLE_FRAMEWORK_SRC}" "${SPARKLE_FRAMEWORK}"
+rm -rf "${SPARKLE_FRAMEWORK}/Versions/B/XPCServices" "${SPARKLE_FRAMEWORK}/XPCServices"
 chmod u+w "${MAIN_BIN}" "${FRAMEWORKS_DIR}/libprezent_core.0.dylib" "${FRAMEWORKS_DIR}/libprezent_engine.dylib"
 
 echo "==> Bundling transitive non-system dylibs (HarfBuzz, FreeType, etc.)..."
@@ -126,6 +148,11 @@ is_system_dep() {
   [[ "${dep}" == /System/Library/* || "${dep}" == /usr/lib/* ]]
 }
 
+# A framework copied into Contents/Frameworks as a whole (Sparkle): its install name is already right.
+is_embedded_framework_dep() {
+  [[ "$1" == @rpath/*.framework/* ]]
+}
+
 # Iteratively discover and copy all non-system transitive dylibs until fixed point.
 declare -a SCAN_QUEUE=("${MAIN_BIN}" "${FRAMEWORKS_DIR}/libprezent_core.0.dylib" "${FRAMEWORKS_DIR}/libprezent_engine.dylib")
 idx=0
@@ -135,7 +162,7 @@ while (( idx < ${#SCAN_QUEUE[@]} )); do
 
   while IFS= read -r dep; do
     [[ -z "${dep}" ]] && continue
-    if is_system_dep "${dep}"; then
+    if is_system_dep "${dep}" || is_embedded_framework_dep "${dep}"; then
       continue
     fi
     # Skip self-references or already-bundled libs
@@ -172,7 +199,7 @@ if ! otool -l "${MAIN_BIN}" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $
 fi
 while IFS= read -r dep; do
   [[ -z "${dep}" ]] && continue
-  if is_system_dep "${dep}"; then
+  if is_system_dep "${dep}" || is_embedded_framework_dep "${dep}"; then
     continue
   fi
   base="$(basename "${dep}")"
@@ -220,6 +247,19 @@ if (( BAD_LINKAGE != 0 )); then
 fi
 echo "    Linkage verification PASSED (0 Homebrew/developer paths)."
 
+# Sparkle: check daily and notify; downloading and installing stay opt-in (Settings > General).
+SPARKLE_PLIST_KEYS=""
+if [[ -n "${SPARKLE_PUBLIC_ED_KEY}" ]]; then
+  SPARKLE_PLIST_KEYS="  <key>SUFeedURL</key><string>${UPDATE_FEED_URL}</string>
+  <key>SUPublicEDKey</key><string>${SPARKLE_PUBLIC_ED_KEY}</string>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>SUAutomaticallyUpdate</key><false/>
+  <key>SUScheduledCheckInterval</key><integer>86400</integer>
+"
+else
+  echo "WARNING: no Sparkle public key; this build has in-app updates turned off." >&2
+fi
+
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -236,7 +276,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Copyright © Pinefall Studios LLC. Licensed under Apache-2.0.</string>
+${SPARKLE_PLIST_KEYS}  <key>NSHumanReadableCopyright</key><string>Copyright © Pinefall Studios LLC. Licensed under Apache-2.0.</string>
   <key>NSCameraUseContinuityCameraDeviceType</key><true/>
   <key>NSCameraUsageDescription</key><string>Prezent uses live camera input for Stage and Audience Video Layer 2, and a camera at an audience seat to measure audio/video sync.</string>
   <key>NSMicrophoneUsageDescription</key><string>Prezent uses audio input for live speech captions, production monitoring, and measuring audio/video sync from an audience seat.</string>
@@ -293,12 +333,20 @@ submit_for_notarization() {
   echo "    Apple Notarization ACCEPTED for ${label} (submission ${sub_id})."
 }
 
+# Sparkle's helpers inside-out, then the framework (arguments: the codesign identity options).
+sign_sparkle() {
+  codesign --force "$@" "${SPARKLE_FRAMEWORK}/Versions/B/Autoupdate"
+  codesign --force "$@" "${SPARKLE_FRAMEWORK}/Versions/B/Updater.app"
+  codesign --force "$@" "${SPARKLE_FRAMEWORK}"
+}
+
 if [[ -n "${APPLE_DEVELOPER_ID:-}" ]]; then
   echo "==> Signing Prezent.app inside-out with Developer ID + Hardened Runtime (${APPLE_DEVELOPER_ID})..."
   for lib in "${FRAMEWORKS_DIR}"/*.dylib; do
     [[ -L "${lib}" ]] && continue
     codesign --force --options runtime --timestamp --sign "${APPLE_DEVELOPER_ID}" "${lib}"
   done
+  sign_sparkle --options runtime --timestamp --sign "${APPLE_DEVELOPER_ID}"
   codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${APPLE_DEVELOPER_ID}" "${MAIN_BIN}"
   codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${APPLE_DEVELOPER_ID}" "${APP_BUNDLE}"
 
@@ -319,6 +367,7 @@ else
     [[ -L "${lib}" ]] && continue
     codesign --force --sign - "${lib}"
   done
+  sign_sparkle --sign -
   codesign --force --entitlements "${ENTITLEMENTS}" --sign - "${MAIN_BIN}"
   codesign --force --entitlements "${ENTITLEMENTS}" --sign - "${APP_BUNDLE}"
   codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"

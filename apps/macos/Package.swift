@@ -30,6 +30,11 @@ let package = Package(
     products: [
         .executable(name: "PrezentApp", targets: ["PrezentApp"])
     ],
+    dependencies: [
+        // In-app updates (signed appcast on GitHub Releases). packaging/macos/build_dmg.sh embeds and signs
+        // Sparkle.framework; release.yml signs each DMG with the sign_update tool of this same version.
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")
+    ],
     targets: [
         .systemLibrary(
             name: "CPrezentCore",
@@ -41,7 +46,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "PrezentApp",
-            dependencies: ["CPrezentCore", "CPrezentEngine"],
+            dependencies: [
+                "CPrezentCore",
+                "CPrezentEngine",
+                .product(name: "Sparkle", package: "Sparkle")
+            ],
             path: "Sources/PrezentApp",
             swiftSettings: [
                 .swiftLanguageMode(.v5),

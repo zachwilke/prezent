@@ -85,6 +85,7 @@
                 <!-- Ctrl+, is added in code-behind: the VirtualKey enum has no name for the comma key. -->
                 <MenuFlyoutItem x:Name="SettingsMenuItem" Text="Settings…" Click="OnOpenSettings" />
                 <MenuFlyoutItem Text="Key Mappings…" Click="OnOpenKeyMappings" />
+                <MenuFlyoutItem Text="Check for Updates…" Click="OnCheckForUpdates" />
             </MenuBarItem>
 
             <MenuBarItem Title="Presentation">

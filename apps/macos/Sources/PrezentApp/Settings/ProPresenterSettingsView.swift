@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 
 public struct ProPresenterSettingsView: View {
     @ObservedObject var store: EngineStore
-    @Environment(\.dismiss) private var dismiss
+    /// nil where Settings is shown without the app's updater (previews, tests).
+    var updater: AppUpdater?
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var newGroupName: String = ""
     @State private var newGroupColor: String = "#22D3EE"
     @State private var captionTestInput: String = "Welcome everyone, please turn to John 3:16"
@@ -15,11 +17,18 @@ public struct ProPresenterSettingsView: View {
     @State private var newIntervalMinute: Int = 55
     @State private var newIntervalActionKind: String = "timer_start"
     @State private var newIntervalTargetId: String = "timer_countdown"
-    var isStandaloneWindow: Bool = false
-
-    public init(store: EngineStore, isStandaloneWindow: Bool = false) {
+    public init(store: EngineStore) {
         self.store = store
-        self.isStandaloneWindow = isStandaloneWindow
+    }
+
+    init(store: EngineStore, updater: AppUpdater) {
+        self.store = store
+        self.updater = updater
+    }
+
+    /// Before opening something that appears on the main window (a sheet), so it is not hidden behind Settings.
+    private func closeSettingsWindow() {
+        dismissWindow(id: PrezentWindowID.settings)
     }
 
     public var body: some View {
@@ -36,9 +45,6 @@ public struct ProPresenterSettingsView: View {
                 Spacer()
                 BoothIconButton(systemImage: "keyboard", label: "Keys", tooltip: "Open Custom Key Mappings") {
                     store.showKeyMappings = true
-                }
-                if !isStandaloneWindow {
-                    BoothIconButton(systemImage: "xmark", tooltip: "Close Settings") { dismiss() }
                 }
             }
             .padding(.horizontal, 14)
@@ -236,6 +242,12 @@ public struct ProPresenterSettingsView: View {
                 }
             }
 
+            if let updater, updater.isAvailable {
+                settingsCard("Software Updates", icon: "arrow.down.circle") {
+                    UpdatesSettingsContent(updater: updater)
+                }
+            }
+
             settingsCard("Workspace & Familiarity", icon: "square.grid.2x2") {
                 HStack {
                     Text("Operator Interface Mode")
@@ -330,7 +342,7 @@ public struct ProPresenterSettingsView: View {
                     }
                     Spacer()
                     Button {
-                        store.showSettingsSheet = false
+                        closeSettingsWindow()
                         store.showThemeDesigner = true
                     } label: {
                         Label("Open Theme Designer…", systemImage: "paintbrush.pointed.fill")
@@ -454,7 +466,7 @@ public struct ProPresenterSettingsView: View {
                         tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
                         isProminent: true
                     ) {
-                        if !isStandaloneWindow { dismiss() }
+                        closeSettingsWindow()
                         store.showConfigureScreens = true
                     }
 
@@ -463,7 +475,7 @@ public struct ProPresenterSettingsView: View {
                         label: "Edit Looks…",
                         tooltip: "Open 8-Layer Audience Looks Matrix (⇧⌘1)"
                     ) {
-                        if !isStandaloneWindow { dismiss() }
+                        closeSettingsWindow()
                         store.showEditLooks = true
                     }
 
@@ -472,7 +484,7 @@ public struct ProPresenterSettingsView: View {
                         label: "Test Patterns…",
                         tooltip: "Open Calibration Test Patterns"
                     ) {
-                        if !isStandaloneWindow { dismiss() }
+                        closeSettingsWindow()
                         store.showTestPatterns = true
                     }
 
@@ -618,7 +630,7 @@ public struct ProPresenterSettingsView: View {
                         .font(.system(size: 12))
                     Spacer()
                     BoothIconButton(systemImage: "record.circle", label: "Capture Settings…", tooltip: "Configure Disk MP4/HEVC & RTMP Streaming") {
-                        if !isStandaloneWindow { dismiss() }
+                        closeSettingsWindow()
                         store.showCaptureSettings = true
                     }
                 }
@@ -1568,7 +1580,7 @@ public struct ProPresenterSettingsView: View {
                         .font(.system(size: 12, design: .monospaced))
                     Spacer()
                     BoothIconButton(systemImage: "globe", label: "SongSelect", tooltip: "Open SongSelect Drop-In") {
-                        if !isStandaloneWindow { dismiss() }
+                        closeSettingsWindow()
                         store.showSongSelect = true
                     }
                     BoothIconButton(systemImage: "tablecells", label: "CSV", tooltip: "Export CCLI Usage CSV") {
@@ -1898,7 +1910,7 @@ public struct ProPresenterSettingsView: View {
                         }
                     }
                     BoothIconButton(systemImage: "wand.and.stars", label: "Migration Wizard…", tooltip: "Scan & Import ProPresenter / EasyWorship Libraries") {
-                        if !isStandaloneWindow { dismiss() }
+                        closeSettingsWindow()
                         store.showOnboarding = true
                     }
                 }
@@ -1965,7 +1977,7 @@ public struct ProPresenterSettingsView: View {
                     .font(.system(size: 12))
                     Spacer()
                     Button("Open Live Captions & /captions QR…") {
-                        store.showSettingsSheet = false
+                        closeSettingsWindow()
                         store.showLiveCaptionsSheet = true
                     }
                     .buttonStyle(.borderedProminent)
@@ -2061,6 +2073,42 @@ public struct ProPresenterSettingsView: View {
         panel.nameFieldStringValue = "Prezent_CCLI_Report.\(format)"
         if panel.runModal() == .OK, let url = panel.url {
             store.exportCcliReport(to: url.path, format: format)
+        }
+    }
+}
+
+/// Settings > General > Software Updates. Observes the updater so the toggles and "available" note stay current.
+private struct UpdatesSettingsContent: View {
+    @ObservedObject var updater: AppUpdater
+
+    var body: some View {
+        Toggle("Check for updates automatically (once a day, never during a show)", isOn: $updater.automaticallyChecks)
+            .toggleStyle(.switch)
+            .font(.system(size: 12))
+        Toggle("Download and install updates automatically when Prezent quits", isOn: $updater.automaticallyInstalls)
+            .toggleStyle(.switch)
+            .font(.system(size: 12))
+            .disabled(!updater.automaticallyChecks)
+
+        HStack(spacing: 8) {
+            Image(systemName: updater.pendingUpdateVersion.isEmpty ? "checkmark.seal" : "arrow.down.circle.fill")
+                .foregroundColor(
+                    updater.pendingUpdateVersion.isEmpty
+                        ? BrandTokens.Surface.textMuted.swiftUIColor
+                        : BrandTokens.Semantic.tallyPreview.swiftUIColor
+                )
+            Text(
+                updater.pendingUpdateVersion.isEmpty
+                    ? "Prezent \(updater.currentVersion)"
+                    : "Prezent \(updater.pendingUpdateVersion) is available (you have \(updater.currentVersion))."
+            )
+            .font(.system(size: 11))
+            .foregroundColor(BrandTokens.Surface.textSecondary.swiftUIColor)
+            Spacer()
+            Button(updater.pendingUpdateVersion.isEmpty ? "Check Now" : "Install Update…") {
+                updater.checkForUpdates()
+            }
+            .disabled(!updater.canCheckForUpdates)
         }
     }
 }
