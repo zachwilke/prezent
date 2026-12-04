@@ -357,7 +357,7 @@ struct PrezentMacApp: App {
         .defaultSize(width: 1100, height: 760)
         .commands {
             CommandGroup(replacing: .appSettings) {
-                SettingsMenuItem()
+                SettingsMenuItem(store: store)
             }
             CommandGroup(after: .appInfo) {
                 CheckForUpdatesMenuItem(updater: updater)
@@ -370,13 +370,15 @@ enum PrezentWindowID {
     static let settings = "settings"
 }
 
-/// App menu "Settings…" (⌘,) for the Settings window scene.
+/// App menu "Settings…" (⌘,) for the Settings window scene. Unavailable while the volunteer booth is locked.
 private struct SettingsMenuItem: View {
+    @ObservedObject var store: EngineStore
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Button("Settings…") { openWindow(id: PrezentWindowID.settings) }
             .keyboardShortcut(",", modifiers: .command)
+            .disabled(store.isBoothLocked)
     }
 }
 
@@ -397,6 +399,7 @@ private struct CheckForUpdatesMenuItem: View {
 struct PrezentMainWindowContent: View {
     @ObservedObject var store: EngineStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var showGpuPopover = false
 
     private var isCaptureActive: Bool {
@@ -660,7 +663,12 @@ struct PrezentMainWindowContent: View {
         .onChange(of: store.showSettingsSheet) { _, requested in
             guard requested else { return }
             store.showSettingsSheet = false
+            guard !store.isBoothLocked else { return }
             openWindow(id: PrezentWindowID.settings)
+        }
+        // Settings is its own window, so it can be open when the booth is locked: close it then.
+        .onChange(of: store.isBoothLocked) { _, locked in
+            if locked { dismissWindow(id: PrezentWindowID.settings) }
         }
         .onAppear {
             NSApp?.appearance = NSAppearance(named: store.appearanceMode == .light ? .aqua : .darkAqua)

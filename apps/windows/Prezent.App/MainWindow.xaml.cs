@@ -1482,6 +1482,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowSettingsDialogAsync(int initialPivotIndex)
     {
+        if (_vm.IsBoothLocked) return;   // Settings is locked in Volunteer Booth Mode
         // Already open: bring it forward on the requested page instead of building a second one.
         if (_settingsWindow is not null)
         {
@@ -3238,6 +3239,7 @@ public sealed partial class MainWindow : Window
         ThemesToolbarButton.IsEnabled = !locked;
         ReflowToolbarButton.IsEnabled = !locked;
         SettingsToolbarButton.IsEnabled = !locked;
+        if (locked) _settingsWindow?.Close();   // Settings is its own window, so it can be open when the booth locks
 
         BoothLockLabel.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
         BoothLockGlyph.Glyph = locked ? "\uE72E" : "\uE785";
