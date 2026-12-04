@@ -23,6 +23,8 @@ Prezent ships **signed, notarized, timestamped, and provenance-attested** native
 > **Important:** An **`Apple Distribution`** certificate is for Mac App Store / TestFlight only and **cannot** pass Gatekeeper for direct `.dmg` downloads. Direct distribution requires a **`Developer ID Application`** certificate.
 
 1. **Create your `Developer ID Application` certificate:**
+   - Easiest: *Xcode › Settings › Accounts* → select the Pinefall Studios LLC team → **Manage Certificates…** → **+** →
+     **Developer ID Application** (requires the Account Holder role). Or, on the web:
    - Sign in to [Apple Developer → Certificates](https://developer.apple.com/account/resources/certificates/list) under **Pinefall Studios LLC (`9U392G5YCV`)** (requires Account Holder role).
    - Click **+** → select **Developer ID Application** → choose **G2 Sub-CA (Xcode 11.4.1 or later)** → upload a CSR generated via *Keychain Access → Certificate Assistant → Request a Certificate From a Certificate Authority*.
    - Download `developerID_application.cer` and double-click to install it into your login keychain.
@@ -33,7 +35,13 @@ Prezent ships **signed, notarized, timestamped, and provenance-attested** native
      ```
 2. **Export the `.p12` for GitHub Actions:**
    - In *Keychain Access → My Certificates*, expand `Developer ID Application: Pinefall Studios LLC (9U392G5YCV)`, select **both** the certificate and its private key → *Export 2 items…* → save as `prezent_dev_id.p12` with a strong password.
-   - Base64-encode and upload as GitHub repository secrets (then delete the local `.p12`):
+   - After step 3, upload everything with one command, which first checks that the `.p12` opens and holds a
+     Developer ID Application certificate and that Apple accepts the API key:
+     ```bash
+     packaging/macos/set_release_secrets.sh --p12 prezent_dev_id.p12 \
+       --p8 AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer-id xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+     ```
+   - Or by hand: base64-encode and upload as GitHub repository secrets (then delete the local `.p12`):
      ```bash
      base64 -i prezent_dev_id.p12 | tr -d '\n' | gh secret set MACOS_CERT_P12_BASE64
      gh secret set MACOS_CERT_PASSWORD
@@ -44,7 +52,7 @@ Prezent ships **signed, notarized, timestamped, and provenance-attested** native
    - Open [App Store Connect → Users and Access → Integrations → App Store Connect API](https://appstoreconnect.apple.com/access/integrations/api).
    - Generate a new Team Key with the **Developer** (or **App Manager**) role.
    - Download `AuthKey_<KEY_ID>.p8` (one-time download) and note the **Key ID** and **Issuer ID**.
-   - Upload to GitHub Secrets (then delete the local `.p8`):
+   - Upload with `set_release_secrets.sh` (step 2), or by hand (then delete the local `.p8`):
      ```bash
      base64 -i AuthKey_XXXXXXXXXX.p8 | tr -d '\n' | gh secret set APPLE_API_KEY_P8_BASE64
      gh secret set APPLE_API_KEY_ID --body "XXXXXXXXXX"
@@ -114,10 +122,21 @@ Windows) is always available.
 | Trust | EdDSA signature on every DMG, checked against `SUPublicEDKey` in the app, plus Developer ID | MSIX Authenticode signature (publisher must match the installed package) |
 | Portable ZIP | — | Notified only; the button opens the download page |
 
-### One-time Sparkle key setup (macOS)
+### Sparkle key (macOS)
+
+**Done** (December 2026): the key pair is in the release maintainer's login keychain, the public key is committed as
+`packaging/macos/sparkle_public_ed_key.txt` and the private key is the `SPARKLE_PRIVATE_KEY` secret.
 
 The private key signs each release; the public key ships in every copy of the app. **Losing the private key
-means installed copies can never update again**, so keep the exported file in your password manager.
+means installed copies can never update again**, so keep a copy in your password manager:
+
+```bash
+apps/macos/.build/artifacts/sparkle/Sparkle/bin/generate_keys -x sparkle_private_key.txt
+# store the file's contents in your password manager, then:
+rm -P sparkle_private_key.txt
+```
+
+To set it up from scratch (new maintainer machine or a new repository):
 
 ```bash
 # 1. Sparkle's tools (same version as the app; fetched by any `swift build` of apps/macos).
@@ -147,6 +166,15 @@ No extra secret. `Prezent.appinstaller` names its stable `latest` URL and carrie
 never updates Prezent on its own; Prezent reads it, compares `MainPackage/@Version` with its own version and
 stages the update, which Windows applies when Prezent is closed. The package declares the `packageManagement`
 capability for this.
+
+### Windows in releases
+
+Releases are **macOS-only** until the repository variable `PREZENT_RELEASE_WINDOWS` is `true`. Set it once
+Azure Artifact Signing (section 2) is configured; from then on a tag also fails if Windows signing is missing:
+
+```bash
+gh variable set PREZENT_RELEASE_WINDOWS --body true
+```
 
 ---
 

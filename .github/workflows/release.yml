@@ -181,8 +181,11 @@ jobs:
             dist/macos/Prezent-*.dmg.sha256
             dist/macos/appcast.xml
 
+  # Windows builds join releases once the repository variable PREZENT_RELEASE_WINDOWS is "true" (set it after
+  # Azure Artifact Signing is configured; see docs/RELEASE_SIGNING.md). Until then releases are macOS-only.
   release-windows:
     name: Build & Sign Windows x64 (Azure Artifact Signing + MSIX + Portable ZIP)
+    if: ${{ vars.PREZENT_RELEASE_WINDOWS == 'true' }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -333,6 +336,7 @@ jobs:
   publish-release:
     name: Attest Provenance & Publish GitHub Release
     needs: [ release-macos, release-windows ]
+    if: ${{ !cancelled() && needs.release-macos.result == 'success' && (needs.release-windows.result == 'success' || needs.release-windows.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download macOS artifacts
@@ -342,6 +346,7 @@ jobs:
           path: release-assets
 
       - name: Download Windows artifacts
+        if: ${{ needs.release-windows.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: release-windows
@@ -353,13 +358,20 @@ jobs:
           cat *.sha256 > SHA256SUMS.txt
           ls -la
 
+      # Only the installers this release actually has (Windows may be skipped).
+      - name: List release installers
+        id: installers
+        run: |
+          {
+            echo 'paths<<EOF'
+            ls release-assets/Prezent-*.dmg release-assets/Prezent-*.msix release-assets/Prezent-*-portable.zip 2>/dev/null || true
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Generate SLSA Build Provenance Attestations
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: |
-            release-assets/Prezent-*.dmg
-            release-assets/Prezent-*.msix
-            release-assets/Prezent-*-portable.zip
+          subject-path: ${{ steps.installers.outputs.paths }}
 
       - name: Publish GitHub Release
         if: ${{ github.ref_type == 'tag' }}
