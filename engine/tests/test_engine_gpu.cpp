@@ -993,19 +993,19 @@ int main() {
         const size_t sidebar_px = (10u * 640u + 10u) * 4u;
         EXPECT_TRUE(rgba[sidebar_px + 0] == 104 && rgba[sidebar_px + 1] == 104 && rgba[sidebar_px + 2] == 104);
 
-        const fs::path png_out = fs::temp_directory_path() / "prezent_test_alignment_grid.png";
+        const std::filesystem::path png_out = std::filesystem::temp_directory_path() / "prezent_test_alignment_grid.png";
         std::error_code ec;
-        fs::remove(png_out, ec);
+        std::filesystem::remove(png_out, ec);
         EXPECT_TRUE(prezent_render_export_test_pattern_png(
             PREZENT_TEST_PATTERN_ALIGNMENT_GRID, 640, 360, "SCREEN_MAIN", png_out.string().c_str()) == PREZENT_OK);
-        EXPECT_TRUE(fs::exists(png_out) && fs::file_size(png_out) > 640u * 360u * 4u);
+        EXPECT_TRUE(std::filesystem::exists(png_out) && std::filesystem::file_size(png_out) > 640u * 360u * 4u);
         {
             std::ifstream pin(png_out, std::ios::binary);
             unsigned char sig[8]{};
             pin.read(reinterpret_cast<char*>(sig), 8);
             EXPECT_TRUE(sig[0] == 137 && sig[1] == 80 && sig[2] == 78 && sig[3] == 71); // valid PNG magic
         }
-        fs::remove(png_out, ec);
+        std::filesystem::remove(png_out, ec);
 
         // Turn off cleanly
         EXPECT_TRUE(prezent_render_set_test_pattern(renderer, nullptr, PREZENT_TEST_PATTERN_NONE, nullptr) == PREZENT_OK);
