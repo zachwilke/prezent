@@ -1,5 +1,6 @@
 #include "prezent/prezent_c.h"
 #include "prezent_render_c.h"
+#include "overlay_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -767,6 +768,88 @@ int main() {
         EXPECT_TRUE(prezent_render_present_frame(renderer) == PREZENT_OK);
         EXPECT_TRUE(prezent_render_get_media_transport_state(renderer, &mt) == PREZENT_OK);
         EXPECT_TRUE(mt.volume > 0.53f && mt.volume < 0.57f);
+    }
+
+    // ---- Multi-Screen Overlay Visual Key Deduplication & Non-Blocking StageRasterWorker ----
+    {
+        PrezentRenderSnapshot a{};
+        EXPECT_TRUE(prezent_get_render_snapshot(core, &a) == PREZENT_OK);
+        a.is_blackout = false;
+        a.active_layers_mask = PREZENT_LAYER_SLIDE | PREZENT_LAYER_MEDIA;
+        std::snprintf(a.live_slide_text, sizeof(a.live_slide_text), "%s", "Amazing grace! How sweet the sound");
+        std::snprintf(a.theme_text_color, sizeof(a.theme_text_color), "%s", "#FFFFFF");
+        a.theme_uppercase = false;
+        EXPECT_TRUE(prezent::render::snapshot_has_any_overlay(a));
+
+        // Non-visual fields (screen_id, revisions, media path, transitions) must produce the exact same visual key
+        // so Preview + Sanctuary + Lobby share one GPU texture without redundant HarfBuzz rasterization.
+        PrezentRenderSnapshot b = a;
+        b.frame_revision += 99;
+        b.media_revision += 42;
+        std::snprintf(b.screen_id, sizeof(b.screen_id), "%s", "screen_lobby");
+        std::snprintf(b.active_media_path, sizeof(b.active_media_path), "%s", "/media/4k_loop.mp4");
+        b.transition_duration_ms = 650;
+        const auto key_a = prezent::render::compute_overlay_visual_key(a, 1920, 1080);
+        const auto key_b = prezent::render::compute_overlay_visual_key(b, 1920, 1080);
+        EXPECT_TRUE(key_a == key_b);
+
+        // Changing any visual property or resolution must invalidate the key.
+        PrezentRenderSnapshot c = a;
+        std::snprintf(c.live_slide_text, sizeof(c.live_slide_text), "%s", "That saved a wretch like me");
+        EXPECT_TRUE(prezent::render::compute_overlay_visual_key(c, 1920, 1080) != key_a);
+
+        PrezentRenderSnapshot d = a;
+        std::snprintf(d.live_secondary_text, sizeof(d.live_secondary_text), "%s", "Sublime gracia del Senor");
+        EXPECT_TRUE(prezent::render::compute_overlay_visual_key(d, 1920, 1080) != key_a);
+
+        PrezentRenderSnapshot e = a;
+        std::snprintf(e.theme_text_color, sizeof(e.theme_text_color), "%s", "#FACC15");
+        EXPECT_TRUE(prezent::render::compute_overlay_visual_key(e, 1920, 1080) != key_a);
+
+        PrezentRenderSnapshot f = a;
+        f.theme_uppercase = true;
+        EXPECT_TRUE(prezent::render::compute_overlay_visual_key(f, 1920, 1080) != key_a);
+
+        PrezentRenderSnapshot g = a;
+        g.active_layers_mask |= PREZENT_LAYER_PROPS;
+        std::snprintf(g.active_props_text, sizeof(g.active_props_text), "%s", "NURSERY #14");
+        EXPECT_TRUE(prezent::render::compute_overlay_visual_key(g, 1920, 1080) != key_a);
+
+        EXPECT_TRUE(prezent::render::compute_overlay_visual_key(a, 1280, 720) != key_a);
+
+        PrezentRenderSnapshot blackout = a;
+        blackout.is_blackout = true;
+        EXPECT_TRUE(!prezent::render::snapshot_has_any_overlay(blackout));
+
+        // Background StageRasterWorker: non-blocking request -> ready handoff -> clean stop.
+        prezent::render::StageRasterWorker stage_worker;
+        EXPECT_TRUE(!stage_worker.has_work_or_ready());
+        stage_worker.request(core, 0xCAFEBABE12345678ULL, 320, 180);
+        // Duplicate request for the same hash coalesces without error.
+        stage_worker.request(core, 0xCAFEBABE12345678ULL, 320, 180);
+
+        uint64_t out_hash = 0;
+        uint32_t out_w = 0, out_h = 0;
+        std::vector<uint8_t> rgba;
+        bool consumed = false;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            if (stage_worker.consume_ready(out_hash, out_w, out_h, rgba)) {
+                consumed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(consumed);
+        EXPECT_TRUE(out_hash == 0xCAFEBABE12345678ULL);
+        EXPECT_TRUE(out_w == 320 && out_h == 180);
+        EXPECT_TRUE(rgba.size() == 320u * 180u * 4u);
+        EXPECT_TRUE(!stage_worker.has_work_or_ready());
+
+        // Second request reuses buffers cleanly; reset_pending drops queued/ready work; stop joins cleanly.
+        stage_worker.request(core, 0xDEADBEEF87654321ULL, 320, 180);
+        stage_worker.reset_pending();
+        stage_worker.stop();
+        EXPECT_TRUE(!stage_worker.has_work_or_ready());
     }
 
     prezent_render_destroy(renderer);

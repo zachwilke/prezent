@@ -1,5 +1,6 @@
 #import "prezent_render_c.h"
 #import "hap_decoder.hpp"
+#import "overlay_cache.hpp"
 
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
@@ -950,6 +951,10 @@ void stall_while_injected() {
     while (g_injected_faults[kFaultLoaderStall].load(std::memory_order_acquire) > 0) usleep(2000);
 }
 
+bool has_injected_fault(int site) {
+    return g_injected_faults[site].load(std::memory_order_acquire) > 0;
+}
+
 bool consume_injected_fault(int site) {
     int32_t left = g_injected_faults[site].load(std::memory_order_acquire);
     while (left > 0) {
@@ -960,6 +965,7 @@ bool consume_injected_fault(int site) {
 #else
 enum { kFaultInitMetal = 0, kFaultOverlayTexture = 1, kFaultLoaderStall = 2, kFaultSiteCount = 3 };
 inline void stall_while_injected() {}
+inline bool has_injected_fault(int) { return false; }
 inline bool consume_injected_fault(int) { return false; }
 #endif
 
@@ -986,23 +992,19 @@ bool rasterize_slide_overlay(
     const PrezentRenderSnapshot& snap,
     uint32_t width,
     uint32_t height,
-    id<MTLTexture> __strong* out_tex) {
+    id<MTLTexture> __strong* out_tex,
+    std::vector<uint8_t>* scratch_rgba = nullptr) {
     *out_tex = nil;
-    if (width == 0 || height == 0 || snap.is_blackout) return true;
+    if (width == 0 || height == 0 || !prezent::render::snapshot_has_any_overlay(snap)) return true;
 
     const char* main_txt = snap.is_logo_active ? "PREZENT" : snap.live_slide_text;
-    const bool has_any_overlay =
-        snap.is_logo_active ||
-        (snap.live_slide_text[0] != '\0') ||
-        (snap.announcement_text[0] != '\0') ||
-        (snap.active_props_text[0] != '\0') ||
-        (snap.active_message_text[0] != '\0') ||
-        snap.mask_enabled;
-    if (!has_any_overlay) return true;
 
     if (core && prezent_has_deterministic_text_engine(core)) {
         const size_t bytes_per_row = static_cast<size_t>(width) * 4;
-        std::vector<uint8_t> pixels(bytes_per_row * height, 0);
+        const size_t total_bytes = bytes_per_row * height;
+        std::vector<uint8_t> local_pixels;
+        std::vector<uint8_t>& pixels = scratch_rgba ? *scratch_rgba : local_pixels;
+        if (pixels.size() != total_bytes) pixels.resize(total_bytes);
         if (prezent_render_styled_overlay_bitmap(
                 core, &snap, width, height, pixels.data(), pixels.size()) == PREZENT_OK) {
             *out_tex = new_overlay_texture(device, width, height, pixels.data(), bytes_per_row);
@@ -2280,6 +2282,87 @@ struct PrezentRenderer {
         still_cache_bytes = 0;
     }
 
+    // Deduplicated LRU GPU Overlay Texture Cache (shared across Preview + Sanctuary + Lobby + repeat slides)
+    static constexpr size_t kOverlayCacheMaxEntries = 8;
+    struct CachedOverlayEntry {
+        id<MTLTexture> tex = nil;
+        uint64_t last_used = 0;
+    };
+    std::unordered_map<prezent::render::OverlayVisualKey, CachedOverlayEntry, prezent::render::OverlayVisualKeyHash> overlay_cache;
+    uint64_t overlay_cache_tick = 0;
+    std::vector<uint8_t> overlay_scratch_rgba;
+
+    // Non-blocking background Stage Display rasterizer + triple-buffered reusable Metal texture ring
+    static constexpr uint32_t kStageTexRingCount = 3;
+    prezent::render::StageRasterWorker stage_worker;
+    std::vector<uint8_t> stage_upload_rgba;
+    id<MTLTexture> stage_tex_ring[kStageTexRingCount] = {nil, nil, nil};
+    uint32_t stage_tex_slot = 0;
+    uint64_t stage_tex_hash = 0;
+    id<MTLTexture> stage_active_tex = nil;
+
+    void overlay_cache_clear() {
+        overlay_cache.clear();
+        overlay_cache_tick = 0;
+        stage_worker.reset_pending();
+        for (uint32_t i = 0; i < kStageTexRingCount; ++i) stage_tex_ring[i] = nil;
+        stage_tex_slot = 0;
+        stage_tex_hash = 0;
+        stage_active_tex = nil;
+    }
+
+    bool acquire_overlay_texture(
+        const PrezentRenderSnapshot& snap,
+        uint32_t width,
+        uint32_t height,
+        id<MTLTexture> __strong* out_tex) {
+        *out_tex = nil;
+        if (width == 0 || height == 0 || !prezent::render::snapshot_has_any_overlay(snap)) return true;
+
+        const auto key = prezent::render::compute_overlay_visual_key(snap, width, height);
+        const bool bypass_cache = has_injected_fault(kFaultOverlayTexture);
+        if (!bypass_cache) {
+            if (auto it = overlay_cache.find(key); it != overlay_cache.end() && it->second.tex != nil) {
+                it->second.last_used = ++overlay_cache_tick;
+                *out_tex = it->second.tex;
+                return true;
+            }
+        }
+
+        id<MTLTexture> next = nil;
+        if (!rasterize_slide_overlay(core, device, snap, width, height, &next, &overlay_scratch_rgba)) {
+            return false;
+        }
+        if (next != nil) {
+            while (overlay_cache.size() >= kOverlayCacheMaxEntries) {
+                auto oldest = overlay_cache.begin();
+                for (auto it = overlay_cache.begin(); it != overlay_cache.end(); ++it) {
+                    if (it->second.last_used < oldest->second.last_used) oldest = it;
+                }
+                overlay_cache.erase(oldest);
+            }
+            overlay_cache[key] = CachedOverlayEntry{next, ++overlay_cache_tick};
+        }
+        *out_tex = next;
+        return true;
+    }
+
+    id<MTLTexture> upload_stage_bitmap_to_ring(const uint8_t* rgba, uint32_t w, uint32_t h) {
+        if (!device || !rgba || w == 0 || h == 0) return nil;
+        const uint32_t slot = stage_tex_slot;
+        id<MTLTexture> tex = stage_tex_ring[slot];
+        if (!tex || tex.width != w || tex.height != h) {
+            tex = new_overlay_texture(device, w, h, rgba, static_cast<size_t>(w) * 4);
+            if (!tex) return nil;
+            stage_tex_ring[slot] = tex;
+        } else {
+            [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:static_cast<size_t>(w) * 4];
+        }
+        stage_tex_slot = (slot + 1u) % kStageTexRingCount;
+        stage_active_tex = tex;
+        return tex;
+    }
+
     // Forgets every queued or running load without waiting for it: its result is of an older generation.
     void drain_media_loader() {
         media->gen.fetch_add(1, std::memory_order_acq_rel);
@@ -2409,7 +2492,9 @@ struct PrezentRenderer {
         alive->store(false, std::memory_order_release);
         stop_observing_screens();
         worship_pad_audio.stop();
+        stage_worker.stop();
         drain_media_loader();
+        overlay_cache_clear();
         still_cache_clear();
         release_camera();
     }
@@ -2667,6 +2752,7 @@ struct PrezentRenderer {
         cached_warp.tr_x = 1.0f; cached_warp.br_x = 1.0f; cached_warp.br_y = 1.0f; cached_warp.bl_y = 1.0f;
         cached_warp.blend_gamma = 2.2f; cached_warp.led_crop_w = 1.0f; cached_warp.led_crop_h = 1.0f;
         drain_media_loader();
+        overlay_cache_clear();
         still_cache_clear();
         if (!media_loader_queue) {
             // Concurrent: a load stuck on an unreachable volume must not hold up every later background
@@ -3490,7 +3576,7 @@ struct PrezentRenderer {
         bool ok = true;
         if (snap.frame_revision != cur_rev) {
             id<MTLTexture> next = nil;
-            ok = rasterize_slide_overlay(core, device, snap, 1920, 1080, &next);
+            ok = acquire_overlay_texture(snap, 1920, 1080, &next);
             if (!ok && !overlay_failure_noticed) {
                 feedback->post("Slide text couldn't be drawn (graphics memory full?).");
             }
@@ -3499,7 +3585,9 @@ struct PrezentRenderer {
                 id<MTLTexture> previous = cur_tex;
                 cur_tex = next;
                 cur_rev = snap.frame_revision;
-                if (snap.transition_duration_ms == 0 || snap.transition_kind == PREZENT_TRANSITION_CUT || !has_presented || (previous == nil && next == nil)) {
+                if (previous == next) {
+                    // Overlay pixels did not change (e.g. media-only or timer revision bump): keep existing transition state untouched.
+                } else if (snap.transition_duration_ms == 0 || snap.transition_kind == PREZENT_TRANSITION_CUT || !has_presented || (previous == nil && next == nil)) {
                     prev_tex = nil;
                     trans_active = false;
                     trans_dur_sec = 0.0f;
@@ -3586,6 +3674,16 @@ struct PrezentRenderer {
             prev_slide_tex, cached_slide_tex, transition_start, transition_duration_sec, preview_alpha);
 
         // 3. Render ALL open physical display outputs FIRST (Sanctuary HDMI + Native Stage HDMI + Lobby/Livestream HDMI!)
+        // Consume any completed background Stage Display rasterization into the double-buffered Metal texture ring.
+        {
+            uint64_t ready_hash = 0;
+            uint32_t ready_w = 0, ready_h = 0;
+            if (stage_worker.consume_ready(ready_hash, ready_w, ready_h, stage_upload_rgba)) {
+                if (upload_stage_bitmap_to_ring(stage_upload_rgba.data(), ready_w, ready_h) != nil) {
+                    stage_tex_hash = ready_hash;
+                }
+            }
+        }
         bool outputs_ok = true;
         bool has_stage_output = false;
         const MetalVideoFrame empty_vf{};
@@ -3603,16 +3701,29 @@ struct PrezentRenderer {
                 PrezentStageSnapshot st_snap{};
                 if (prezent_get_stage_snapshot(core, &st_snap) == PREZENT_OK) {
                     const uint64_t sh = stage_snapshot_hash(st_snap);
-                    if (sh != target.cached_stage_hash || !target.cached_slide_tex) {
-                        constexpr uint32_t kStageW = 1920;
-                        constexpr uint32_t kStageH = 1080;
-                        std::vector<uint8_t> stage_px(static_cast<size_t>(kStageW) * kStageH * 4, 0);
-                        if (prezent_render_stage_display_bitmap(core, kStageW, kStageH, stage_px.data(), stage_px.size()) == PREZENT_OK) {
-                            id<MTLTexture> tex = new_overlay_texture(device, kStageW, kStageH, stage_px.data(), static_cast<size_t>(kStageW) * 4);
+                    constexpr uint32_t kStageW = 1920;
+                    constexpr uint32_t kStageH = 1080;
+                    if (stage_active_tex != nil && stage_tex_hash == sh) {
+                        target.cached_slide_tex = stage_active_tex;
+                        target.cached_stage_hash = sh;
+                    } else if (!target.cached_slide_tex) {
+                        // First Stage Display frame: rasterize once synchronously so initial output is never blank.
+                        const size_t needed = static_cast<size_t>(kStageW) * kStageH * 4;
+                        if (stage_upload_rgba.size() != needed) stage_upload_rgba.resize(needed);
+                        if (prezent_render_stage_display_bitmap(core, kStageW, kStageH, stage_upload_rgba.data(), stage_upload_rgba.size()) == PREZENT_OK) {
+                            id<MTLTexture> tex = upload_stage_bitmap_to_ring(stage_upload_rgba.data(), kStageW, kStageH);
                             if (tex) {
+                                stage_tex_hash = sh;
                                 target.cached_slide_tex = tex;
                                 target.cached_stage_hash = sh;
                             }
+                        }
+                    } else if (sh != target.cached_stage_hash) {
+                        // Subsequent 1-second clock/timer/slide updates run off the GPU presentation thread.
+                        stage_worker.request(core, sh, kStageW, kStageH);
+                        if (stage_active_tex != nil) {
+                            target.cached_slide_tex = stage_active_tex;
+                            target.cached_stage_hash = stage_tex_hash;
                         }
                     }
                     PrezentRenderSnapshot stage_pass_snap{};
@@ -3867,6 +3978,7 @@ PrezentStatus prezent_render_get_playback_telemetry(
 bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) try {
     if (!renderer) return false;
     if (renderer->media->in_flight.load(std::memory_order_acquire)) return true;
+    if (renderer->stage_worker.has_work_or_ready()) return true;
     if (!renderer->video_player.active_path.empty() && renderer->video_player.is_playing()) return true;
     // Also while the camera is still starting, interrupted or being retried: its frames arrive from another
     // queue, so only a running loop shows them the moment it (re)appears. A lost camera costs a plain present.

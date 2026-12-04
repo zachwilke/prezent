@@ -1,5 +1,6 @@
 #include "prezent_render_c.h"
 #include "hap_decoder.hpp"
+#include "overlay_cache.hpp"
 
 // NOMINMAX / WIN32_LEAN_AND_MEAN normally come from CMake; keep the file self-sufficient.
 #ifndef WIN32_LEAN_AND_MEAN
@@ -736,6 +737,46 @@ bool upload_rgba_texture(
     if (FAILED(device->CreateTexture2D(&desc, &init, &out_tex))) return false;
     if (FAILED(device->CreateShaderResourceView(out_tex.Get(), nullptr, &out_srv))) {
         out_tex.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool upload_or_update_rgba_texture(
+    ID3D11Device* dev,
+    ID3D11DeviceContext* ctx,
+    const uint8_t* rgba,
+    uint32_t w,
+    uint32_t h,
+    ComPtr<ID3D11Texture2D>& io_tex,
+    ComPtr<ID3D11ShaderResourceView>& io_srv) {
+    if (!dev || !ctx || !rgba || w == 0 || h == 0) return false;
+    if (io_tex && io_srv) {
+        D3D11_TEXTURE2D_DESC existing{};
+        io_tex->GetDesc(&existing);
+        if (existing.Width == w && existing.Height == h && existing.Usage == D3D11_USAGE_DEFAULT) {
+            ctx->UpdateSubresource(io_tex.Get(), 0, nullptr, rgba, w * 4, 0);
+            return true;
+        }
+    }
+    io_tex.Reset();
+    io_srv.Reset();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = rgba;
+    init.SysMemPitch = w * 4;
+    if (FAILED(dev->CreateTexture2D(&desc, &init, &io_tex))) return false;
+    if (FAILED(dev->CreateShaderResourceView(io_tex.Get(), nullptr, &io_srv))) {
+        io_tex.Reset();
         return false;
     }
     return true;
@@ -1918,10 +1959,100 @@ struct PrezentRenderer {
         still_cache_bytes = 0;
     }
 
+    // Deduplicated LRU GPU Overlay Texture Cache (shared across Preview + Sanctuary + Lobby + repeat slides)
+    static constexpr size_t kOverlayCacheMaxEntries = 8;
+    struct CachedOverlayEntry {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        uint64_t last_used = 0;
+    };
+    std::unordered_map<prezent::render::OverlayVisualKey, CachedOverlayEntry, prezent::render::OverlayVisualKeyHash> overlay_cache;
+    uint64_t overlay_cache_tick = 0;
+    std::vector<uint8_t> overlay_scratch_rgba;
+
+    // Non-blocking background Stage Display rasterizer + triple-buffered reusable D3D11 texture ring
+    static constexpr uint32_t kStageTexRingCount = 3;
+    prezent::render::StageRasterWorker stage_worker;
+    std::vector<uint8_t> stage_upload_rgba;
+    ComPtr<ID3D11Texture2D> stage_tex_ring[kStageTexRingCount];
+    ComPtr<ID3D11ShaderResourceView> stage_srv_ring[kStageTexRingCount];
+    uint32_t stage_tex_slot = 0;
+    uint64_t stage_tex_hash = 0;
+    ComPtr<ID3D11Texture2D> stage_active_tex;
+    ComPtr<ID3D11ShaderResourceView> stage_active_srv;
+
+    void overlay_cache_clear() {
+        overlay_cache.clear();
+        overlay_cache_tick = 0;
+        stage_worker.reset_pending();
+        for (uint32_t i = 0; i < kStageTexRingCount; ++i) {
+            stage_tex_ring[i].Reset();
+            stage_srv_ring[i].Reset();
+        }
+        stage_tex_slot = 0;
+        stage_tex_hash = 0;
+        stage_active_tex.Reset();
+        stage_active_srv.Reset();
+    }
+
+    bool acquire_overlay_texture(
+        const PrezentRenderSnapshot& snap,
+        uint32_t w,
+        uint32_t h,
+        ComPtr<ID3D11Texture2D>& out_tex,
+        ComPtr<ID3D11ShaderResourceView>& out_srv) {
+        out_tex.Reset();
+        out_srv.Reset();
+        if (!prezent::render::snapshot_has_any_overlay(snap)) return true;
+        if (!core || !device || !prezent_has_deterministic_text_engine(core)) return true;
+
+        const auto key = prezent::render::compute_overlay_visual_key(snap, w, h);
+        if (auto it = overlay_cache.find(key); it != overlay_cache.end() && it->second.srv) {
+            it->second.last_used = ++overlay_cache_tick;
+            out_tex = it->second.tex;
+            out_srv = it->second.srv;
+            return true;
+        }
+
+        const size_t needed = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        if (overlay_scratch_rgba.size() != needed) overlay_scratch_rgba.resize(needed);
+        ComPtr<ID3D11Texture2D> next_tex;
+        ComPtr<ID3D11ShaderResourceView> next_srv;
+        if (prezent_render_styled_overlay_bitmap(core, &snap, w, h, overlay_scratch_rgba.data(), overlay_scratch_rgba.size()) != PREZENT_OK ||
+            !upload_rgba_texture(device.Get(), overlay_scratch_rgba.data(), w, h, next_tex, next_srv)) {
+            return false;
+        }
+
+        while (overlay_cache.size() >= kOverlayCacheMaxEntries) {
+            auto oldest = overlay_cache.begin();
+            for (auto it = overlay_cache.begin(); it != overlay_cache.end(); ++it) {
+                if (it->second.last_used < oldest->second.last_used) oldest = it;
+            }
+            overlay_cache.erase(oldest);
+        }
+        overlay_cache[key] = CachedOverlayEntry{next_tex, next_srv, ++overlay_cache_tick};
+        out_tex = next_tex;
+        out_srv = next_srv;
+        return true;
+    }
+
+    bool upload_stage_bitmap_to_ring(const uint8_t* rgba, uint32_t w, uint32_t h) {
+        if (!device || !context || !rgba || w == 0 || h == 0) return false;
+        const uint32_t slot = stage_tex_slot;
+        if (!upload_or_update_rgba_texture(device.Get(), context.Get(), rgba, w, h, stage_tex_ring[slot], stage_srv_ring[slot])) {
+            return false;
+        }
+        stage_active_tex = stage_tex_ring[slot];
+        stage_active_srv = stage_srv_ring[slot];
+        stage_tex_slot = (slot + 1u) % kStageTexRingCount;
+        return true;
+    }
+
     ~PrezentRenderer() {
         // A destructor that throws ends the process: nothing below is worth that.
         try {
             stop_media_worker();
+            stage_worker.stop();
             wasapi_audio.stop();
             program_recorder.stop();
             release_device_resources();   // also stops the video / camera decode threads
@@ -2542,7 +2673,6 @@ struct PrezentRenderer {
     bool ndi_was_active = false;
     bool decklink_was_active = false;
     std::vector<uint8_t> ndi_stream_rgba;
-    std::vector<uint8_t> cached_slide_rgba;
     PrezentScreenWarpConfig cached_warp{};
     uint32_t slide_w = 1920;
     uint32_t slide_h = 1080;
@@ -2836,6 +2966,7 @@ struct PrezentRenderer {
     // it (window handles and sizes, the adapter choice, the Media Foundation device manager).
     void release_device_resources() {
         cancel_media_load();      // an in-flight decode targets the old device: its result is dropped
+        overlay_cache_clear();
         still_cache_clear();
         stop_video();             // their decode threads use the device
         stop_camera();
@@ -3326,33 +3457,18 @@ struct PrezentRenderer {
             ComPtr<ID3D11ShaderResourceView> previous_srv = slide_srv;
             slide_tex.Reset();
             slide_srv.Reset();
-            cached_slide_rgba.clear();
 
-            if (!snap.is_blackout && core && prezent_has_deterministic_text_engine(core)) {
-                const bool has_any_overlay =
-                    snap.is_logo_active ||
-                    snap.live_slide_text[0] != '\0' ||
-                    snap.announcement_text[0] != '\0' ||
-                    snap.active_props_text[0] != '\0' ||
-                    snap.active_message_text[0] != '\0' ||
-                    snap.mask_enabled;
-                if (has_any_overlay) {
-                    cached_slide_rgba.resize(static_cast<size_t>(slide_w) * static_cast<size_t>(slide_h) * 4);
-                    if (prezent_render_styled_overlay_bitmap(
-                            core, &snap, slide_w, slide_h,
-                            cached_slide_rgba.data(), cached_slide_rgba.size()) != PREZENT_OK ||
-                        !upload_rgba_texture(device.Get(), cached_slide_rgba.data(), slide_w, slide_h, slide_tex, slide_srv)) {
-                        cached_slide_rgba.clear();
-                        notices.raise("slide", "The slide text could not be drawn. The output shows the background only while Prezent keeps trying.");
-                        slide_retry_owed = true;
-                        slide_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                    }
-                }
+            if (!acquire_overlay_texture(snap, slide_w, slide_h, slide_tex, slide_srv)) {
+                notices.raise("slide", "The slide text could not be drawn. The output shows the background only while Prezent keeps trying.");
+                slide_retry_owed = true;
+                slide_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             }
             if (!slide_retry_owed) notices.clear("slide");   // drawn, or nothing to draw any more
 
-            // Keep cold-start first slide instant; after that allow smooth crossfade, fade-out, and fade-in from blank.
-            if (snap.transition_duration_ms == 0 || snap.transition_kind == PREZENT_TRANSITION_CUT || !has_presented_slide || (!previous_srv && !slide_srv)) {
+            // Keep cold-start first slide instant; skip spurious crossfade if overlay pixels did not change.
+            if (previous_srv.Get() == slide_srv.Get()) {
+                // Visual overlay unchanged (e.g. media-only or timer revision bump).
+            } else if (snap.transition_duration_ms == 0 || snap.transition_kind == PREZENT_TRANSITION_CUT || !has_presented_slide || (!previous_srv && !slide_srv)) {
                 prev_slide_tex.Reset();
                 prev_slide_srv.Reset();
                 transition_active = false;
@@ -3521,21 +3637,13 @@ struct PrezentRenderer {
             tgt.slide_tex.Reset();
             tgt.slide_srv.Reset();
 
-            if (!scr_snap.is_blackout && core && prezent_has_deterministic_text_engine(core)) {
-                const bool has_any =
-                    scr_snap.is_logo_active || scr_snap.live_slide_text[0] != '\0' ||
-                    scr_snap.announcement_text[0] != '\0' || scr_snap.active_props_text[0] != '\0' ||
-                    scr_snap.active_message_text[0] != '\0' || scr_snap.mask_enabled;
-                if (has_any) {
-                    std::vector<uint8_t> rgba(static_cast<size_t>(slide_w) * slide_h * 4, 0);
-                    if (prezent_render_styled_overlay_bitmap(core, &scr_snap, slide_w, slide_h, rgba.data(), rgba.size()) != PREZENT_OK ||
-                        !upload_rgba_texture(device.Get(), rgba.data(), slide_w, slide_h, tgt.slide_tex, tgt.slide_srv)) {
-                        tgt.slide_retry_owed = true;
-                        tgt.slide_retry_at = now + std::chrono::seconds(1);
-                    }
-                }
+            if (!acquire_overlay_texture(scr_snap, slide_w, slide_h, tgt.slide_tex, tgt.slide_srv)) {
+                tgt.slide_retry_owed = true;
+                tgt.slide_retry_at = now + std::chrono::seconds(1);
             }
-            if (scr_snap.transition_duration_ms == 0 || scr_snap.transition_kind == PREZENT_TRANSITION_CUT || !tgt.has_presented_slide || (!previous_srv && !tgt.slide_srv)) {
+            if (previous_srv.Get() == tgt.slide_srv.Get()) {
+                // Visual overlay unchanged (e.g. media-only or timer revision bump).
+            } else if (scr_snap.transition_duration_ms == 0 || scr_snap.transition_kind == PREZENT_TRANSITION_CUT || !tgt.has_presented_slide || (!previous_srv && !tgt.slide_srv)) {
                 tgt.prev_slide_tex.Reset();
                 tgt.prev_slide_srv.Reset();
                 tgt.transition_active = false;
@@ -4098,7 +4206,7 @@ bool prezent_render_needs_continuous_present(const PrezentRenderer* renderer) tr
          std::chrono::steady_clock::now() < renderer->display_settle_until)) {
         return true;
     }
-    if (renderer->media_load_in_flight || renderer->slide_retry_owed) return true;
+    if (renderer->media_load_in_flight || renderer->slide_retry_owed || renderer->stage_worker.has_work_or_ready()) return true;
     if (!renderer->video_player.active_path.empty() && renderer->video_player.is_playing()) return true;
     if (renderer->camera_input.active || (renderer->camera_wanted && renderer->mf_started)) return true;
     if (renderer->any_transition_active()) return true;
@@ -4174,6 +4282,15 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) try {
     }
 
     // 1. Render ALL open physical screen outputs FIRST (Sanctuary + Native Stage Display + Lobby/Livestream)
+    {
+        uint64_t ready_hash = 0;
+        uint32_t ready_w = 0, ready_h = 0;
+        if (renderer->stage_worker.consume_ready(ready_hash, ready_w, ready_h, renderer->stage_upload_rgba)) {
+            if (renderer->upload_stage_bitmap_to_ring(renderer->stage_upload_rgba.data(), ready_w, ready_h)) {
+                renderer->stage_tex_hash = ready_hash;
+            }
+        }
+    }
     bool any_live_swap = false;
     bool has_stage_output = false;
     bool used_vsync_leader = false;
@@ -4191,11 +4308,27 @@ PrezentStatus prezent_render_present_frame(PrezentRenderer* renderer) try {
             PrezentStageSnapshot st_snap{};
             if (prezent_get_stage_snapshot(renderer->core, &st_snap) == PREZENT_OK) {
                 const uint64_t sh = PrezentRenderer::stage_snapshot_hash(st_snap);
-                if (sh != tgt.cached_stage_hash || !tgt.slide_srv) {
-                    std::vector<uint8_t> stage_px(static_cast<size_t>(renderer->slide_w) * renderer->slide_h * 4, 0);
-                    if (prezent_render_stage_display_bitmap(renderer->core, renderer->slide_w, renderer->slide_h, stage_px.data(), stage_px.size()) == PREZENT_OK &&
-                        upload_rgba_texture(renderer->device.Get(), stage_px.data(), renderer->slide_w, renderer->slide_h, tgt.slide_tex, tgt.slide_srv)) {
+                if (renderer->stage_active_srv && renderer->stage_tex_hash == sh) {
+                    tgt.slide_tex = renderer->stage_active_tex;
+                    tgt.slide_srv = renderer->stage_active_srv;
+                    tgt.cached_stage_hash = sh;
+                } else if (!tgt.slide_srv) {
+                    const size_t needed = static_cast<size_t>(renderer->slide_w) * renderer->slide_h * 4;
+                    if (renderer->stage_upload_rgba.size() != needed) renderer->stage_upload_rgba.resize(needed);
+                    if (prezent_render_stage_display_bitmap(renderer->core, renderer->slide_w, renderer->slide_h,
+                                                            renderer->stage_upload_rgba.data(), renderer->stage_upload_rgba.size()) == PREZENT_OK &&
+                        renderer->upload_stage_bitmap_to_ring(renderer->stage_upload_rgba.data(), renderer->slide_w, renderer->slide_h)) {
+                        renderer->stage_tex_hash = sh;
+                        tgt.slide_tex = renderer->stage_active_tex;
+                        tgt.slide_srv = renderer->stage_active_srv;
                         tgt.cached_stage_hash = sh;
+                    }
+                } else if (sh != tgt.cached_stage_hash) {
+                    renderer->stage_worker.request(renderer->core, sh, renderer->slide_w, renderer->slide_h);
+                    if (renderer->stage_active_srv) {
+                        tgt.slide_tex = renderer->stage_active_tex;
+                        tgt.slide_srv = renderer->stage_active_srv;
+                        tgt.cached_stage_hash = renderer->stage_tex_hash;
                     }
                 }
                 PrezentRenderSnapshot stage_pass{};
