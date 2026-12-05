@@ -1480,6 +1480,9 @@ public static partial class PrezentNative
     [LibraryImport(CoreLib, EntryPoint = "prezent_seed_demo_data")]
     public static partial PrezentStatus SeedDemoData(nint engine);
 
+    [LibraryImport(CoreLib, EntryPoint = "prezent_seed_new_library")]
+    public static partial PrezentStatus SeedNewLibrary(nint engine, out int outHymnsAdded);
+
     [LibraryImport(CoreLib, EntryPoint = "prezent_get_schedule_item_count")]
     public static partial int GetScheduleItemCount(nint engine);
 

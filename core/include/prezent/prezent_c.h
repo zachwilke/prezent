@@ -474,6 +474,10 @@ PREZENT_API PrezentStatus prezent_set_workspace_mode(PrezentEngine* engine, Prez
 
 /* Sample / Library / Schedule CRUD */
 PREZENT_API PrezentStatus prezent_seed_demo_data(PrezentEngine* engine);
+/* A library opened for the first time: the starter content (props, macros, starter Bible verses) with
+   an empty schedule, plus the public-domain hymnal. Does nothing on a library that already has starter
+   content, so the apps call it on every launch. out_hymns_added may be NULL. */
+PREZENT_API PrezentStatus prezent_seed_new_library(PrezentEngine* engine, int32_t* out_hymns_added);
 PREZENT_API int32_t prezent_get_schedule_item_count(const PrezentEngine* engine);
 PREZENT_API PrezentStatus prezent_get_schedule_item_summary(
     const PrezentEngine* engine,

@@ -1605,11 +1605,18 @@ public final class EngineStore: ObservableObject {
 
     private func finishEngineStartup(startedAt t0: CFAbsoluteTime?, seedStarterContent: Bool) {
         guard let core else { return }
-        if seedStarterContent {
-            // Built-in starter content (default schedule, themes, BSB); a no-op on later launches.
+        var isNewLibrary = false
+        if seedStarterContent && isTemporarySession {
+            // An in-memory library: the built-in sample service, so there is something to show.
             sampleContentLoaded = prezent_seed_demo_data(core) == PREZENT_OK
-            if !sampleContentLoaded {
-                operatorNotice = "The built-in starter content (default schedule, themes, sample Bible) could not be written to the library. Check the red banner for a saving problem."
+        } else if seedStarterContent {
+            // A library opened for the first time gets the starter content (macros, sample Bible verses),
+            // an empty schedule and the public-domain hymnal; a no-op on every later launch.
+            var hymnsAdded: Int32 = 0
+            if prezent_seed_new_library(core, &hymnsAdded) == PREZENT_OK {
+                isNewLibrary = hymnsAdded > 0
+            } else {
+                operatorNotice = "The built-in starter content (hymnal, sample Bible verses, macros) could not be written to the library. Check the red banner for a saving problem."
             }
         }
         canLoadSampleContent = isTemporarySession && !sampleContentLoaded
@@ -1625,7 +1632,8 @@ public final class EngineStore: ObservableObject {
         refreshPersistenceStatus()
         // Not in a temporary session: the wizard's migration import would go into a library
         // that is thrown away at quit.
-        if usesDefaultLibrary && !hasCompletedOnboarding && !isTemporarySession {
+        // A new library (first launch, or the old library was removed) always starts with onboarding.
+        if usesDefaultLibrary && (!hasCompletedOnboarding || isNewLibrary) && !isTemporarySession {
             showOnboarding = true
         }
         if let t0 {

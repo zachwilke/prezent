@@ -394,7 +394,12 @@ public:
     // and by any commit made through another connection.
     uint64_t slides_epoch() const;
 
-    bool seed_demo_data();
+    // Starter content for a library: themes' companions (props, macros), the starter BSB verses and,
+    // with sample_service, a sample service (two hymns and a welcome slide in the first schedule).
+    // Does nothing on a library that already has it.
+    bool seed_demo_data(bool sample_service = true);
+    // True once seed_demo_data() has run on this library (in either form).
+    bool has_starter_content() const;
 
     // Schedule / Playlist operations
     std::string get_default_schedule_id() const;

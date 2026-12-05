@@ -566,9 +566,26 @@ PrezentStatus ShowEngine::set_workspace_mode(PrezentWorkspaceMode mode) {
 }
 
 PrezentStatus ShowEngine::seed_demo_data() {
+    return seed_starter_content(true);
+}
+
+PrezentStatus ShowEngine::seed_new_library(int32_t* hymns_added) {
+    if (hymns_added) *hymns_added = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (db_.has_starter_content()) return PREZENT_OK;  // not new: leave the operator's library alone
+    }
+    const PrezentStatus status = seed_starter_content(false);
+    if (status != PREZENT_OK) return status;
+    const int32_t added = seed_public_domain_hymnal();
+    if (hymns_added) *hymns_added = added;
+    return PREZENT_OK;
+}
+
+PrezentStatus ShowEngine::seed_starter_content(bool sample_service) {
     std::lock_guard<std::mutex> bible_lock(bible_write_mu_);
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_.seed_demo_data()) return PREZENT_ERR_DB;
+    if (!db_.seed_demo_data(sample_service)) return PREZENT_ERR_DB;
     invalidate_render_cache_locked();
     if (state_.active_schedule_id.empty() || !db_.schedule_exists(state_.active_schedule_id)) {
         state_.active_schedule_id = db_.get_default_schedule_id();
@@ -580,7 +597,7 @@ PrezentStatus ShowEngine::seed_demo_data() {
             state_.preview_slide_index = 0;
         }
     }
-    if (announcement_text_.empty()) {
+    if (sample_service && announcement_text_.empty()) {
         announcement_text_ = "Welcome to Sunday Worship\nCoffee & Fellowship in the Lobby at 10:15 AM";
     }
     persist_journal_locked();

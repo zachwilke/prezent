@@ -212,7 +212,7 @@ public static class SongSelectDialog
 
         // ---- Tab 3: Offline Public-Domain Hymnal ----
         var hymnalFilterBox = new TextBox { PlaceholderText = "Filter offline library & hymns…", Width = 430 };
-        var seedHymnalBtn = new Button { Content = "Install 25 Built-In Hymns" };
+        var seedHymnalBtn = new Button { Content = "Install Built-In Hymnal" };
         var hymnalStatus = new TextBlock { FontSize = 12, Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
         var hymnalItems = new List<LibraryItemDto>();
         var hymnalList = new ListView { Height = 260, SelectionMode = ListViewSelectionMode.Single };
@@ -221,7 +221,7 @@ public static class SongSelectDialog
 
         void RefreshHymnalList()
         {
-            var items = vm.QueryLibraryItems(hymnalFilterBox.Text?.Trim() ?? "", 100);
+            var items = vm.QueryLibraryItems(hymnalFilterBox.Text?.Trim() ?? "", 1000);
             hymnalItems.Clear();
             hymnalList.Items.Clear();
             foreach (var it in items)
@@ -251,8 +251,8 @@ public static class SongSelectDialog
             int added = vm.SeedPublicDomainHymnal();
             RefreshHymnalList();
             hymnalStatus.Text = added > 0
-                ? $"Installed {added} classic public-domain hymns into your offline library."
-                : "All 25 built-in public-domain hymns are already installed.";
+                ? $"Installed {added} public-domain hymns into your offline library."
+                : "All of the built-in public-domain hymns are already installed.";
             showNotice(hymnalStatus.Text);
         };
         addHymnBtn.Click += (_, _) =>

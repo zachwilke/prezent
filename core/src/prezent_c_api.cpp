@@ -1105,6 +1105,12 @@ PrezentStatus prezent_import_online_song_hit(
     return PREZENT_OK;
 } catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
 
+PrezentStatus prezent_seed_new_library(PrezentEngine* engine, int32_t* out_hymns_added) try {
+    if (out_hymns_added) *out_hymns_added = 0;
+    if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
+    return engine->impl->seed_new_library(out_hymns_added);
+} catch (...) { prezent_log_caught(__func__); return PREZENT_ERR_INTERNAL; }
+
 PrezentStatus prezent_seed_public_domain_hymnal(PrezentEngine* engine, int32_t* out_hymns_added) try {
     if (!engine || !engine->impl) return PREZENT_ERR_INVALID_ARG;
     const uint32_t failures = storage_failures();

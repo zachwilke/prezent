@@ -1,5 +1,8 @@
 #include "ecosystem/public_domain_hymnal.hpp"
 
+#include <cctype>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -7,11 +10,16 @@ namespace prezent::ecosystem {
 
 namespace {
 
+constexpr const char* kLibraryName = "Public Domain Hymnal";
+
 struct PdSlide {
     const char* label;
     const char* color;
     const char* text;
 };
+
+constexpr const char* kVerseColor = "#4F46E5";
+constexpr const char* kChorusColor = "#0D9488";
 
 struct PdHymn {
     const char* title;
@@ -21,6 +29,27 @@ struct PdHymn {
     std::vector<PdSlide> slides;
 };
 
+// Generated from the Open Hymnal Project by tools/hymnal/build_open_hymnal.py.
+struct OhSlide {
+    const char* label;
+    const char* text;
+};
+
+struct OhHymn {
+    const char* title;
+    const char* author;
+    std::vector<OhSlide> slides;
+};
+
+const std::vector<OhHymn>& open_hymnal() {
+    static const std::vector<OhHymn> kHymns = {
+#include "ecosystem/open_hymnal_data.inc"
+    };
+    return kHymns;
+}
+
+// The hymnal before the Open Hymnal set: shorter versions, kept for the hymns that set does not have
+// (titles it has, or has under another name, are skipped when seeding).
 const std::vector<PdHymn>& builtin_public_domain_hymns() {
     static const std::vector<PdHymn> kHymns = {
         {"Come Thou Fount of Every Blessing", "Robert Robinson (1758)", "Public Domain", "108389", {
@@ -121,37 +150,76 @@ const std::vector<PdHymn>& builtin_public_domain_hymns() {
             {"Verse 1", "#4F46E5", "Nearer, my God, to Thee, nearer to Thee!\nE'en though it be a cross that raiseth me;\nStill all my song shall be:\nNearer, my God, to Thee, nearer to Thee!"}
         }},
         {"I Surrender All", "Judson W. Van DeVenter (1896)", "Public Domain", "23189", {
-            {"Verse 1", "#4F46E5", "All to Jesus I surrender,\nAll to Him I freely give;\nI will ever love and trust Him,\nIn His presence daily live."},
-            {"Chorus", "#0D9488", "I surrender all, I surrender all;\nAll to Thee, my blessed Savior,\nI surrender all."}
+            {"Verse 1", kVerseColor, "All to Jesus I surrender,\nAll to Him I freely give;\nI will ever love and trust Him,\nIn His presence daily live."},
+            {"Chorus", kChorusColor, "I surrender all, I surrender all;\nAll to Thee, my blessed Savior,\nI surrender all."},
+            {"Verse 2", kVerseColor, "All to Jesus I surrender,\nHumbly at His feet I bow,\nWorldly pleasures all forsaken;\nTake me, Jesus, take me now."},
+            {"Chorus", kChorusColor, "I surrender all, I surrender all;\nAll to Thee, my blessed Savior,\nI surrender all."},
+            {"Verse 3", kVerseColor, "All to Jesus I surrender,\nMake me, Savior, wholly Thine;\nLet me feel the Holy Spirit,\nTruly know that Thou art mine."},
+            {"Chorus", kChorusColor, "I surrender all, I surrender all;\nAll to Thee, my blessed Savior,\nI surrender all."},
+            {"Verse 4", kVerseColor, "All to Jesus I surrender,\nLord, I give myself to Thee;\nFill me with Thy love and power,\nLet Thy blessing fall on me."},
+            {"Chorus", kChorusColor, "I surrender all, I surrender all;\nAll to Thee, my blessed Savior,\nI surrender all."},
+            {"Verse 5", kVerseColor, "All to Jesus I surrender,\nNow I feel the sacred flame.\nO the joy of full salvation!\nGlory, glory, to His name!"},
+            {"Chorus", kChorusColor, "I surrender all, I surrender all;\nAll to Thee, my blessed Savior,\nI surrender all."}
         }},
-        {"Tis So Sweet to Trust in Jesus", "Louisa M. R. Stead (1882)", "Public Domain", "22609", {
-            {"Verse 1", "#4F46E5", "'Tis so sweet to trust in Jesus,\nJust to take Him at His word;\nJust to rest upon His promise,\nJust to know, 'Thus saith the Lord.'"},
-            {"Chorus", "#0D9488", "Jesus, Jesus, how I trust Him!\nHow I've proved Him o'er and o'er!\nJesus, Jesus, precious Jesus!\nO for grace to trust Him more!"}
+        {"'Tis So Sweet to Trust in Jesus", "Louisa M. R. Stead (1882)", "Public Domain", "22609", {
+            {"Verse 1", kVerseColor, "'Tis so sweet to trust in Jesus,\nJust to take Him at His word;\nJust to rest upon His promise,\nJust to know, \"Thus saith the Lord.\""},
+            {"Chorus", kChorusColor, "Jesus, Jesus, how I trust Him!\nHow I've proved Him o'er and o'er!\nJesus, Jesus, precious Jesus!\nO for grace to trust Him more!"},
+            {"Verse 2", kVerseColor, "O how sweet to trust in Jesus,\nJust to trust His cleansing blood;\nJust in simple faith to plunge me\n'Neath the healing, cleansing flood!"},
+            {"Chorus", kChorusColor, "Jesus, Jesus, how I trust Him!\nHow I've proved Him o'er and o'er!\nJesus, Jesus, precious Jesus!\nO for grace to trust Him more!"},
+            {"Verse 3", kVerseColor, "Yes, 'tis sweet to trust in Jesus,\nJust from sin and self to cease;\nJust from Jesus simply taking\nLife and rest, and joy and peace."},
+            {"Chorus", kChorusColor, "Jesus, Jesus, how I trust Him!\nHow I've proved Him o'er and o'er!\nJesus, Jesus, precious Jesus!\nO for grace to trust Him more!"},
+            {"Verse 4", kVerseColor, "I'm so glad I learned to trust Thee,\nPrecious Jesus, Savior, Friend;\nAnd I know that Thou art with me,\nWilt be with me to the end."},
+            {"Chorus", kChorusColor, "Jesus, Jesus, how I trust Him!\nHow I've proved Him o'er and o'er!\nJesus, Jesus, precious Jesus!\nO for grace to trust Him more!"}
         }}
     };
     return kHymns;
 }
 
+// "Come Thou Fount Of Every Blessing" and "Come Thou Fount of Every Blessing" are the same hymn.
+std::string title_key(std::string_view title) {
+    std::string key;
+    for (const char c : title) {
+        if (std::isalnum(static_cast<unsigned char>(c))) key += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return key;
+}
+
 } // namespace
 
 int32_t seed_public_domain_hymnal(db::Database& db) {
-    // Check existing titles so repeated calls are cleanly idempotent
+    // Titles already in the library are skipped, so repeated calls add nothing twice.
     std::unordered_set<std::string> existing;
-    for (const auto& item : db.search_library_items("", 1000)) {
-        existing.insert(item.title);
+    for (const auto& item : db.search_library_items("", 1000000)) {
+        existing.insert(title_key(item.title));
     }
 
     int32_t added = 0;
+    auto add = [&](const std::string& title, const std::string& author, const std::string& ccli,
+                   std::vector<db::SlideInput> slides) {
+        if (!existing.insert(title_key(title)).second) return;
+        if (db.import_song_item(kLibraryName, title, author, "Public Domain", ccli, "public_domain", slides)) {
+            ++added;
+        }
+    };
+    for (const auto& h : open_hymnal()) {
+        std::vector<db::SlideInput> slides;
+        slides.reserve(h.slides.size());
+        for (const auto& s : h.slides) {
+            const bool chorus = std::string_view(s.label) == "Chorus";
+            slides.push_back(db::SlideInput{s.label, chorus ? kChorusColor : kVerseColor, s.text, "", ""});
+        }
+        add(h.title, h.author, "", std::move(slides));
+    }
+    // In the Open Hymnal set under a shorter title.
+    existing.insert(title_key("Holy, Holy, Holy! Lord God Almighty"));
+    existing.insert(title_key("My Hope Is Built on Nothing Less"));
     for (const auto& h : builtin_public_domain_hymns()) {
-        if (existing.count(h.title) > 0) continue;
         std::vector<db::SlideInput> slides;
         slides.reserve(h.slides.size());
         for (const auto& s : h.slides) {
             slides.push_back(db::SlideInput{s.label, s.color, s.text, "", ""});
         }
-        if (db.import_song_item("Public Domain Hymnal", h.title, h.author, h.copyright, h.ccli_pd_ref, "public_domain", slides)) {
-            ++added;
-        }
+        add(h.title, h.author, h.ccli_pd_ref, std::move(slides));
     }
     return added;
 }

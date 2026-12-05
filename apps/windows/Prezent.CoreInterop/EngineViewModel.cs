@@ -794,6 +794,9 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
 
     public bool HasDeterministicTextEngine => PrezentNative.HasDeterministicTextEngine(_core);
 
+    /// <summary>True when this launch created the library (first run, or the old library was removed).</summary>
+    public bool IsNewLibrary { get; }
+
     public EngineViewModel(string dbPath, bool enableGpuRenderer = false, bool deferSecondaryRefresh = false)
     {
         // A native library from another build has different struct layouts and signatures: carrying on
@@ -812,7 +815,17 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
             throw new EngineCreateException(dbPath, PrezentNative.GetLastCreateErrorMessage(), code);
         }
 
-        PrezentNative.SeedDemoData(_core);
+        if (dbPath == ":memory:")
+        {
+            // An in-memory library: the built-in sample service, so there is something to show.
+            PrezentNative.SeedDemoData(_core);
+        }
+        else if (PrezentNative.SeedNewLibrary(_core, out int hymnsAdded) == PrezentStatus.Ok)
+        {
+            // A library opened for the first time: starter content, an empty schedule and the
+            // public-domain hymnal. A no-op on every later launch.
+            IsNewLibrary = hymnsAdded > 0;
+        }
         ApplySleepPrevention();
         if (enableGpuRenderer)
         {
@@ -1212,7 +1225,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     public unsafe void SearchLibrary(string query = "")
     {
         LibraryItems.Clear();
-        var buf = new PrezentLibraryItemSummary[250];
+        var buf = new PrezentLibraryItemSummary[1000];  // as many as the macOS library list (the hymnal alone is ~275)
         fixed (PrezentLibraryItemSummary* ptr = buf)
         {
             int n = PrezentNative.SearchLibraryItems(_core, query, ptr, buf.Length);
@@ -1962,7 +1975,7 @@ public sealed class EngineViewModel : INotifyPropertyChanged, IDisposable
     {
         var results = new List<LibraryItemDto>();
         if (_core == 0) return results;
-        var buf = new PrezentLibraryItemSummary[Math.Clamp(maxItems, 1, 256)];
+        var buf = new PrezentLibraryItemSummary[Math.Clamp(maxItems, 1, 1000)];
         fixed (PrezentLibraryItemSummary* ptr = buf)
         {
             int n = PrezentNative.SearchLibraryItems(_core, query ?? "", ptr, buf.Length);

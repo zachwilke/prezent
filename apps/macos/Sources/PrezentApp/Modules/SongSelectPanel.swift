@@ -344,8 +344,8 @@ public struct SongSelectPanel: View {
                 if hymns.isEmpty {
                     BoothIconButton(
                         systemImage: "arrow.down.circle.fill",
-                        label: "Load 25",
-                        tooltip: "Seed Built-In 25 Classic Public-Domain Hymns into Offline Library",
+                        label: "Install Hymnal",
+                        tooltip: "Add the built-in public-domain hymnal (about 275 hymns) to the offline library",
                         tint: BrandTokens.Semantic.tallyPreview.swiftUIColor,
                         isProminent: true
                     ) {
@@ -354,7 +354,7 @@ public struct SongSelectPanel: View {
                 } else {
                     BoothIconButton(
                         systemImage: "arrow.clockwise",
-                        tooltip: "Refresh / Re-seed 25 Public-Domain Hymns (\(hymns.count) loaded)"
+                        tooltip: "Add any built-in public-domain hymns that are missing (\(hymns.count) loaded)"
                     ) {
                         store.seedPublicDomainHymnal()
                     }

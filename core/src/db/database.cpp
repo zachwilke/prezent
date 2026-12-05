@@ -1257,7 +1257,7 @@ bool Database::ensure_essential_rows() {
     return txn && exec_sql(kEssentialRowsSql) && txn.commit();
 }
 
-bool Database::seed_demo_data() {
+bool Database::seed_demo_data(bool sample_service) {
     if (!db_) return false;
 
     // Fast-path: on returning launches, avoid write lock & FTS5 index rebuild (< 0.05 ms check)
@@ -1401,9 +1401,8 @@ COMMIT;
     }
     if (!ensure_essential_rows()) return false;  // the sample rows below refer to them
 
-    const char* sql = R"SQL(
-BEGIN IMMEDIATE;
-
+    // The sample service: two hymns and a welcome slide in a "Sunday Morning Service" schedule.
+    const char* sample_service_sql = R"SQL(
 INSERT OR IGNORE INTO libraries (id, name, kind, sort_order) VALUES
     ('lib_worship', 'Worship Songs', 'songs', 0),
     ('lib_scripture', 'Scripture Readings', 'presentations', 1),
@@ -1442,6 +1441,17 @@ INSERT OR IGNORE INTO schedule_items (id, schedule_id, item_id, entry_kind, disp
     ('si_2', 'sched_sunday', 'item_amazing_grace', 'item', 'Amazing Grace', 1),
     ('si_3', 'sched_sunday', 'item_be_thou_my_vision', 'item', 'Be Thou My Vision', 2);
 
+)SQL";
+    const char* sample_service_fts_sql = R"SQL(
+DELETE FROM items_fts WHERE item_id IN ('item_amazing_grace', 'item_be_thou_my_vision', 'item_welcome');
+INSERT INTO items_fts (item_id, title, author, lyrics)
+    SELECT i.id, i.title, i.author, COALESCE(GROUP_CONCAT(s.plain_text, ' '), '')
+    FROM items i LEFT JOIN slides s ON s.item_id = i.id
+    WHERE i.id IN ('item_amazing_grace', 'item_be_thou_my_vision', 'item_welcome')
+    GROUP BY i.id;
+
+)SQL";
+    const char* bible_sql = R"SQL(
 INSERT OR IGNORE INTO bibles (id, abbreviation, name, language, license, copyright_notice) VALUES
     ('bible_bsb', 'BSB', 'Berean Standard Bible', 'en', 'CC0 Public Domain', 'Berean Standard Bible (BSB) — Public Domain (CC0)'),
     ('bible_web', 'WEB', 'World English Bible', 'en', 'Public Domain', 'World English Bible (WEB) — Public Domain');
@@ -1464,13 +1474,8 @@ DELETE FROM bible_verses_fts WHERE rowid IN (SELECT id FROM bible_verses WHERE b
 INSERT INTO bible_verses_fts (rowid, bible_id, book_num, chapter, verse, text)
     SELECT id, bible_id, book_num, chapter, verse, text FROM bible_verses WHERE bible_id IN (SELECT id FROM bibles WHERE abbreviation IN ('BSB', 'WEB'));
 
-DELETE FROM items_fts WHERE item_id IN ('item_amazing_grace', 'item_be_thou_my_vision', 'item_welcome');
-INSERT INTO items_fts (item_id, title, author, lyrics)
-    SELECT i.id, i.title, i.author, COALESCE(GROUP_CONCAT(s.plain_text, ' '), '')
-    FROM items i LEFT JOIN slides s ON s.item_id = i.id
-    WHERE i.id IN ('item_amazing_grace', 'item_be_thou_my_vision', 'item_welcome')
-    GROUP BY i.id;
-
+)SQL";
+    const char* props_sql = R"SQL(
 -- Sample props and Sunday-ready macros (themes, screens, looks, timers, the stage layout and the
 -- audio buses they refer to are kEssentialRowsSql)
 INSERT OR IGNORE INTO props (id, name, text_content, position, is_active) VALUES
@@ -1500,8 +1505,29 @@ INSERT OR IGNORE INTO macro_actions (id, macro_id, sort_order, action_kind, targ
 COMMIT;
 )SQL";
 
-    if (!exec_sql(sql)) return false;
+    std::string sql = "BEGIN IMMEDIATE;\n";
+    if (sample_service) sql += sample_service_sql;
+    sql += bible_sql;
+    if (sample_service) sql += sample_service_fts_sql;
+    sql += props_sql;
+
+    if (!exec_sql(sql.c_str())) return false;
     return seed_starter_bsb();
+}
+
+bool Database::has_starter_content() const {
+    if (!db_) return false;
+    sqlite3_stmt* st = nullptr;
+    bool seeded = false;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT (SELECT COUNT(*) FROM schedules) > 0 AND (SELECT COUNT(*) FROM themes) > 0 "
+            "AND (SELECT COUNT(*) FROM bible_verses) > 0 AND (SELECT COUNT(*) FROM macros) > 0;",
+            -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) seeded = sqlite3_column_int(st, 0) != 0;
+        sqlite3_finalize(st);
+    }
+    return seeded;
 }
 
 std::string Database::ensure_library_id(const std::string& library_name) {

@@ -2014,6 +2014,53 @@ void test_essential_rows_never_touch_an_existing_library() {
     EXPECT_EQ(row_counts(path), seeded);
 }
 
+// A library opened for the first time: an empty schedule, the starter content and the full
+// public-domain hymnal; an existing library is left exactly as it is.
+void test_new_library_starts_empty_with_the_hymnal(const std::string& path) {
+    PrezentEngine* e = prezent_engine_create(path.c_str());
+    EXPECT_TRUE(e != nullptr);
+    if (!e) return;
+    int32_t hymns = -1;
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(prezent_seed_new_library(e, &hymns), PREZENT_OK);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  new library seeded with %d hymns in %lld ms (%s)\n", hymns, static_cast<long long>(ms), path.c_str());
+    EXPECT_TRUE(hymns >= 250);
+    EXPECT_EQ(prezent_get_schedule_item_count(e), 0);  // nothing scheduled
+    PrezentMacroSummary macros[8]{};
+    EXPECT_EQ(prezent_list_macros(e, macros, 8), 4);   // the starter content is there
+    char reference[128]{}, text[256]{};
+    EXPECT_EQ(prezent_lookup_scripture_text(e, "BSB", "Psalm 23:1", reference, sizeof(reference), text, sizeof(text)), PREZENT_OK);
+    EXPECT_TRUE(library_hits(e, "wretch") >= 1);          // Amazing Grace, full text
+    EXPECT_TRUE(library_hits(e, "Bethlehem") >= 3);       // and the carols
+    EXPECT_EQ(library_hits(e, "Coffee"), 0);              // none of the sample service
+    PrezentRenderSnapshot shown{};
+    EXPECT_EQ(prezent_get_render_snapshot(e, &shown), PREZENT_OK);
+    EXPECT_EQ(std::string(shown.preview_item_id), std::string());
+
+    // Every launch calls it: the second time adds nothing, even after the operator empties a library.
+    EXPECT_EQ(prezent_seed_new_library(e, &hymns), PREZENT_OK);
+    EXPECT_EQ(hymns, 0);
+    // The hymnal button adds nothing that is already there.
+    EXPECT_EQ(prezent_seed_public_domain_hymnal(e, &hymns), PREZENT_OK);
+    EXPECT_EQ(hymns, 0);
+    prezent_engine_destroy(e);
+
+    // A library that already had the demo data keeps its schedule and gets no hymns added.
+    const std::string old = db_path("demo_then_new.sqlite3");
+    PrezentEngine* d = prezent_engine_create(old.c_str());
+    EXPECT_TRUE(d != nullptr);
+    if (!d) return;
+    EXPECT_EQ(prezent_seed_demo_data(d), PREZENT_OK);
+    const int32_t scheduled = prezent_get_schedule_item_count(d);
+    EXPECT_TRUE(scheduled > 0);
+    EXPECT_EQ(prezent_seed_new_library(d, &hymns), PREZENT_OK);
+    EXPECT_EQ(hymns, 0);
+    EXPECT_EQ(prezent_get_schedule_item_count(d), scheduled);
+    EXPECT_EQ(library_hits(d, "wretch"), 1);
+    prezent_engine_destroy(d);
+}
+
 // The demo data on a new library is what it always was: one of everything it lists.
 void test_demo_data_is_unchanged_by_the_essential_rows() {
     const std::string path = db_path("seeded.sqlite3");
@@ -2348,6 +2395,8 @@ int main() {
     test_unseeded_library_is_usable(db_path("unseeded.sqlite3"));
     test_essential_rows_never_touch_an_existing_library();
     test_demo_data_is_unchanged_by_the_essential_rows();
+    test_new_library_starts_empty_with_the_hymnal(":memory:");
+    test_new_library_starts_empty_with_the_hymnal(db_path("new_library.sqlite3"));
     test_empty_path_rejected_and_aux_state_and_prop_clear_persist();
     test_full_config_backup_inspect_and_live_restore();
     test_schedule_file_save_open_import_and_dedup();

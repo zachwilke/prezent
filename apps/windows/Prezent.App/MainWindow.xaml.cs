@@ -156,7 +156,7 @@ public sealed partial class MainWindow : Window
                 }
                 _watchTimer.Start();
             });
-            if (!File.Exists(_onboardingMarkerPath))
+            if (!File.Exists(_onboardingMarkerPath) || _vm.IsNewLibrary)
             {
                 RunGuarded("onboarding", ShowOnboardingDialogAsync);
             }

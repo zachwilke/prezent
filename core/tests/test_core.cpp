@@ -1113,16 +1113,16 @@ void test_songselect_dropin_lrclib_hymnary_and_offline_hymnal() {
     EXPECT_EQ(std::string(hits[0].title), "To God Be the Glory");
     EXPECT_EQ(hits[0].is_public_domain, 1);
 
-    // 4. Built-In Offline Public-Domain Hymnal Pack (25 Classic Hymns, Idempotent FTS5 Seed)
+    // 4. Built-In Offline Public-Domain Hymnal (the Open Hymnal's public-domain hymns + 10 more, idempotent)
     int32_t added1 = 0, added2 = 0;
     EXPECT_EQ(prezent_seed_public_domain_hymnal(engine, &added1), PREZENT_OK);
-    EXPECT_EQ(added1, 25);
+    EXPECT_TRUE(added1 >= 270);
     EXPECT_EQ(prezent_seed_public_domain_hymnal(engine, &added2), PREZENT_OK);
     EXPECT_EQ(added2, 0); // Strictly idempotent!
 
     PrezentLibraryItemSummary lib[8]{};
     EXPECT_TRUE(prezent_search_library_items(engine, "Ebenezer", lib, 8) >= 1);
-    EXPECT_EQ(std::string(lib[0].title), "Come Thou Fount of Every Blessing");
+    EXPECT_EQ(std::string(lib[0].title), "Come Thou Fount Of Every Blessing");
     EXPECT_EQ(std::string(lib[0].source_origin), "public_domain");
 
     prezent_engine_destroy(engine);

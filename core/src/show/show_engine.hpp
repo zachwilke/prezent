@@ -66,6 +66,9 @@ public:
     PrezentStatus set_workspace_mode(PrezentWorkspaceMode mode);
 
     PrezentStatus seed_demo_data();
+    // A library opened for the first time: starter content without the sample service, and the
+    // public-domain hymnal. Does nothing on a library that already has starter content.
+    PrezentStatus seed_new_library(int32_t* hymns_added);
     int32_t schedule_item_count() const;
     std::optional<db::ScheduleEntry> schedule_item_at(int32_t index) const;
     PrezentStatus add_item_to_schedule(const std::string& item_id, int32_t insert_index);
@@ -378,6 +381,7 @@ public:
     std::vector<std::string> caption_transcript_lines() const;
 
 private:
+    PrezentStatus seed_starter_content(bool sample_service);
     struct EffectiveSlideEntry {
         int32_t effective_index = 0;
         int32_t master_slide_index = 0;

@@ -192,8 +192,28 @@ var lrcId = vm.ImportOnlineSongHit(lrcHits[0], addToSchedule: true);
 AssertTrue(!string.IsNullOrEmpty(lrcId), "Importing LRCLIB hit must succeed");
 
 var pdAdded = vm.SeedPublicDomainHymnal();
-AssertTrue(pdAdded == 25, $"Expected 25 offline public-domain hymns seeded, got {pdAdded}");
+AssertTrue(pdAdded >= 270, $"Expected the full offline public-domain hymnal (270+ hymns), got {pdAdded}");
 AssertTrue(vm.SeedPublicDomainHymnal() == 0, "Re-seeding public-domain hymnal must be idempotent");
+
+// A library opened for the first time: empty schedule, the hymnal, onboarding; a second open changes nothing.
+{
+    var newLibDir = Path.Combine(Path.GetTempPath(), $"prezent_cs_newlib_{Guid.NewGuid():N}");
+    Directory.CreateDirectory(newLibDir);
+    var newLibPath = Path.Combine(newLibDir, "prezent.sqlite3");
+    using (var fresh = new EngineViewModel(newLibPath, enableGpuRenderer: false))
+    {
+        AssertTrue(fresh.IsNewLibrary, "A library created by this launch must report IsNewLibrary");
+        AssertTrue(fresh.ScheduleItems.Count == 0, $"A new library's schedule must be empty, got {fresh.ScheduleItems.Count}");
+        AssertTrue(fresh.LibraryItems.Count >= 270, $"A new library must list the public-domain hymnal, got {fresh.LibraryItems.Count}");
+        AssertTrue(fresh.QueryLibraryItems("wretch", 8).Any(i => i.Title == "Amazing Grace"), "Amazing Grace must be searchable by its lyrics");
+    }
+    using (var reopened = new EngineViewModel(newLibPath, enableGpuRenderer: false))
+    {
+        AssertTrue(!reopened.IsNewLibrary, "Reopening a library must not report IsNewLibrary");
+        AssertTrue(reopened.ScheduleItems.Count == 0, "Reopening must not add a sample service");
+    }
+    Directory.Delete(newLibDir, recursive: true);
+}
 
 // First-Class Bible Translations (BSB, ESV, NIV, NLT, NASB, WEB, KJV) & Smart Scripture Paste via C# P/Invoke!
 AssertTrue(vm.BibleTranslations.Count >= 7, "Canonical Bible registry must include BSB, ESV, NIV, NLT, NASB, WEB, KJV");
