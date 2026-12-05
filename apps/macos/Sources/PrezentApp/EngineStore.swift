@@ -2348,6 +2348,13 @@ public final class EngineStore: ObservableObject {
         }
     }
 
+    /// Double-click on a schedule row: select the item and put its first slide live.
+    public func fireScheduleItemLive(_ itemId: String) {
+        selectScheduleItem(itemId)
+        guard let first = selectedSlides.first else { return }
+        fireSlideLive(itemId: first.itemId, slideIndex: first.index)
+    }
+
     public func addLibraryItemToSchedule(_ itemId: String, at index: Int = -1) {
         guard let core else { return }
         if prezent_add_item_to_schedule(core, itemId, Int32(index)) == PREZENT_OK {
@@ -5114,8 +5121,9 @@ public final class EngineStore: ObservableObject {
         }
     }
 
-    public func addScriptureToSchedule(query: String? = nil, translation: String? = nil, at index: Int = -1) {
-        guard let core else { return }
+    @discardableResult
+    public func addScriptureToSchedule(query: String? = nil, translation: String? = nil, at index: Int = -1) -> Bool {
+        guard let core else { return false }
         let q = query ?? scriptureQuery
         let abbrev = translation ?? scriptureTranslation
         var idBuf = [CChar](repeating: 0, count: 64)
@@ -5125,7 +5133,9 @@ public final class EngineStore: ObservableObject {
             refreshSchedule()
             refreshLibrary()
             selectScheduleItem(newId)
+            return true
         }
+        return false
     }
 
     public func importBibleFile(path: String) {

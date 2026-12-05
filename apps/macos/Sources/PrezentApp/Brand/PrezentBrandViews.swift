@@ -186,6 +186,7 @@ public struct BoothIconButton: View {
     public let isActive: Bool
     public let isProminent: Bool
     public let disabled: Bool
+    public let isLarge: Bool
     public let action: () -> Void
 
     public init(
@@ -196,6 +197,7 @@ public struct BoothIconButton: View {
         isActive: Bool = false,
         isProminent: Bool = false,
         disabled: Bool = false,
+        isLarge: Bool = false,
         action: @escaping () -> Void
     ) {
         self.systemImage = systemImage
@@ -205,18 +207,19 @@ public struct BoothIconButton: View {
         self.isActive = isActive
         self.isProminent = isProminent
         self.disabled = disabled
+        self.isLarge = isLarge
         self.action = action
     }
 
     public var body: some View {
         let resolvedTint = tint ?? palette.textPrimary.swiftUIColor
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: isLarge ? 7 : 5) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: isLarge ? 15 : 12, weight: .semibold))
                 if let label, !label.isEmpty {
                     Text(label)
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: isLarge ? 14 : 11.5, weight: .semibold))
                 }
             }
             .foregroundColor(
@@ -226,8 +229,8 @@ public struct BoothIconButton: View {
                        ? palette.onProminentText
                        : (isActive ? resolvedTint : palette.textPrimary.swiftUIColor))
             )
-            .padding(.horizontal, label == nil ? 8 : 10)
-            .padding(.vertical, 5)
+            .padding(.horizontal, isLarge ? 22 : (label == nil ? 8 : 10))
+            .padding(.vertical, isLarge ? 8 : 5)
             .background(
                 disabled
                     ? palette.surfaceElevated.swiftUIColor.opacity(0.45)

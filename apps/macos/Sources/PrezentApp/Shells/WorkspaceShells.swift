@@ -556,6 +556,9 @@ public struct ClassicScheduleShell: View {
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(BrandTokens.Semantic.tallyPreview.swiftUIColor, lineWidth: 2)
                 )
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { store.goLiveFromPreview() }
+                .help("Double-click to go live")
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
             }

@@ -6,6 +6,16 @@ import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Click count of the mouse event being handled, read without SwiftUI's double-tap delay.
+/// NSEvent.clickCount raises NSInternalInconsistencyException for non-mouse events (keyboard,
+/// VoiceOver / accessibility press, scripted activation), so those count as a single click.
+@MainActor
+func currentMouseClickCount() -> Int {
+    guard let event = NSApp.currentEvent else { return 1 }
+    let mouseTypes: [NSEvent.EventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+    return mouseTypes.contains(event.type) ? event.clickCount : 1
+}
+
 /// Async hardware-subsampled thumbnail engine with bounded 24 MB memory LRU + persistent disk cache.
 /// Handles 100+ MP RAW/TIFF/PNG/JPEG images via CGImageSourceCreateThumbnailAtIndex (<0.5 MB RAM, ~8 ms)
 /// and multi-GB 4K/8K videos via AVAssetImageGenerator completely off the main thread!
@@ -460,9 +470,16 @@ public struct SchedulePlaylistPanel: View {
             hoveredRowIndex = hovering ? item.index : (hoveredRowIndex == item.index ? nil : hoveredRowIndex)
         }
         .onTapGesture {
-            store.selectScheduleItem(item.itemId)
+            if currentMouseClickCount() >= 2 {
+                store.fireScheduleItemLive(item.itemId)
+            } else {
+                store.selectScheduleItem(item.itemId)
+            }
         }
+        .help("Double-click to fire live")
         .contextMenu {
+            Button("Fire Live") { store.fireScheduleItemLive(item.itemId) }
+            Divider()
             if item.index > 0 {
                 Button("Move Up") { store.moveScheduleItem(from: item.index, to: item.index - 1) }
             }
@@ -537,7 +554,7 @@ public struct SlideDeckPanel: View {
                     .foregroundColor(directFireLive
                                      ? BrandTokens.Semantic.tallyLive.swiftUIColor
                                      : BrandTokens.Semantic.tallyPreview.swiftUIColor)
-                    .help(directFireLive ? "1-Click Live Mode" : "Click to Preview Mode")
+                    .help(directFireLive ? "1-Click Live Mode" : "Click to preview · double-click to fire live")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -591,7 +608,6 @@ public struct SlideDeckPanel: View {
                                     .stroke(isLive ? BrandTokens.Semantic.tallyLive.swiftUIColor : (isPreview ? BrandTokens.Semantic.tallyPreview.swiftUIColor : BrandTokens.Surface.borderSubtle.swiftUIColor), lineWidth: (isLive || isPreview) ? 2 : 1)
                             )
                             .onTapGesture { triggerSlideTap(slide) }
-                            .onTapGesture(count: 2) { store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index) }
                             .contextMenu { slideContextMenu(slide) }
                         }
                     }
@@ -685,12 +701,7 @@ public struct SlideDeckPanel: View {
 
     private func triggerSlideTap(_ slide: SlideModel) {
         // Immediate 0 ms click handling (no SwiftUI double-tap disambiguation freeze!)
-        // NSEvent.clickCount raises NSInternalInconsistencyException for non-mouse events (keyboard,
-        // VoiceOver / accessibility press, scripted activation), so only read it for mouse clicks.
-        let event = NSApp.currentEvent
-        let mouseTypes: [NSEvent.EventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
-        let clickCount = (event.map { mouseTypes.contains($0.type) } ?? false) ? (event?.clickCount ?? 1) : 1
-        if directFireLive || clickCount >= 2 {
+        if directFireLive || currentMouseClickCount() >= 2 {
             store.fireSlideLive(itemId: slide.itemId, slideIndex: slide.index)
         } else {
             store.handleSlideClick(itemId: slide.itemId, slideIndex: slide.index)
@@ -808,6 +819,15 @@ public struct ScriptureDockPanel: View {
     }
 
     @discardableResult
+    /// Click looks the verse up; double-click also adds it to the schedule and fires it live.
+    private func tapSuggestion(_ suggestion: ScriptureSuggestionModel) {
+        _ = acceptSuggestion(suggestion)
+        if currentMouseClickCount() >= 2, suggestion.kind != .book, !store.scripturePreviewRef.isEmpty,
+           store.addScriptureToSchedule() {
+            store.fireScheduleItemLive(store.selectedItemId)
+        }
+    }
+
     private func acceptSuggestion(_ suggestion: ScriptureSuggestionModel) -> Bool {
         store.applyScriptureSuggestion(suggestion)
         highlightedIndex = 0
@@ -1350,9 +1370,7 @@ public struct ScriptureDockPanel: View {
                     lineWidth: 1)
         )
         .contentShape(Rectangle())
-        .onTapGesture {
-            _ = acceptSuggestion(item)
-        }
+        .onTapGesture { tapSuggestion(item) }
         .onDrag {
             PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: item.bibleAbbrev, query: item.displayRef))
         }
@@ -1391,7 +1409,7 @@ public struct ScriptureDockPanel: View {
                     lineWidth: 1)
         )
         .contentShape(Rectangle())
-        .onTapGesture { _ = acceptSuggestion(item) }
+        .onTapGesture { tapSuggestion(item) }
         .onDrag {
             PrezentDragCoordinator.shared.beginDrag(.scripture(abbrev: item.bibleAbbrev, query: item.displayRef))
         }
@@ -1454,7 +1472,15 @@ public struct SongsResourcePanel: View {
                         .background(BrandTokens.Surface.surfaceCanvas.swiftUIColor)
                         .cornerRadius(6)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(BrandTokens.Surface.borderSubtle.swiftUIColor, lineWidth: 1))
-                        .onTapGesture { store.addLibraryItemToSchedule(item.id) }
+                        .onTapGesture {
+                            // The first click of a double-click already added it; the second fires it live.
+                            if currentMouseClickCount() >= 2 {
+                                store.fireScheduleItemLive(item.id)
+                            } else {
+                                store.addLibraryItemToSchedule(item.id)
+                            }
+                        }
+                        .help("Click to add to schedule · double-click to fire live")
                         .onDrag { PrezentDragCoordinator.shared.beginDrag(.libraryItem(itemId: item.id)) }
                         .contextMenu {
                             Button("Add to \(store.workspaceMode.scheduleLabel)") {
@@ -1587,79 +1613,100 @@ public struct ClearControlStrip: View {
 
     public var body: some View {
         ViewThatFits(in: .horizontal) {
-            stripBody(showClearLabel: true)
-            stripBody(showClearLabel: false)
+            HStack(spacing: 4) {
+                clearButtons(showClearLabel: true)
+                Spacer()
+                outputButton()
+            }
+            HStack(spacing: 4) {
+                clearButtons(showClearLabel: false)
+                Spacer()
+                outputButton()
+            }
+            // Narrow panel: keep "Go Live" readable on its own row rather than shrinking it to an icon.
+            VStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    clearButtons(showClearLabel: false)
+                    Spacer(minLength: 0)
+                }
+                outputButton(isLarge: true)
+            }
         }
     }
 
-    private func stripBody(showClearLabel: Bool) -> some View {
-        HStack(spacing: 4) {
-            BoothIconButton(
-                systemImage: "xmark.circle.fill",
-                label: showClearLabel ? "Clear" : nil,
-                tooltip: "Clear All Layers (F1)",
-                tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
-                isProminent: true
-            ) {
-                store.clearAllLayers()
-            }
-            .fixedSize(horizontal: true, vertical: false)
-
-            BoothIconButton(systemImage: "text.aligncenter", tooltip: "Clear Slide Layer (F2)") {
-                store.clearSlideLayer()
-            }
-
-            BoothIconButton(systemImage: "photo", tooltip: "Clear Media / Video Input (F3)") {
-                store.clearMediaLayer()
-            }
-
-            BoothIconButton(systemImage: "pin.slash", tooltip: "Clear Props (F4)") {
-                store.clearPropsLayer()
-            }
-
-            BoothIconButton(systemImage: "speaker.slash", tooltip: "Clear Audio (F5)") {
-                store.clearAudioLayer()
-            }
-
-            BoothIconButton(systemImage: "bell.slash", tooltip: "Clear Message (F6)") {
-                store.clearMessageLayer()
-            }
-
-            BoothIconButton(systemImage: "megaphone", tooltip: "Clear Announcements (F7)") {
-                store.clearAnnouncementsLayer()
-            }
-
-            BoothIconButton(
-                systemImage: "moon.fill",
-                tooltip: store.isBlackout ? "Disable Blackout" : "Blackout Screen",
-                tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
-                isActive: store.isBlackout
-            ) {
-                store.toggleBlackout()
-            }
-
-            BoothIconButton(
-                systemImage: "sparkles",
-                tooltip: store.isLogoActive ? "Hide Logo" : "Clear to Logo",
-                tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                isActive: store.isLogoActive
-            ) {
-                if store.isLogoActive { store.toggleLogo() } else { store.clearToLogo() }
-            }
-
-            Spacer()
-
-            BoothIconButton(
-                systemImage: store.isAudienceOutputOpen ? "tv.slash.fill" : "tv.fill",
-                tooltip: store.isAudienceOutputOpen ? "Disable Audience Output (⌘1)" : "Enable Audience Output (⌘1)",
-                tint: store.isAudienceOutputOpen
-                    ? BrandTokens.Semantic.tallyLive.swiftUIColor
-                    : BrandTokens.BrandAccents.prismCyan.swiftUIColor,
-                isActive: store.isAudienceOutputOpen
-            ) {
-                store.toggleAudienceOutput()
-            }
+    @ViewBuilder
+    private func clearButtons(showClearLabel: Bool) -> some View {
+        BoothIconButton(
+            systemImage: "xmark.circle.fill",
+            label: showClearLabel ? "Clear" : nil,
+            tooltip: "Clear All Layers (F1)",
+            tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
+            isProminent: true
+        ) {
+            store.clearAllLayers()
         }
+        .fixedSize(horizontal: true, vertical: false)
+
+        BoothIconButton(systemImage: "text.aligncenter", tooltip: "Clear Slide Layer (F2)") {
+            store.clearSlideLayer()
+        }
+
+        BoothIconButton(systemImage: "photo", tooltip: "Clear Media / Video Input (F3)") {
+            store.clearMediaLayer()
+        }
+
+        BoothIconButton(systemImage: "pin.slash", tooltip: "Clear Props (F4)") {
+            store.clearPropsLayer()
+        }
+
+        BoothIconButton(systemImage: "speaker.slash", tooltip: "Clear Audio (F5)") {
+            store.clearAudioLayer()
+        }
+
+        BoothIconButton(systemImage: "bell.slash", tooltip: "Clear Message (F6)") {
+            store.clearMessageLayer()
+        }
+
+        BoothIconButton(systemImage: "megaphone", tooltip: "Clear Announcements (F7)") {
+            store.clearAnnouncementsLayer()
+        }
+
+        BoothIconButton(
+            systemImage: "moon.fill",
+            tooltip: store.isBlackout ? "Disable Blackout" : "Blackout Screen",
+            tint: BrandTokens.Semantic.tallyLive.swiftUIColor,
+            isActive: store.isBlackout
+        ) {
+            store.toggleBlackout()
+        }
+
+        BoothIconButton(
+            systemImage: "sparkles",
+            tooltip: store.isLogoActive ? "Hide Logo" : "Clear to Logo",
+            tint: BrandTokens.BrandAccents.prismCyan.swiftUIColor,
+            isActive: store.isLogoActive
+        ) {
+            if store.isLogoActive { store.toggleLogo() } else { store.clearToLogo() }
+        }
+    }
+
+    private func outputButton(isLarge: Bool = false) -> some View {
+        BoothIconButton(
+            systemImage: store.isAudienceOutputOpen ? "tv.slash.fill" : "tv.fill",
+            label: store.isAudienceOutputOpen ? "End Live" : "Go Live",
+            tooltip: store.isAudienceOutputOpen
+                ? "End Live: close the audience output on the projector / external screen (⌘1)"
+                : "Go Live: show the audience output on the projector / external screen (⌘1)",
+            tint: store.isAudienceOutputOpen
+                ? BrandTokens.Semantic.tallyLive.swiftUIColor
+                : BrandTokens.Semantic.tallyPreview.swiftUIColor,
+            isActive: store.isAudienceOutputOpen,
+            isProminent: true,
+            isLarge: isLarge
+        ) {
+            store.toggleAudienceOutput()
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
