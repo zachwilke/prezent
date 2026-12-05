@@ -395,8 +395,24 @@ mkdir -p "${DMG_STAGE}"
 cp -R "${APP_BUNDLE}" "${DMG_STAGE}/Prezent.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 
+# The disk's own icon when it is opened (desktop, Finder sidebar): .VolumeIcon.icns at the root plus the
+# volume's "has custom icon" Finder flag, which needs a writable image, so build read-write, set the flag on
+# the mounted volume, then compress. (The .dmg file's own icon cannot be set: downloads strip it.)
+cp "${ROOT_DIR}/assets/brand/generated/macos/Prezent.icns" "${DMG_STAGE}/.VolumeIcon.icns"
+
 echo "==> Creating DMG at ${DMG_PATH}..."
-hdiutil create -volname "Prezent ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}"
+DMG_RW="${DIST_DIR}/Prezent-${VERSION}-rw.dmg"
+DMG_MOUNT="${DIST_DIR}/dmg-mount"
+rm -rf "${DMG_RW}" "${DMG_MOUNT}"
+hdiutil create -volname "Prezent ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDRW "${DMG_RW}"
+mkdir -p "${DMG_MOUNT}"
+hdiutil attach -readwrite -nobrowse -noautoopen -mountpoint "${DMG_MOUNT}" "${DMG_RW}" >/dev/null
+SetFile -a C "${DMG_MOUNT}"
+sync
+hdiutil detach "${DMG_MOUNT}" >/dev/null || hdiutil detach -force "${DMG_MOUNT}" >/dev/null
+rmdir "${DMG_MOUNT}" 2>/dev/null || true
+hdiutil convert "${DMG_RW}" -format UDZO -imagekey zlib-level=9 -ov -o "${DMG_PATH}"
+rm -f "${DMG_RW}"
 rm -rf "${DMG_STAGE}"
 
 # Stage 2: Sign, Notarize, Staple & Gatekeeper-verify the DMG container itself.
