@@ -118,12 +118,16 @@ def rasterize_svg(svg_path: Path, out_png: Path, width: int, height: int | None 
 
 
 def write_icns_from_iconset(iconset_dir: Path, out_icns: Path) -> None:
-    """Build a standard Apple .icns archive purely in Python (works cross-platform & sandboxed)."""
-    # Modern macOS PNG-backed ICNS OSType chunks
+    """Build the .icns with Apple's iconutil on macOS; elsewhere, a PNG-only .icns written here."""
+    out_icns.parent.mkdir(parents=True, exist_ok=True)
+    iconutil = shutil.which("iconutil")
+    if iconutil:
+        subprocess.run([iconutil, "-c", "icns", "-o", str(out_icns), str(iconset_dir)], check=True)
+        return
+    # PNG-backed chunks only. The 16 and 32 pixel slots (icp4 / icp5) are left out: Finder decodes PNG
+    # data there as raw pixels and shows noise in list view; it scales ic11 / ic12 down instead.
     chunk_map = [
-        (b"icp4", "icon_16x16.png"),
         (b"ic11", "icon_16x16@2x.png"),
-        (b"icp5", "icon_32x32.png"),
         (b"ic12", "icon_32x32@2x.png"),
         (b"ic07", "icon_128x128.png"),
         (b"ic13", "icon_128x128@2x.png"),
@@ -137,7 +141,6 @@ def write_icns_from_iconset(iconset_dir: Path, out_icns: Path) -> None:
         png_bytes = (iconset_dir / fname).read_bytes()
         chunks += ostype + struct.pack(">I", len(png_bytes) + 8) + png_bytes
 
-    out_icns.parent.mkdir(parents=True, exist_ok=True)
     header = b"icns" + struct.pack(">I", len(chunks) + 8)
     out_icns.write_bytes(header + chunks)
 
